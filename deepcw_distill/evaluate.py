@@ -1,6 +1,7 @@
 """Compare ONNX models on a fixed synthetic SNR sweep (CER, size, speed).
 
     python -m deepcw_distill.evaluate third_party/deepcw-engine/model.onnx export/s128x6.onnx
+    python -m deepcw_distill.evaluate ... --w1aw data/w1aw/eval.npz --snrs 99,0,-10,-13   # real keying
 
 Uses the reference preprocessing from deepcw-engine so results are comparable
 with how the apps feed the model. One 11.5 s window per clip, greedy CTC.
@@ -25,7 +26,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("models", nargs="+")
     ap.add_argument("--engine", default="third_party/deepcw-engine")
-    ap.add_argument("--clips", type=int, default=80)
+    ap.add_argument("--clips", type=int, help="clips per SNR (default 80 synthetic, all W1AW)")
+    ap.add_argument("--w1aw", help="use this W1AW eval set (.npz) instead of synthetic clips; SNR 99 = clean")
     ap.add_argument("--snrs", default="20,10,0,-8,-10,-12,-13,-14,-15,-16")
     ap.add_argument("--peak-floor", type=float, default=1e-3,
                     help="NOISE_LEVEL_MIN_RELATIVE_TO_PEAK in the reference preprocessing (0.001 = as shipped)")
@@ -39,7 +41,12 @@ def main():
     meta = json.load(open(Path(a.engine) / "model.onnx.json"))
 
     snrs = [float(s) for s in a.snrs.split(",")]
-    data = fixed_eval_set(a.clips, snrs)
+    if a.w1aw:
+        from .w1aw import load_eval
+        data = load_eval(a.w1aw, snrs, max_clips=a.clips)
+    else:
+        data = fixed_eval_set(a.clips or 80, snrs)
+    n_clips = len(next(iter(data.values()))[1])
     sess = {m: ort.InferenceSession(m, providers=["CPUExecutionProvider"]) for m in a.models}
     res = {m: {} for m in a.models}
     secs = {m: 0.0 for m in a.models}
@@ -61,9 +68,9 @@ def main():
     for snr in snrs:
         print(f"| {snr:g} dB | " + " | ".join(f"{res[m][snr]:.2f}%" for m in a.models) + " |")
     print("| size | " + " | ".join(f"{os.path.getsize(m) / 1e6:.2f} MB" for m in a.models) + " |")
-    print("| ms/clip (CPU) | " + " | ".join(f"{1000 * secs[m] / (a.clips * len(snrs)):.1f}" for m in a.models) + " |")
+    print("| ms/clip (CPU) | " + " | ".join(f"{1000 * secs[m] / (n_clips * len(snrs)):.1f}" for m in a.models) + " |")
     if a.json:
-        json.dump({"cer": res, "ms_per_clip": {m: 1000 * secs[m] / (a.clips * len(snrs)) for m in a.models}},
+        json.dump({"cer": res, "ms_per_clip": {m: 1000 * secs[m] / (n_clips * len(snrs)) for m in a.models}},
                   open(a.json, "w"), indent=2)
 
 

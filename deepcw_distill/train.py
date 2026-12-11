@@ -69,6 +69,9 @@ def parse_args():
     ap.add_argument("--eval-every", type=int, default=2000)
     ap.add_argument("--eval-clips", type=int, default=64)
     ap.add_argument("--eval-snrs", default="10,-10,-12,-14,-15,-16")
+    ap.add_argument("--eval-w1aw", help="W1AW eval set (.npz from `deepcw_distill.w1aw build`); logged as w1aw_cer")
+    ap.add_argument("--eval-w1aw-snrs", default="99,-10,-13", help="99 = clean recording")
+    ap.add_argument("--eval-w1aw-clips", type=int, default=256)
     ap.add_argument("--resume")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
@@ -153,6 +156,11 @@ def main():
                         persistent_workers=a.workers > 0, prefetch_factor=4 if a.workers > 0 else None)
     eval_set = fixed_eval_set(a.eval_clips, [float(s) for s in a.eval_snrs.split(",")])
     teacher_cer: dict = {}
+    w1aw_set, teacher_w1aw = None, {}
+    if a.eval_w1aw:
+        from .w1aw import load_eval
+        w1aw_set = load_eval(a.eval_w1aw, [float(s) for s in a.eval_w1aw_snrs.split(",")],
+                             max_clips=a.eval_w1aw_clips)
     log = open(out / "log.jsonl", "a")
 
     t0 = time.time()
@@ -209,6 +217,9 @@ def main():
             res = evaluate(ema, eval_set, device, amp_dtype, teacher_cer, teacher, a.peak_floor)
             mean = float(np.mean(list(res.values())))
             row = {"step": step, "student_cer": res, "teacher_cer": teacher_cer, "mean": mean}
+            if w1aw_set is not None:
+                row["w1aw_cer"] = evaluate(ema, w1aw_set, device, amp_dtype, teacher_w1aw, teacher, a.peak_floor)
+                row["w1aw_teacher_cer"] = teacher_w1aw
             print("eval", json.dumps(row), flush=True)
             log.write(json.dumps(row) + "\n"); log.flush()
             ck = {"model": student.state_dict(), "ema": ema.state_dict(), "opt": opt.state_dict(),

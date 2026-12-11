@@ -2,6 +2,7 @@
 
     python scripts/stream_decode.py export/st96_stream.onnx --wav test.wav
     python scripts/stream_decode.py export/st96_stream.onnx --synthetic 40 --snr -10   # CER check
+    python scripts/stream_decode.py export/st96_stream.onnx --w1aw data/w1aw/eval.npz --snr -10 --clips 200
 
 Audio is turned into spectrogram frames as it arrives (hop 48 at 3200 Hz, each
 frame needs 128 samples = 40 ms of look-ahead). The noise level is estimated
@@ -107,7 +108,9 @@ def main():
     ap.add_argument("model")
     ap.add_argument("--wav")
     ap.add_argument("--synthetic", type=int, help="decode N synthetic clips and report CER")
-    ap.add_argument("--snr", type=float, default=-10.0)
+    ap.add_argument("--w1aw", help="decode clips of this W1AW eval set (.npz) and report CER")
+    ap.add_argument("--clips", type=int, help="with --w1aw: number of clips (default all)")
+    ap.add_argument("--snr", type=float, default=-10.0, help="99 = clean (W1AW only)")
     ap.add_argument("--noise-window", type=float, default=6.0)
     a = ap.parse_args()
 
@@ -124,17 +127,21 @@ def main():
         d.flush()
         print("\n" + d.result())
         print(f"model time {1000 * d.step_seconds / max(d.frames_out * 0.03, 1e-9):.1f} ms per second of audio")
-    if a.synthetic:
+    if a.synthetic or a.w1aw:
         sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-        from deepcw_distill.data import fixed_eval_set
         from deepcw_distill.decode import cer
-        audio, refs = fixed_eval_set(a.synthetic, [a.snr])[a.snr]
+        if a.w1aw:
+            from deepcw_distill.w1aw import load_eval
+            audio, refs = load_eval(a.w1aw, [a.snr], max_clips=a.clips)[a.snr]
+        else:
+            from deepcw_distill.data import fixed_eval_set
+            audio, refs = fixed_eval_set(a.synthetic, [a.snr])[a.snr]
         hyps = []
         for x in audio:
             d = StreamingDecoder(a.model, a.noise_window)
             d.push(x); d.flush()
             hyps.append(d.result())
-        print(f"streaming CER at {a.snr:g} dB: {cer(hyps, refs):.2f}% ({a.synthetic} clips)")
+        print(f"streaming CER at {a.snr:g} dB: {cer(hyps, refs):.2f}% ({len(refs)} {'W1AW' if a.w1aw else 'synthetic'} clips)")
 
 
 if __name__ == "__main__":

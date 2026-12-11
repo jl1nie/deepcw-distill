@@ -2,3 +2,4 @@
 numpy>=1.24
 onnx>=1.16
 onnxruntime>=1.17
+soundfile>=0.12  # W1AW mp3 decoding (libsndfile >= 1.1 bundled in the wheels)

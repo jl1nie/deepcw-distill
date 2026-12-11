@@ -1,0 +1,43 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+## What this is
+
+Knowledge distillation of the DeepCW CW/Morse decoder (Conformer-CTC, ~3.6M params, from `e04/deepcw-engine`, MIT) into smaller students. The hard constraint: **every student keeps the teacher's I/O contract** — `spectrogram [B,1,T,65]` → `log_probs [B,(T-1)//2+1,42]`, CTC blank = 41 — so exported ONNX files are drop-in replacements in deepcw-engine / Wifi Rig CTRL. The README (Japanese) holds the plan, presets, measured results and usage examples; keep it updated when results or flags change.
+
+## Setup and commands
+
+PyTorch is installed separately (ROCm build for the RX 7900 XTX; device name is still `cuda`), then `pip install -r requirements.txt`. The teacher is not committed: `bash scripts/setup.sh` clones deepcw-engine into `third_party/` (gitignored, as are `runs/`, `export/`, `*.pt`, `*.onnx`).
+
+There is no unit-test suite or linter config. Correctness checks are scripts:
+
+```bash
+python scripts/verify_teacher.py                        # PyTorch teacher == ONNX Runtime across SNRs
+python scripts/check_streaming.py [--preset st96 | --checkpoint runs/x/best.pt]   # chunked == full-sequence
+python scripts/stream_decode.py export/st96_stream.onnx --synthetic 80 --snr -12  # end-to-end streaming ref
+```
+
+Main entry points (all `python -m deepcw_distill.<mod>`):
+
+```bash
+python -m deepcw_distill.train --preset s128x6 --out runs/s128x6          # see parse_args for all flags
+python -m deepcw_distill.train --preset svd32 --out runs/svd32 --lr 3e-4 --warmup 1000 --steps 30000
+python -m deepcw_distill.train --preset st96 --out runs/st96 --alpha 0.5 --kd-delay 4
+python -m deepcw_distill.export runs/s128x6/best.pt --out export/s128x6.onnx --int8
+python -m deepcw_distill.evaluate third_party/deepcw-engine/model.onnx export/s128x6.onnx   # CPU SNR sweep
+```
+
+For a quick smoke run on CPU: `--device cpu --steps 30 --workers 0 --eval-every 30 --eval-clips 4`.
+
+## Architecture
+
+- **One model class for everything.** `model.py: ConformerCTC(ModelConfig)` builds the teacher, scratch students, SVD low-rank students and streaming students. Variants are config flags (`rank`, `causal`, `frontend_norm`, `pos`, `chunk`/`left_chunks`, `attn_left`/`attn_right`, `frontend_act_scales`), selected via `make_config(preset)`: `teacher`, `svdR` (parsed from the name, R = rank), or a `PRESETS` entry. A new student variant should normally be a new config field + preset, not a new class.
+- **Teacher** (`teacher.py`): ONNX initializers are mapped into a `ConformerCTC` state dict. Frontend int8 QDQ is reproduced with uint8 fake-quant (`0..255*scale`) using scales read from the ONNX; `conv_norm="none"` because BN was folded into the depthwise conv at export. Any change to `model.py` module structure or parameter names must keep this mapping working — re-run `verify_teacher.py`.
+- **SVD students** (`svd_init.py`): teacher layout, every encoder projection factorised `W ≈ B·A` and initialised by truncated SVD; other weights copied; frontend runs float (no fake-quant) so gradients flow.
+- **Features** (`features.py`) must bit-match deepcw-engine's reference preprocessing (3200 Hz, STFT 256/48 reflect-padded, bins 400–1200 Hz, per-clip `noise_q90_log1p` normalisation). It runs on GPU inside the training loop; data workers only produce raw audio.
+- **Data** (`synth.py`, `data.py`): synthetic labelled CW generated on the fly by `CWBatches` (an `IterableDataset` yielding whole batches; one clip duration per batch). Optional unlabelled real `.wav` via `--real-dir` (KL only, NaN SNR). `fixed_eval_set` is the deterministic eval set. Vocabulary/`BLANK` live in `synth.py`.
+- **Training** (`train.py`): `L = α·CTC + (1−α)·τ²·KL(teacher_τ ‖ student_τ)` per frame; works because student output stride equals the teacher's (frames align 1:1, optionally shifted by `--kd-delay`). EMA weights are evaluated every `--eval-every` steps; `last.pt` holds full training state, `best.pt` holds only `ema` + `config` (that is what `export.load_checkpoint` reads).
+- **Streaming** (`streaming.py`): `StreamingStep` wraps a trained `st*` model for chunk-at-a-time inference with explicit state tensors (frontend conv history, per-layer K/V cache, depthwise conv history) so the ONNX has fixed shapes. `export.py` writes `*_stream.onnx` automatically when `causal and pos=="rope" and chunk is not None`. Any change to the causal/RoPE/chunk-mask paths in `model.py` must be mirrored in `StreamingStep` — verify with `check_streaming.py` (expect ~1e-6 max diff, 100% argmax agreement). At inference, noise normalisation uses a past-6 s buffer (`stream_decode.py`), unlike training's whole-clip estimate.
+- **W1AW eval set** (`w1aw.py`): `fetch` scrapes ARRL archive pages (some pages use absolute URLs); `build` uses the teacher's timed greedy output, aligned to the transcript with difflib, to cut runs at word gaps into ≤11.5 s clean segments (int16 `.npz` in `data/`, gitignored because the audio is ARRL's). `load_eval()` returns the same `{snr: (audio, texts)}` shape as `fixed_eval_set`; SNR ≥ 90 means no noise added. It is wired into `train.py --eval-w1aw`, `evaluate.py --w1aw` and `stream_decode.py --w1aw`.
+- Local attention via `--attn-left/--attn-right` is a training-time mask only; cached inference exists only for chunk attention (`st*`).

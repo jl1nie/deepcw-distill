@@ -105,6 +105,27 @@ L = α·CTC(生徒, 合成ラベル) + (1−α)·τ²·KL(教師_τ ‖ 生徒_�
 トーン450–1150Hzとドリフト、QSB、QRN（インパルス）、6dB以上弱いQRM、信号なしクリップ（3%）。
 SN比は−18〜+10dBで、弱い側に重みを置いています。クリップ長はバッチごとに4/8/12秒から選びます。
 
+### 実際の送信による評価セット（W1AW、`deepcw_distill/w1aw.py`）
+
+ARRLが公開しているW1AWのコード練習（MP3とその本文テキスト）から、11.5秒以下の区間と正解テキストの組を作ります。
+合成データにない、実際の送信の符号の癖を評価に入れるためのものです。ファイルの権利はARRLにあるので、`data/`（gitignore済み）に置いて配布しないでください。
+
+1. 教師で1回分の音声全体をデコードし（12秒の窓を6秒ずつずらす）、文字ごとの時刻を得ます。
+2. 本文を41文字に揃えます。語彙にない記号（`=` `<` `-` `'` など）は略符号として送られるので、それを含む単語は区間に入れません。
+3. 本文と教師の出力を対応づけ、単語の切れ目（音声の無音区間の中央）で切ります。
+4. 教師の出力と本文の食い違いが10%（`--max-mismatch`）を超える区間は捨てます。本文と音声のずれを除くためですが、教師が読めている音声に少し偏ります。
+
+10〜40WPMの各1回分（20WPMのみ2回分、合計約7,400秒）で812区間・14,000文字になり、きれいな音声での教師のCERは0.04%でした。
+5WPMと7.5WPMは文字の間隔が単語の間隔ほど長い送り方（Farnsworth）で、教師が文字ごとに空白を入れてしまう（5WPMでCER約55%）ため、既定では取得しません。
+
+雑音は合成の評価セットと同じ方法（`noise_for_snr`）で加え、SNR 99はきれいな録音そのままです。教師のCER（ONNX、200区間）：
+
+| SNR | clean | 0dB | −10dB | −13dB | −15dB |
+|---|---|---|---|---|---|
+| 教師 | 0.09% | 0% | 1.49% | 12.8% | 41.6% |
+
+−13dB以下では合成の評価セット（−13dB 4.95%）より悪くなっています。
+
 ## セットアップ（Radeon RX 7900 XTX / ROCm）
 
 1. ROCm版PyTorchを入れる。7900 XTX（gfx1100）はROCmの公式サポート対象です。コマンドは [pytorch.org](https://pytorch.org/get-started/locally/) で「ROCm」を選んで表示されるものを使ってください。
@@ -152,7 +173,19 @@ python -m deepcw_distill.export runs/s128x6/best.pt --out export/s128x6.onnx --i
 
 # 教師と比較（CPU、ONNX Runtime、SN比スイープ）
 python -m deepcw_distill.evaluate third_party/deepcw-engine/model.onnx export/s128x6.onnx export/s128x6_int8.onnx
+
+# W1AWの評価セットを作る（速度ごとに新しい順に2回分。--skip N で古い回を取れば学習用に分けられる）
+python -m deepcw_distill.w1aw fetch --out data/w1aw/raw --per-speed 2
+python -m deepcw_distill.w1aw build --raw data/w1aw/raw --out data/w1aw/eval.npz --device cuda
+
+# W1AWで評価（学習中のログ、ONNX比較、ストリーミング推論）
+python -m deepcw_distill.train --preset st96 --out runs/st96 --alpha 0.5 --kd-delay 4 --eval-w1aw data/w1aw/eval.npz
+python -m deepcw_distill.evaluate third_party/deepcw-engine/model.onnx export/st96.onnx --w1aw data/w1aw/eval.npz --snrs 99,0,-10,-13,-15
+python scripts/stream_decode.py export/st96_stream.onnx --w1aw data/w1aw/eval.npz --snr -10
 ```
+
+- `--eval-w1aw` を付けると、評価のたびに `log.jsonl` に `w1aw_cer`（既定はSNR 99, −10, −13で256区間）と教師の値が加わります。`best.pt` の選択は今までどおり合成の評価セットで行います。
+- MP3の読み込みには `soundfile`（requirements.txtに追加済み）を使います。ffmpegは不要です。
 
 - 学習中は2000ステップごとに固定の評価セット（+10, −10〜−16dB）でCERを測り、EMA重みの成績が最良のものを `best.pt` に保存します。ログは `runs/*/log.jsonl` です。
 - ROCmで `--amp bf16` が不安定なら `--amp fp16` を試してください。`--compile` は任意です。
@@ -172,6 +205,7 @@ deepcw_distill/
   train.py      蒸留ループ（CTC+KL、AMP、EMA、評価、チェックポイント）
   export.py     ONNX書き出し＋int8量子化
   evaluate.py   ONNXモデルのSN比スイープ比較
+  w1aw.py       ARRL W1AWコード練習の取得と、区間に切った評価セットの作成
 scripts/
   setup.sh            deepcw-engine を third_party/ に取得
   verify_teacher.py   教師の再現を確認
@@ -183,5 +217,6 @@ scripts/
 
 - 評価は11.5秒の窓1回＋greedyデコードです。アプリのような窓のスライドと継ぎ合わせは含みません。
 - 合成データだけでは、実際の手送りや混信への強さは測れません。段階4の実録音での確認が必要です。
+  W1AWの評価セットは実際の送信の符号ですが、雑音は合成の白色雑音で、伝搬（QSB、混信）は含みません。
 - `--attn-left/--attn-right` の局所アテンションは学習時のマスクだけです（キャッシュ推論はチャンク注意の `st*` のみ対応）。
 - ストリーミング生徒の精度（チャンク長と誤り率の関係）は、まだGPUで学習して確かめていません。
