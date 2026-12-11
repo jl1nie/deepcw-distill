@@ -1,0 +1,234 @@
+"""Conformer-CTC model with the same layout as DeepCW's model.onnx.
+
+The teacher (d_model=192, 6 layers, 6 heads, conv kernel 17, frontend 32/64/96)
+can be rebuilt with ``ModelConfig.teacher()`` and loaded from the ONNX file
+(see teacher.py). Students use the same class with smaller settings, so the
+input/output contract stays identical:
+
+    input  spectrogram [B, 1, T, 65]  (noise_q90_log1p normalised)
+    output log_probs   [B, (T-1)//2+1, 42]  (blank = 41)
+"""
+from __future__ import annotations
+
+import math
+from dataclasses import asdict, dataclass, field
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+
+@dataclass
+class ModelConfig:
+    freq_bins: int = 65
+    num_classes: int = 42
+    frontend_channels: tuple[int, ...] = (32, 64, 96)
+    frontend_groups: int = 8
+    d_model: int = 192
+    num_layers: int = 6
+    num_heads: int = 6
+    ffn_mult: int = 2
+    conv_kernel: int = 17
+    # "none" matches the exported teacher (BN was likely folded into the
+    # depthwise conv at export). Students train better with a real norm.
+    conv_norm: str = "batch"
+    dropout: float = 0.1
+    # Local attention (frames at the output rate, 30 ms each). None = full.
+    attn_left: int | None = None
+    attn_right: int | None = None
+    # Fake-quantise frontend activations like the teacher's QDQ nodes.
+    frontend_act_scales: tuple[float, ...] | None = None
+
+    @staticmethod
+    def teacher() -> "ModelConfig":
+        return ModelConfig(conv_norm="none", dropout=0.0)
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+PRESETS: dict[str, dict] = {
+    # name: overrides on ModelConfig
+    "s128x6": dict(d_model=128, num_layers=6, num_heads=4, frontend_channels=(24, 48, 64), conv_kernel=17),
+    "s128x4": dict(d_model=128, num_layers=4, num_heads=4, frontend_channels=(24, 48, 64), conv_kernel=17),
+    "s96x6": dict(d_model=96, num_layers=6, num_heads=4, frontend_channels=(16, 32, 48), conv_kernel=17),
+    "s64x6": dict(d_model=64, num_layers=6, num_heads=4, frontend_channels=(16, 32, 32), conv_kernel=15),
+}
+
+
+def make_config(preset: str, **overrides) -> ModelConfig:
+    if preset == "teacher":
+        cfg = ModelConfig.teacher()
+    else:
+        cfg = ModelConfig(**PRESETS[preset])
+    for k, v in overrides.items():
+        if v is not None:
+            setattr(cfg, k, v)
+    return cfg
+
+
+def _fake_quant(x: torch.Tensor, scale: float) -> torch.Tensor:
+    return torch.clamp(torch.round(x / scale), -128, 127) * scale
+
+
+class Frontend(nn.Module):
+    def __init__(self, cfg: ModelConfig):
+        super().__init__()
+        chans = (1,) + tuple(cfg.frontend_channels)
+        strides = [(2, 2)] + [(1, 2)] * (len(cfg.frontend_channels) - 1)
+        self.convs = nn.ModuleList(
+            nn.Conv2d(chans[i], chans[i + 1], 3, stride=strides[i], padding=1, bias=False)
+            for i in range(len(cfg.frontend_channels))
+        )
+        self.norms = nn.ModuleList(nn.GroupNorm(cfg.frontend_groups, c) for c in cfg.frontend_channels)
+        self.act_scales = cfg.frontend_act_scales
+        f = cfg.freq_bins
+        for _ in cfg.frontend_channels:
+            f = (f - 1) // 2 + 1
+        self.out_freq = f
+        self.out_dim = cfg.frontend_channels[-1] * f
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:  # [B,1,T,F] -> [B,T',C*F']
+        for i, (conv, norm) in enumerate(zip(self.convs, self.norms)):
+            if self.act_scales is not None:
+                x = _fake_quant(x, self.act_scales[i])
+            x = F.relu(norm(conv(x)))
+        b, c, t, f = x.shape
+        return x.permute(0, 2, 1, 3).reshape(b, t, c * f)
+
+
+def sinusoidal_pe(length: int, dim: int, device, dtype) -> torch.Tensor:
+    pos = torch.arange(length, device=device, dtype=torch.float32).unsqueeze(1)
+    freq = torch.exp(torch.arange(0, dim, 2, device=device, dtype=torch.float32) * (-math.log(10000.0) / dim))
+    pe = torch.zeros(length, dim, device=device, dtype=torch.float32)
+    pe[:, 0::2] = torch.sin(pos * freq)
+    pe[:, 1::2] = torch.cos(pos * freq)
+    return pe.to(dtype)
+
+
+class FeedForward(nn.Module):
+    def __init__(self, d: int, mult: int, dropout: float):
+        super().__init__()
+        self.norm = nn.LayerNorm(d)
+        self.linear1 = nn.Linear(d, d * mult)
+        self.linear2 = nn.Linear(d * mult, d)
+        self.dropout = nn.Dropout(dropout)
+
+    def forward(self, x):
+        return self.dropout(self.linear2(self.dropout(F.silu(self.linear1(self.norm(x))))))
+
+
+class ConvModule(nn.Module):
+    def __init__(self, d: int, kernel: int, norm: str, dropout: float):
+        super().__init__()
+        self.norm = nn.LayerNorm(d)
+        self.pointwise_in = nn.Conv1d(d, 2 * d, 1)
+        self.depthwise = nn.Conv1d(d, d, kernel, padding=kernel // 2, groups=d)
+        if norm == "batch":
+            self.dw_norm = nn.BatchNorm1d(d)
+        elif norm == "layer":
+            self.dw_norm = nn.GroupNorm(1, d)
+        else:
+            self.dw_norm = nn.Identity()
+        self.pointwise_out = nn.Conv1d(d, d, 1)
+        self.dropout = nn.Dropout(dropout)
+
+    def forward(self, x):  # [B,T,D]
+        y = self.norm(x).transpose(1, 2)
+        y = F.glu(self.pointwise_in(y), dim=1)
+        y = F.silu(self.dw_norm(self.depthwise(y)))
+        y = self.pointwise_out(y)
+        return self.dropout(y.transpose(1, 2))
+
+
+class SelfAttention(nn.Module):
+    """Same parameter names as nn.MultiheadAttention (in_proj_*, out_proj) but
+    written with reshape(-1) so ONNX export keeps the time axis dynamic."""
+
+    def __init__(self, d: int, heads: int, dropout: float):
+        super().__init__()
+        self.heads = heads
+        self.in_proj_weight = nn.Parameter(torch.empty(3 * d, d))
+        self.in_proj_bias = nn.Parameter(torch.zeros(3 * d))
+        self.out_proj = nn.Linear(d, d)
+        self.dropout = dropout
+        nn.init.xavier_uniform_(self.in_proj_weight)
+
+    def forward(self, x, attn_mask=None):  # x [B,T,D]; attn_mask bool, True = masked
+        b, t, d = x.shape
+        qkv = F.linear(x, self.in_proj_weight, self.in_proj_bias)
+        qkv = qkv.reshape(b, -1, 3, self.heads, d // self.heads).permute(2, 0, 3, 1, 4)
+        q, k, v = qkv[0], qkv[1], qkv[2]
+        mask = None if attn_mask is None else ~attn_mask
+        y = F.scaled_dot_product_attention(q, k, v, attn_mask=mask,
+                                           dropout_p=self.dropout if self.training else 0.0)
+        y = y.transpose(1, 2).reshape(b, -1, d)
+        return self.out_proj(y)
+
+
+class ConformerBlock(nn.Module):
+    def __init__(self, cfg: ModelConfig):
+        super().__init__()
+        d = cfg.d_model
+        self.ffn1 = FeedForward(d, cfg.ffn_mult, cfg.dropout)
+        self.attn_norm = nn.LayerNorm(d)
+        self.self_attn = SelfAttention(d, cfg.num_heads, cfg.dropout)
+        self.attn_dropout = nn.Dropout(cfg.dropout)
+        self.conv_module = ConvModule(d, cfg.conv_kernel, cfg.conv_norm, cfg.dropout)
+        self.ffn2 = FeedForward(d, cfg.ffn_mult, cfg.dropout)
+        self.final_norm = nn.LayerNorm(d)
+
+    def forward(self, x, attn_mask=None):
+        x = x + 0.5 * self.ffn1(x)
+        y = self.attn_norm(x)
+        y = self.self_attn(y, attn_mask)
+        x = x + self.attn_dropout(y)
+        x = x + self.conv_module(x)
+        x = x + 0.5 * self.ffn2(x)
+        return self.final_norm(x)
+
+
+def local_attention_mask(t: int, left: int | None, right: int | None, device) -> torch.Tensor | None:
+    if left is None and right is None:
+        return None
+    i = torch.arange(t, device=device)
+    rel = i[None, :] - i[:, None]  # key - query
+    allowed = torch.ones(t, t, dtype=torch.bool, device=device)
+    if left is not None:
+        allowed = allowed & (rel >= -left)
+    if right is not None:
+        allowed = allowed & (rel <= right)
+    return ~allowed  # True = masked
+
+
+class ConformerCTC(nn.Module):
+    def __init__(self, cfg: ModelConfig):
+        super().__init__()
+        self.cfg = cfg
+        self.frontend = Frontend(cfg)
+        self.input_projection = nn.Linear(self.frontend.out_dim, cfg.d_model)
+        self.input_norm = nn.LayerNorm(cfg.d_model)
+        self.input_dropout = nn.Dropout(cfg.dropout)
+        self.encoder = nn.ModuleList(ConformerBlock(cfg) for _ in range(cfg.num_layers))
+        self.output_norm = nn.LayerNorm(cfg.d_model)
+        self.classifier = nn.Linear(cfg.d_model, cfg.num_classes)
+
+    def forward(self, spectrogram: torch.Tensor, return_hidden: bool = False):
+        x = self.frontend(spectrogram)
+        x = self.input_norm(self.input_projection(x))
+        x = x + sinusoidal_pe(x.shape[1], x.shape[2], x.device, x.dtype).unsqueeze(0)
+        x = self.input_dropout(x)
+        mask = local_attention_mask(x.shape[1], self.cfg.attn_left, self.cfg.attn_right, x.device)
+        hidden = []
+        for blk in self.encoder:
+            x = blk(x, mask)
+            hidden.append(x)
+        logits = self.classifier(self.output_norm(x))
+        log_probs = F.log_softmax(logits.float(), dim=-1)
+        if return_hidden:
+            return log_probs, logits, hidden
+        return log_probs
+
+
+def count_params(m: nn.Module) -> int:
+    return sum(p.numel() for p in m.parameters())

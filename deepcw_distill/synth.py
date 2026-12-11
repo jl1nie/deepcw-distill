@@ -1,0 +1,213 @@
+"""Synthetic CW clips with label text.
+
+SNR follows the DeepCW README: time-averaged signal power over the whole clip
+(about 50% keying duty) against noise power in a 2500 Hz bandwidth.
+"""
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+
+import numpy as np
+
+FS = 3200
+
+MORSE = {
+    "A": ".-", "B": "-...", "C": "-.-.", "D": "-..", "E": ".", "F": "..-.", "G": "--.", "H": "....",
+    "I": "..", "J": ".---", "K": "-.-", "L": ".-..", "M": "--", "N": "-.", "O": "---", "P": ".--.",
+    "Q": "--.-", "R": ".-.", "S": "...", "T": "-", "U": "..-", "V": "...-", "W": ".--", "X": "-..-",
+    "Y": "-.--", "Z": "--..", "0": "-----", "1": ".----", "2": "..---", "3": "...--", "4": "....-",
+    "5": ".....", "6": "-....", "7": "--...", "8": "---..", "9": "----.", "/": "-..-.", "?": "..--..",
+    ".": ".-.-.-", ",": "--..--",
+}
+CHARS = [",", ".", "/", "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "?"] + [chr(c) for c in range(65, 91)] + [" "]
+CHAR_TO_ID = {c: i for i, c in enumerate(CHARS)}
+BLANK = 41
+
+WORDS = (
+    "CQ DE TEST UR RST 599 5NN TU 73 88 GM GA GE NAME OP QTH RIG ANT WX HR ES FB BK K KN AGN PSE TNX QSL "
+    "QRZ QRL QRM QRN QSB QSO QSY QRP QRO SOTA POTA IOTA JCC JCG WKD CFM DR OM YL HW CPY SRI NR FER"
+).split()
+PREFIXES = "JA JH JR JE JF JG JI JJ JK JL JM JN JO JP JQ JS 7K 7L 8J K W N AA KH6 VE DL G F I EA OH SM UA BY BV HL VK ZL PY LU".split()
+LETTERS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+
+
+def callsign(r: np.random.Generator) -> str:
+    cs = r.choice(PREFIXES) + str(r.integers(0, 10)) + "".join(r.choice(list(LETTERS), r.integers(1, 4)))
+    if r.random() < 0.08:
+        cs += "/" + r.choice(["P", "M", "QRP", str(r.integers(0, 10))])
+    return cs
+
+
+def random_word(r: np.random.Generator) -> str:
+    u = r.random()
+    if u < 0.35:
+        return callsign(r)
+    if u < 0.70:
+        return r.choice(WORDS)
+    if u < 0.82:
+        return "".join(r.choice(list("0123456789"), r.integers(1, 5)))
+    pool = list(MORSE.keys())
+    return "".join(r.choice(pool, r.integers(1, 7)))
+
+
+@dataclass
+class KeyingParams:
+    wpm: float
+    dah_ratio: float = 3.0
+    jitter: float = 0.0        # std of element length, fraction of dit
+    char_stretch: float = 1.0  # Farnsworth-like spacing stretch
+    word_stretch: float = 1.0
+    rise_ms: float = 5.0
+
+
+def keying_envelope(r: np.random.Generator, words: list[str], kp: KeyingParams) -> tuple[np.ndarray, list[int]]:
+    """Return a 0/1-ish envelope and the sample index where each word ends."""
+    dit = 1.2 / kp.wpm
+    segs: list[tuple[float, float]] = []
+    word_end_t: list[float] = []
+    t = 0.0
+
+    def add(level: float, dur: float):
+        nonlocal t
+        dur = max(dur * (1.0 + kp.jitter * r.standard_normal()), 0.3 * dit)
+        segs.append((level, dur))
+        t += dur
+
+    for wi, w in enumerate(words):
+        if wi:
+            add(0, 7 * dit * kp.word_stretch)
+        for ci, c in enumerate(w):
+            if ci:
+                add(0, 3 * dit * kp.char_stretch)
+            for si, s in enumerate(MORSE[c]):
+                if si:
+                    add(0, dit)
+                add(1, dit if s == "." else kp.dah_ratio * dit)
+        word_end_t.append(t)
+    n = [int(round(d * FS)) for _, d in segs]
+    env = np.concatenate([np.full(k, lv, np.float32) for (lv, _), k in zip(segs, n)]) if segs else np.zeros(0, np.float32)
+    rise = max(1, int(kp.rise_ms * 1e-3 * FS))
+    k = np.hanning(2 * rise + 1).astype(np.float32)
+    k /= k.sum()
+    env = np.convolve(env, k, mode="same").astype(np.float32)
+    return env, [int(round(x * FS)) for x in word_end_t]
+
+
+def tone(n: int, f0: float, drift_hz: float, r: np.random.Generator) -> np.ndarray:
+    t = np.arange(n) / FS
+    f = f0 + drift_hz * (t / max(t[-1], 1e-6) if n > 1 else 0)
+    phase = 2 * np.pi * np.cumsum(f) / FS + r.random() * 2 * np.pi
+    return np.sin(phase).astype(np.float32)
+
+
+def qsb(n: int, r: np.random.Generator, depth: float) -> np.ndarray:
+    if depth <= 0:
+        return np.ones(n, np.float32)
+    t = np.arange(n) / FS
+    period = r.uniform(1.5, 10.0)
+    g = 1.0 - depth * 0.5 * (1 + np.sin(2 * np.pi * t / period + r.random() * 6.28))
+    return g.astype(np.float32)
+
+
+def noise_for_snr(r: np.random.Generator, signal: np.ndarray, snr_db: float) -> np.ndarray:
+    ps = float(np.mean(signal ** 2)) if signal.size else 1e-6
+    sigma2 = ps / 10 ** (snr_db / 10) * (FS / 2) / 2500.0
+    return r.normal(0.0, math.sqrt(max(sigma2, 1e-12)), signal.shape).astype(np.float32)
+
+
+def qrn(r: np.random.Generator, n: int, level: float) -> np.ndarray:
+    out = np.zeros(n, np.float32)
+    for _ in range(r.poisson(n / FS * r.uniform(0.2, 3.0))):
+        i = r.integers(0, n)
+        L = int(r.integers(5, 80))
+        burst = r.standard_normal(L).astype(np.float32) * np.exp(-np.arange(L) / (L / 4)).astype(np.float32)
+        out[i:i + L] += level * r.uniform(2, 15) * burst[: n - i]
+    return out
+
+
+@dataclass
+class Clip:
+    audio: np.ndarray
+    text: str
+    snr_db: float
+    wpm: float
+
+
+def make_clip(
+    r: np.random.Generator,
+    duration: float = 12.0,
+    snr_db: float | None = None,
+    wpm: float | None = None,
+    augment: bool = False,
+    empty_prob: float = 0.0,
+) -> Clip:
+    n = int(duration * FS)
+    if snr_db is None:
+        # Bias towards the weak-signal region where distillation matters most.
+        snr_db = float(r.choice([r.uniform(-18, -6), r.uniform(-6, 10)], p=[0.65, 0.35]))
+    if wpm is None:
+        wpm = float(r.uniform(12, 40) if augment else r.choice([15, 20, 25, 30]))
+    kp = KeyingParams(wpm=wpm)
+    f0 = float(r.uniform(550, 1050))
+    drift = 0.0
+    if augment:
+        kp.dah_ratio = float(r.uniform(2.6, 3.6)) if r.random() < 0.5 else 3.0
+        kp.jitter = float(r.uniform(0.0, 0.15)) if r.random() < 0.5 else 0.0
+        if r.random() < 0.2:
+            kp.char_stretch = float(r.uniform(1.0, 2.5))
+            kp.word_stretch = kp.char_stretch
+        kp.rise_ms = float(r.uniform(2, 8))
+        f0 = float(r.uniform(450, 1150))
+        drift = float(r.uniform(-10, 10)) if r.random() < 0.3 else 0.0
+
+    if empty_prob and r.random() < empty_prob:
+        sig = np.zeros(n, np.float32)
+        ref = 0.1 * tone(n, f0, 0, r)  # reference power for the noise level
+        audio = noise_for_snr(r, ref * 0.7, snr_db)
+        return Clip(_normalise(audio), "", snr_db, wpm)
+
+    # Build words until the clip is full, then drop the ones that overflow.
+    lead = int(r.uniform(0.2, 1.5) * FS)
+    words: list[str] = []
+    while True:
+        words.append(random_word(r))
+        env, ends = keying_envelope(r, words, kp)
+        if lead + len(env) > n - int(0.3 * FS) or len(words) > 40:
+            break
+    env, ends = keying_envelope(r, words, kp)
+    keep = [i for i, e in enumerate(ends) if lead + e <= n - int(0.3 * FS)]
+    if not keep:
+        words, env = [], np.zeros(0, np.float32)
+    else:
+        last = keep[-1]
+        words = words[: last + 1]
+        env = env[: ends[last] + int(0.01 * FS)]
+
+    full_env = np.zeros(n, np.float32)
+    full_env[lead: lead + len(env)] = env[: n - lead]
+    sig = full_env * tone(n, f0, drift, r)
+    if augment and r.random() < 0.3:
+        sig *= qsb(n, r, float(r.uniform(0.3, 0.9)))
+    noise = noise_for_snr(r, sig, snr_db)
+    audio = sig + noise
+    if augment and r.random() < 0.15:
+        audio += qrn(r, n, float(np.std(noise)))
+    if augment and r.random() < 0.15:
+        # Weaker interfering CW (>= 6 dB down) at another pitch; not labelled.
+        kq = KeyingParams(wpm=float(r.uniform(12, 35)))
+        qenv, _ = keying_envelope(r, [random_word(r) for _ in range(8)], kq)
+        qenv = np.resize(qenv, n)
+        foff = f0 + float(r.choice([-1, 1]) * r.uniform(80, 300))
+        foff = float(np.clip(foff, 420, 1180))
+        audio += 10 ** (-r.uniform(6, 15) / 20) * qenv * tone(n, foff, 0, r)
+    return Clip(_normalise(audio), " ".join(words), snr_db, wpm)
+
+
+def _normalise(x: np.ndarray) -> np.ndarray:
+    peak = float(np.max(np.abs(x))) if x.size else 1.0
+    return (x / max(peak, 1e-9) * 0.9).astype(np.float32)
+
+
+def encode(text: str) -> list[int]:
+    return [CHAR_TO_ID[c] for c in text]

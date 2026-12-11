@@ -1,0 +1,4 @@
+# torch is installed separately (ROCm build), see README
+numpy>=1.24
+onnx>=1.16
+onnxruntime>=1.17
