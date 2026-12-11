@@ -60,6 +60,9 @@ def onnx_to_state_dict(path: str | Path) -> tuple[dict[str, torch.Tensor], list[
         s = init[f"frontend_qdq_{i}_weight_scale"].astype(np.float32)
         z = init[f"frontend_qdq_{i}_weight_zero_point"].astype(np.float32)
         sd[f"frontend.convs.{i}.weight"] = (q - z[:, None, None, None]) * s[:, None, None, None]
+        zp = init[f"frontend_qdq_{i}_input_zero_point"]
+        if zp.dtype != np.uint8 or int(zp) != 0:
+            raise RuntimeError(f"unexpected activation zero point {zp!r} ({zp.dtype})")
         act_scales.append(float(init[f"frontend_qdq_{i}_input_scale"]))
         add = gn_layers[i]
         mul = next(n for n in nodes if n.output[0] == add.input[0])

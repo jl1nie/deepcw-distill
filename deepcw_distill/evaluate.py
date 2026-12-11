@@ -27,11 +27,15 @@ def main():
     ap.add_argument("--engine", default="third_party/deepcw-engine")
     ap.add_argument("--clips", type=int, default=80)
     ap.add_argument("--snrs", default="20,10,0,-8,-10,-12,-13,-14,-15,-16")
+    ap.add_argument("--peak-floor", type=float, default=1e-3,
+                    help="NOISE_LEVEL_MIN_RELATIVE_TO_PEAK in the reference preprocessing (0.001 = as shipped)")
     ap.add_argument("--json", help="also write results here")
     a = ap.parse_args()
 
     sys.path.insert(0, str(Path(a.engine) / "examples/python"))
+    import decode_morse  # noqa: E402
     from decode_morse import audio_to_spectrogram  # noqa: E402
+    decode_morse.NOISE_LEVEL_MIN_RELATIVE_TO_PEAK = a.peak_floor
     meta = json.load(open(Path(a.engine) / "model.onnx.json"))
 
     snrs = [float(s) for s in a.snrs.split(",")]

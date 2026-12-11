@@ -48,8 +48,10 @@ def parse_args():
     ap.add_argument("--tau", type=float, default=2.0)
     ap.add_argument("--blank-weight", type=float, default=1.0,
                     help="KL weight for frames where the teacher is >99%% blank")
-    ap.add_argument("--kd-max-snr", type=float, default=5.0,
-                    help="skip the KL term for synthetic clips above this SNR (the teacher misreads very clean signals)")
+    ap.add_argument("--peak-floor", type=float, default=1e-3,
+                    help="noise-floor clamp relative to the clip peak (same as the reference preprocessing)")
+    ap.add_argument("--kd-max-snr", type=float, default=None,
+                    help="optionally skip the KL term for synthetic clips above this SNR")
     ap.add_argument("--real-dir", help="folder of unlabeled .wav recordings")
     ap.add_argument("--real-frac", type=float, default=0.0)
     ap.add_argument("--workers", type=int, default=8)
@@ -79,13 +81,13 @@ def kd_loss(s_logp: torch.Tensor, t_logp: torch.Tensor, tau: float, blank_weight
 
 
 @torch.no_grad()
-def evaluate(model, eval_set, device, amp_dtype, teacher_cache=None, teacher=None):
+def evaluate(model, eval_set, device, amp_dtype, teacher_cache=None, teacher=None, peak_floor=1e-3):
     model.eval()
     res = {}
     for snr, (audio, refs) in eval_set.items():
         hyps = []
         for i in range(0, len(audio), 16):
-            x = spectrogram(torch.from_numpy(audio[i:i + 16]).to(device))
+            x = spectrogram(torch.from_numpy(audio[i:i + 16]).to(device), peak_floor)
             with torch.autocast(device.type, dtype=amp_dtype, enabled=amp_dtype is not None):
                 lp = model(x)
             hyps += [greedy(o) for o in lp.float().cpu().numpy()]
@@ -93,7 +95,7 @@ def evaluate(model, eval_set, device, amp_dtype, teacher_cache=None, teacher=Non
         if teacher is not None and teacher_cache is not None and snr not in teacher_cache:
             th = []
             for i in range(0, len(audio), 16):
-                x = spectrogram(torch.from_numpy(audio[i:i + 16]).to(device))
+                x = spectrogram(torch.from_numpy(audio[i:i + 16]).to(device), peak_floor)
                 th += [greedy(o) for o in teacher(x).float().cpu().numpy()]
             teacher_cache[snr] = cer(th, refs)
     model.train()
@@ -148,14 +150,16 @@ def main():
             break
         audio = batch["audio"].to(device, non_blocking=True)
         labeled = batch["labeled"].to(device)
-        x = spectrogram(audio)
+        x = spectrogram(audio, a.peak_floor)
         with torch.no_grad(), torch.autocast(device.type, dtype=amp_dtype,
                                              enabled=a.teacher_amp and amp_dtype is not None):
             t_lp = teacher(x).float()
         with torch.autocast(device.type, dtype=amp_dtype, enabled=amp_dtype is not None):
             s_lp = fwd(x).float()
         snr = batch["snr"].to(device)
-        kd_mask = (~(snr > a.kd_max_snr)).float()[:, None].expand(-1, s_lp.shape[1])  # NaN (real audio) -> keep
+        # NaN SNR (real audio) compares False, so real clips always keep the KL term.
+        kd_mask = torch.ones_like(snr) if a.kd_max_snr is None else (~(snr > a.kd_max_snr)).float()
+        kd_mask = kd_mask[:, None].expand(-1, s_lp.shape[1])
         kd = kd_loss(s_lp, t_lp, a.tau, a.blank_weight, kd_mask)
         ctc = torch.zeros((), device=device)
         if a.alpha > 0 and labeled.any():
@@ -186,7 +190,7 @@ def main():
                   f"gn {gn.item():.2f} lr {sched.get_last_lr()[0]:.2e} {100 / el:.2f} it/s", flush=True)
             t0 = time.time()
         if step % a.eval_every == 0 or step == a.steps:
-            res = evaluate(ema, eval_set, device, amp_dtype, teacher_cer, teacher)
+            res = evaluate(ema, eval_set, device, amp_dtype, teacher_cer, teacher, a.peak_floor)
             mean = float(np.mean(list(res.values())))
             row = {"step": step, "student_cer": res, "teacher_cer": teacher_cer, "mean": mean}
             print("eval", json.dumps(row), flush=True)

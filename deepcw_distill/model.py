@@ -68,7 +68,8 @@ def make_config(preset: str, **overrides) -> ModelConfig:
 
 
 def _fake_quant(x: torch.Tensor, scale: float) -> torch.Tensor:
-    return torch.clamp(torch.round(x / scale), -128, 127) * scale
+    # The teacher's activation QDQ uses uint8 with zero point 0, i.e. [0, 255*scale].
+    return torch.clamp(torch.round(x / scale), 0, 255) * scale
 
 
 class Frontend(nn.Module):

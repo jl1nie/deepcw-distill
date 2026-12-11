@@ -16,9 +16,12 @@ BIN_START = math.ceil(400.0 / (SAMPLE_RATE / FFT))      # 32
 BIN_STOP = math.floor(1200.0 / (SAMPLE_RATE / FFT)) + 1  # 97
 QUANTILE = 0.9
 RAYLEIGH = math.sqrt(-2.0 * math.log(1.0 - QUANTILE))
+# Lower bound of the noise estimate relative to the clip peak (reference: 1e-3).
+REF_PEAK_FLOOR = 1e-3
+PEAK_FLOOR = REF_PEAK_FLOOR
 
 
-def spectrogram(audio: torch.Tensor) -> torch.Tensor:
+def spectrogram(audio: torch.Tensor, peak_floor: float = PEAK_FLOOR) -> torch.Tensor:
     """audio [B, N] float32 -> [B, 1, T, 65] normalised spectrogram."""
     window = torch.hann_window(FFT, periodic=True, device=audio.device, dtype=torch.float32)
     spec = torch.stft(
@@ -30,7 +33,7 @@ def spectrogram(audio: torch.Tensor) -> torch.Tensor:
     k = math.floor(QUANTILE * (flat.shape[1] - 1)) + 1
     q = flat.kthvalue(k, dim=1).values / RAYLEIGH
     peak = flat.max(dim=1).values
-    noise = torch.maximum(torch.maximum(q, peak * 1e-3), torch.full_like(q, 1e-5))
+    noise = torch.maximum(torch.maximum(q, peak * peak_floor), torch.full_like(q, 1e-5))
     return torch.log1p(mag / noise[:, None, None]).unsqueeze(1)
 
 
