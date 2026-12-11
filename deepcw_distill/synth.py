@@ -144,8 +144,10 @@ def make_clip(
 ) -> Clip:
     n = int(duration * FS)
     if snr_db is None:
-        # Bias towards the weak-signal region where distillation matters most.
-        snr_db = float(r.choice([r.uniform(-18, -6), r.uniform(-6, 10)], p=[0.65, 0.35]))
+        # Bias towards the weak-signal region where distillation matters most, but keep
+        # strong and noise-free signals: without them students fail above ~20 dB.
+        snr_db = float(r.choice([r.uniform(-18, -6), r.uniform(-6, 10), r.uniform(10, 40), 99.0],
+                                p=[0.6, 0.3, 0.08, 0.02]))
     if wpm is None:
         wpm = float(r.uniform(12, 40) if augment else r.choice([15, 20, 25, 30]))
     kp = KeyingParams(wpm=wpm)

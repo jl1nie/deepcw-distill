@@ -68,7 +68,7 @@ def parse_args():
     ap.add_argument("--ema", type=float, default=0.999)
     ap.add_argument("--eval-every", type=int, default=2000)
     ap.add_argument("--eval-clips", type=int, default=64)
-    ap.add_argument("--eval-snrs", default="10,-10,-12,-14,-15,-16")
+    ap.add_argument("--eval-snrs", default="99,30,10,-10,-12,-14,-15,-16")
     ap.add_argument("--eval-w1aw", help="W1AW eval set (.npz from `deepcw_distill.w1aw build`); logged as w1aw_cer")
     ap.add_argument("--eval-w1aw-snrs", default="99,-10,-13", help="99 = clean recording")
     ap.add_argument("--eval-w1aw-clips", type=int, default=256)
