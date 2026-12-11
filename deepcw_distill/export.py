@@ -17,6 +17,17 @@ import torch
 from .model import ConformerCTC, ModelConfig
 
 
+def load_checkpoint(path: str) -> ConformerCTC:
+    ck = torch.load(path, map_location="cpu")
+    cfg_d = dict(ck["config"])
+    cfg_d["frontend_channels"] = tuple(cfg_d["frontend_channels"])
+    if cfg_d.get("frontend_act_scales") is not None:
+        cfg_d["frontend_act_scales"] = tuple(cfg_d["frontend_act_scales"])
+    model = ConformerCTC(ModelConfig(**cfg_d))
+    model.load_state_dict(ck["ema"] if "ema" in ck else ck["model"])
+    return model.eval()
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("checkpoint")
@@ -26,15 +37,8 @@ def main():
     ap.add_argument("--int8", action="store_true")
     a = ap.parse_args()
 
-    ck = torch.load(a.checkpoint, map_location="cpu")
-    cfg_d = dict(ck["config"])
-    cfg_d["frontend_channels"] = tuple(cfg_d["frontend_channels"])
-    if cfg_d.get("frontend_act_scales") is not None:
-        cfg_d["frontend_act_scales"] = tuple(cfg_d["frontend_act_scales"])
-    cfg = ModelConfig(**cfg_d)
-    model = ConformerCTC(cfg)
-    model.load_state_dict(ck["ema"] if "ema" in ck else ck["model"])
-    model.eval()
+    model = load_checkpoint(a.checkpoint)
+    cfg = model.cfg
 
     out = Path(a.out)
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -47,12 +51,31 @@ def main():
     shutil.copy(a.teacher_meta, str(out) + ".json")
     print("wrote", out)
 
+    targets = [out]
+    if cfg.chunk is not None and cfg.causal and cfg.pos == "rope":
+        from .streaming import StreamingStep, export_streaming_onnx
+        sp = out.with_name(out.stem + "_stream.onnx")
+        names = export_streaming_onnx(model, str(sp), a.opset)
+        meta = json.load(open(a.teacher_meta))
+        step = StreamingStep(model)
+        meta.update({
+            "streaming": True, "chunk_encoder_frames": cfg.chunk, "chunk_input_frames": 2 * cfg.chunk,
+            "left_context_frames": cfg.chunk * cfg.left_chunks,
+            "state_names": names,
+            "state_shapes": {n: list(v) for n, v in step.state_shapes(1).items()},
+            "onnx_input_layout": ["batch", "channel", "time(2*chunk)", "frequency"],
+        })
+        json.dump(meta, open(str(sp) + ".json", "w"), indent=2)
+        print("wrote", sp, f"(chunk {cfg.chunk} frames = {cfg.chunk * 0.03:.2f} s)")
+        targets.append(sp)
+
     if a.int8:
         from onnxruntime.quantization import QuantType, quantize_dynamic
-        q = out.with_name(out.stem + "_int8.onnx")
-        quantize_dynamic(str(out), str(q), op_types_to_quantize=["MatMul"], weight_type=QuantType.QInt8)
-        shutil.copy(a.teacher_meta, str(q) + ".json")
-        print("wrote", q)
+        for t in targets:
+            q = t.with_name(t.stem + "_int8.onnx")
+            quantize_dynamic(str(t), str(q), op_types_to_quantize=["MatMul"], weight_type=QuantType.QInt8)
+            shutil.copy(str(t) + ".json", str(q) + ".json")
+            print("wrote", q)
 
 
 if __name__ == "__main__":

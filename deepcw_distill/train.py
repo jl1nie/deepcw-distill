@@ -33,7 +33,10 @@ def parse_args():
     ap = argparse.ArgumentParser()
     ap.add_argument("--teacher", default="third_party/deepcw-engine/model.onnx")
     ap.add_argument("--preset", default="s128x6",
-                    help="s128x6 / s128x4 / s96x6 / s64x6 (from scratch) or svdR, e.g. svd48 (teacher factorised to rank R)")
+                    help="s128x6 / s128x4 / s96x6 / s64x6 (from scratch), svdR e.g. svd48 (teacher factorised "
+                         "to rank R), st96 / st128 (streaming)")
+    ap.add_argument("--chunk", type=int, help="streaming: chunk length in encoder frames (30 ms)")
+    ap.add_argument("--left-chunks", type=int, help="streaming: number of past chunks attended")
     ap.add_argument("--d-model", type=int)
     ap.add_argument("--layers", type=int)
     ap.add_argument("--heads", type=int)
@@ -48,6 +51,8 @@ def parse_args():
     ap.add_argument("--weight-decay", type=float, default=0.01)
     ap.add_argument("--alpha", type=float, default=0.3, help="weight of the CTC term")
     ap.add_argument("--tau", type=float, default=2.0)
+    ap.add_argument("--kd-delay", type=int, default=0,
+                    help="compare student frame t with teacher frame t-D (streaming students emit later)")
     ap.add_argument("--blank-weight", type=float, default=1.0,
                     help="KL weight for frames where the teacher is >99%% blank")
     ap.add_argument("--peak-floor", type=float, default=1e-3,
@@ -115,7 +120,7 @@ def main():
         amp_dtype = None
 
     cfg = make_config(a.preset, d_model=a.d_model, num_layers=a.layers, num_heads=a.heads,
-                      attn_left=a.attn_left, attn_right=a.attn_right)
+                      attn_left=a.attn_left, attn_right=a.attn_right, chunk=a.chunk, left_chunks=a.left_chunks)
     teacher = load_teacher(a.teacher).to(device)
     if cfg.rank is not None and a.preset.startswith("svd"):
         student = svd_student(teacher.cpu(), cfg.rank, cfg.dropout).to(device)
@@ -167,7 +172,11 @@ def main():
         # NaN SNR (real audio) compares False, so real clips always keep the KL term.
         kd_mask = torch.ones_like(snr) if a.kd_max_snr is None else (~(snr > a.kd_max_snr)).float()
         kd_mask = kd_mask[:, None].expand(-1, s_lp.shape[1])
-        kd = kd_loss(s_lp, t_lp, a.tau, a.blank_weight, kd_mask)
+        if a.kd_delay > 0:
+            D = a.kd_delay
+            kd = kd_loss(s_lp[:, D:], t_lp[:, :-D], a.tau, a.blank_weight, kd_mask[:, D:])
+        else:
+            kd = kd_loss(s_lp, t_lp, a.tau, a.blank_weight, kd_mask)
         ctc = torch.zeros((), device=device)
         if a.alpha > 0 and labeled.any():
             idx = labeled.nonzero().squeeze(1)

@@ -29,7 +29,7 @@ spectrogram [B,1,T,65]   3200Hz, STFT 256/48, 400–1200Hz, noise_q90_log1p
 | 0 | 教師の再現を確認（verify_teacher） | 数分 |
 | 1 | **`svd32` / `svd24`**：教師をSVDで低ランク化して初期値にし、蒸留で仕上げる | 短時間で収束する見込み |
 | 2 | `s128x6`（約163万）・`s96x6`（約92万）をゼロから蒸留して比較 | 7900 XTXで各数時間〜半日 |
-| 3 | 局所アテンション（`--attn-left 200 --attn-right 30` など）で先読みを制限し、遅延と精度の関係を見る | |
+| 3 | **ストリーミング生徒（`st96` / `st128`）**：チャンク長（＝先読み）を変えて遅延と精度の関係を見る | 各数時間 |
 | 4 | 実録音（ラベルなし）を `--real-dir` で混ぜてKLのみで追加学習 | |
 | 5 | ONNX書き出し＋MatMul int8量子化、SN比スイープで教師と比較 | |
 
@@ -75,6 +75,30 @@ L = α·CTC(生徒, 合成ラベル) + (1−α)·τ²·KL(教師_τ ‖ 生徒_�
 ランク32まではほぼそのまま使え、24以下で崩れ始めます。崩れた分を蒸留で取り戻せるかが段階1の確認点です。
 参考として、CPUで30ステップだけ回した `svd32` をint8化すると1.8MBになり、評価は教師とほぼ同じでした（`evaluate` で−13dB 4.1%、教師3.8%、40本）。
 
+### ストリーミング生徒（`--preset st96` / `st128`）
+
+アプリの現状（12秒の窓を1秒ごとに全部推論し直す）をやめ、チャンクごとに新しい分だけを計算します。
+
+| 部品 | 教師 | ストリーミング生徒 |
+|---|---|---|
+| 前段の畳み込み | 時間方向に左右1フレームずつ、GroupNorm（時間方向にも統計を取る） | 過去2フレームだけを見る因果畳み込み、BatchNorm（推論時はフレームごと） |
+| 位置エンコーディング | 先頭からの絶対位置（sin/cos） | RoPE（相対位置。キャッシュとの相性がよい） |
+| アテンション | 窓全体 | チャンク注意：自分のチャンク全体＋過去 `left_chunks` チャンク |
+| depthwise畳み込み | 左右対称 k=17（1層8フレーム、6層で約1.4秒先読み） | 因果 k=15（先読みなし） |
+
+既定はチャンク16フレーム（0.48秒）、過去10チャンク（4.8秒）です。先読みは同じチャンク内の残りフレームだけなので、
+**遅延 ≈ チャンク長 0.48秒 ＋ STFTの先読み 40ms** になります。
+
+- `deepcw_distill/streaming.py` の `StreamingStep` が1チャンクずつ推論します。前段・K/V・depthwiseの状態を入出力として持つので、
+  **入出力の形が固定**のONNXになります（Core MLでも固定形状のまま使えます）。
+- `scripts/check_streaming.py` で、チャンクごとの推論が全系列の推論と一致することを確認できます（手元では最大誤差1e-6、argmax一致100%）。
+- 速さ（未学習のst96、1スレッドCPU、ONNX Runtime）：**1チャンク約2.0ms＝音声1秒あたり約4.2ms**。
+  今の方式（12秒の窓を毎秒推論し直す）は教師で1秒あたり約63msなので、約1/15です。
+- 生徒は教師より遅れて文字を出しやすいので、`--kd-delay D` で「生徒のフレームt」と「教師のフレームt−D」を比べるようにできます。
+  既定は0なので、ストリーミングでは4前後から試してください。CTCの重み `--alpha` も0.5程度に上げるのがおすすめです。
+- 正規化（ノイズレベルの推定）は、学習では従来どおりクリップ全体から、推論では `scripts/stream_decode.py` が過去6秒のバッファから推定します。
+  この差による劣化は `stream_decode.py --synthetic` で確認できます。
+
 ### 合成データ（`deepcw_distill/synth.py`）
 
 学習中にその場で生成します。速度12–40WPM、長点比2.6–3.6、手送りのばらつき、Farnsworth風の間隔、立ち上がり2–8ms、
@@ -113,7 +137,17 @@ python -m deepcw_distill.train --preset s128x6 --attn-left 200 --attn-right 30 -
 # 実録音を20%混ぜて追加学習
 python -m deepcw_distill.train --preset s128x6 --resume runs/s128x6/last.pt --real-dir ~/cw_recordings --real-frac 0.2 --out runs/s128x6_real
 
-# ONNXに書き出し（int8版も）
+# ストリーミング生徒（チャンク0.48秒、過去4.8秒）
+python -m deepcw_distill.train --preset st96 --out runs/st96 --alpha 0.5 --kd-delay 4
+python -m deepcw_distill.train --preset st96 --chunk 8 --out runs/st96_c8 --alpha 0.5 --kd-delay 4   # 0.24秒
+
+# ONNXに書き出し（int8版も）。ストリーミング生徒は *_stream.onnx も出力
+python -m deepcw_distill.export runs/st96/best.pt --out export/st96.onnx --int8
+python scripts/check_streaming.py --checkpoint runs/st96/best.pt
+python scripts/stream_decode.py export/st96_stream.onnx --wav some_cw.wav
+python scripts/stream_decode.py export/st96_stream.onnx --synthetic 80 --snr -12
+
+# 通常のONNXに書き出し（int8版も）
 python -m deepcw_distill.export runs/s128x6/best.pt --out export/s128x6.onnx --int8
 
 # 教師と比較（CPU、ONNX Runtime、SN比スイープ）
@@ -130,6 +164,7 @@ python -m deepcw_distill.evaluate third_party/deepcw-engine/model.onnx export/s1
 deepcw_distill/
   model.py      Conformer-CTC（教師と同じ構造、プリセット、局所アテンション、低ランク射影）
   svd_init.py   教師を切り詰めSVDで低ランク生徒に変換
+  streaming.py  ストリーミング生徒のチャンク推論（固定形状ONNX書き出し）
   teacher.py    model.onnx → PyTorch
   features.py   参照実装と一致するGPUスペクトログラム
   synth.py      合成CW（ラベル付き）
@@ -140,10 +175,13 @@ deepcw_distill/
 scripts/
   setup.sh            deepcw-engine を third_party/ に取得
   verify_teacher.py   教師の再現を確認
+  check_streaming.py  チャンク推論＝全系列推論の確認と速度測定
+  stream_decode.py    ストリーミング推論の参照実装（numpy + onnxruntime、逐次STFT・逐次正規化・逐次CTC）
 ```
 
 ## 既知の制約
 
 - 評価は11.5秒の窓1回＋greedyデコードです。アプリのような窓のスライドと継ぎ合わせは含みません。
 - 合成データだけでは、実際の手送りや混信への強さは測れません。段階4の実録音での確認が必要です。
-- 局所アテンションは学習時のマスクだけです。キャッシュを使うストリーミング推論の書き出しは未実装です。
+- `--attn-left/--attn-right` の局所アテンションは学習時のマスクだけです（キャッシュ推論はチャンク注意の `st*` のみ対応）。
+- ストリーミング生徒の精度（チャンク長と誤り率の関係）は、まだGPUで学習して確かめていません。

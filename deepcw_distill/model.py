@@ -41,6 +41,17 @@ class ModelConfig:
     # Low-rank factorisation of every encoder projection (FFN, attention,
     # conv-module pointwise): W [out,in] ~= B [out,r] @ A [r,in]. None = full rank.
     rank: int | None = None
+    # --- streaming (see streaming.py) ---
+    # causal: frontend convs see only past frames, depthwise conv is causal.
+    causal: bool = False
+    # "group" (teacher) normalises over time; "batch" is per-frame at inference.
+    frontend_norm: str = "group"
+    # "abs" sinusoidal (teacher) or "rope" (relative, streaming-friendly).
+    pos: str = "abs"
+    # Chunked attention: a frame attends to its own chunk (all of it) and the
+    # previous left_chunks chunks. Frames are 30 ms at the encoder rate.
+    chunk: int | None = None
+    left_chunks: int = 10
 
     @staticmethod
     def teacher() -> "ModelConfig":
@@ -56,6 +67,11 @@ PRESETS: dict[str, dict] = {
     "s128x4": dict(d_model=128, num_layers=4, num_heads=4, frontend_channels=(24, 48, 64), conv_kernel=17),
     "s96x6": dict(d_model=96, num_layers=6, num_heads=4, frontend_channels=(16, 32, 48), conv_kernel=17),
     "s64x6": dict(d_model=64, num_layers=6, num_heads=4, frontend_channels=(16, 32, 32), conv_kernel=15),
+    # Streaming students: causal frontend/convs, RoPE, chunk 16 (0.48 s), 10 past chunks (4.8 s).
+    "st128": dict(d_model=128, num_layers=6, num_heads=4, frontend_channels=(24, 48, 64), conv_kernel=15,
+                  causal=True, frontend_norm="batch", pos="rope", chunk=16, left_chunks=10),
+    "st96": dict(d_model=96, num_layers=6, num_heads=4, frontend_channels=(16, 32, 48), conv_kernel=15,
+                 causal=True, frontend_norm="batch", pos="rope", chunk=16, left_chunks=10),
 }
 
 
@@ -103,11 +119,16 @@ class Frontend(nn.Module):
         super().__init__()
         chans = (1,) + tuple(cfg.frontend_channels)
         strides = [(2, 2)] + [(1, 2)] * (len(cfg.frontend_channels) - 1)
+        self.causal = cfg.causal
+        # causal: pad time on the left only (2 past frames), frequency on both sides
         self.convs = nn.ModuleList(
-            nn.Conv2d(chans[i], chans[i + 1], 3, stride=strides[i], padding=1, bias=False)
+            nn.Conv2d(chans[i], chans[i + 1], 3, stride=strides[i], padding=0 if cfg.causal else 1, bias=False)
             for i in range(len(cfg.frontend_channels))
         )
-        self.norms = nn.ModuleList(nn.GroupNorm(cfg.frontend_groups, c) for c in cfg.frontend_channels)
+        if cfg.frontend_norm == "batch":
+            self.norms = nn.ModuleList(nn.BatchNorm2d(c) for c in cfg.frontend_channels)
+        else:
+            self.norms = nn.ModuleList(nn.GroupNorm(cfg.frontend_groups, c) for c in cfg.frontend_channels)
         self.act_scales = cfg.frontend_act_scales
         f = cfg.freq_bins
         for _ in cfg.frontend_channels:
@@ -119,6 +140,8 @@ class Frontend(nn.Module):
         for i, (conv, norm) in enumerate(zip(self.convs, self.norms)):
             if self.act_scales is not None:
                 x = _fake_quant(x, self.act_scales[i])
+            if self.causal:
+                x = F.pad(x, (1, 1, 2, 0))
             x = F.relu(norm(conv(x)))
         b, c, t, f = x.shape
         return x.permute(0, 2, 1, 3).reshape(b, t, c * f)
@@ -131,6 +154,20 @@ def sinusoidal_pe(length: int, dim: int, device, dtype) -> torch.Tensor:
     pe[:, 0::2] = torch.sin(pos * freq)
     pe[:, 1::2] = torch.cos(pos * freq)
     return pe.to(dtype)
+
+
+def rope(x: torch.Tensor, pos: torch.Tensor) -> torch.Tensor:
+    """Rotary position embedding. x [B,H,T,dh], pos [T] (float, may be negative)."""
+    dh = x.shape[-1]
+    half = dh // 2
+    freq = torch.exp(torch.arange(half, device=x.device, dtype=torch.float32) * (-math.log(10000.0) / half))
+    ang = pos.float()[:, None] * freq[None, :]
+    cos, sin = ang.cos().to(x.dtype), ang.sin().to(x.dtype)
+    x1, x2 = x[..., :half], x[..., half:2 * half]
+    out = torch.cat([x1 * cos - x2 * sin, x1 * sin + x2 * cos], dim=-1)
+    if dh % 2:
+        out = torch.cat([out, x[..., -1:]], dim=-1)
+    return out
 
 
 class FeedForward(nn.Module):
@@ -146,12 +183,15 @@ class FeedForward(nn.Module):
 
 
 class ConvModule(nn.Module):
-    def __init__(self, d: int, kernel: int, norm: str, dropout: float, rank: int | None = None):
+    def __init__(self, d: int, kernel: int, norm: str, dropout: float, rank: int | None = None,
+                 causal: bool = False):
         super().__init__()
+        self.causal = causal
+        self.kernel = kernel
         self.norm = nn.LayerNorm(d)
         # 1x1 convolutions written as Linear on [B,T,D] (same maths as Conv1d k=1)
         self.pointwise_in = make_proj(d, 2 * d, rank)
-        self.depthwise = nn.Conv1d(d, d, kernel, padding=kernel // 2, groups=d)
+        self.depthwise = nn.Conv1d(d, d, kernel, padding=0 if causal else kernel // 2, groups=d)
         if norm == "batch":
             self.dw_norm = nn.BatchNorm1d(d)
         elif norm == "layer":
@@ -163,6 +203,8 @@ class ConvModule(nn.Module):
 
     def forward(self, x):  # [B,T,D]
         y = F.glu(self.pointwise_in(self.norm(x)), dim=-1).transpose(1, 2)
+        if self.causal:
+            y = F.pad(y, (self.kernel - 1, 0))
         y = F.silu(self.dw_norm(self.depthwise(y))).transpose(1, 2)
         return self.dropout(self.pointwise_out(y))
 
@@ -184,11 +226,17 @@ class SelfAttention(nn.Module):
         self.out_proj = make_proj(d, d, rank)
         self.dropout = dropout
 
-    def forward(self, x, attn_mask=None):  # x [B,T,D]; attn_mask bool, True = masked
+    def qkv(self, x):
         b, t, d = x.shape
         qkv = F.linear(x, self.in_proj_weight, self.in_proj_bias) if self.in_proj is None else self.in_proj(x)
         qkv = qkv.reshape(b, -1, 3, self.heads, d // self.heads).permute(2, 0, 3, 1, 4)
-        q, k, v = qkv[0], qkv[1], qkv[2]
+        return qkv[0], qkv[1], qkv[2]
+
+    def forward(self, x, attn_mask=None, pos=None):  # x [B,T,D]; attn_mask bool, True = masked
+        b, t, d = x.shape
+        q, k, v = self.qkv(x)
+        if pos is not None:
+            q, k = rope(q, pos), rope(k, pos)
         mask = None if attn_mask is None else ~attn_mask
         y = F.scaled_dot_product_attention(q, k, v, attn_mask=mask,
                                            dropout_p=self.dropout if self.training else 0.0)
@@ -204,14 +252,14 @@ class ConformerBlock(nn.Module):
         self.attn_norm = nn.LayerNorm(d)
         self.self_attn = SelfAttention(d, cfg.num_heads, cfg.dropout, cfg.rank)
         self.attn_dropout = nn.Dropout(cfg.dropout)
-        self.conv_module = ConvModule(d, cfg.conv_kernel, cfg.conv_norm, cfg.dropout, cfg.rank)
+        self.conv_module = ConvModule(d, cfg.conv_kernel, cfg.conv_norm, cfg.dropout, cfg.rank, cfg.causal)
         self.ffn2 = FeedForward(d, cfg.ffn_mult, cfg.dropout, cfg.rank)
         self.final_norm = nn.LayerNorm(d)
 
-    def forward(self, x, attn_mask=None):
+    def forward(self, x, attn_mask=None, pos=None):
         x = x + 0.5 * self.ffn1(x)
         y = self.attn_norm(x)
-        y = self.self_attn(y, attn_mask)
+        y = self.self_attn(y, attn_mask, pos)
         x = x + self.attn_dropout(y)
         x = x + self.conv_module(x)
         x = x + 0.5 * self.ffn2(x)
@@ -231,6 +279,13 @@ def local_attention_mask(t: int, left: int | None, right: int | None, device) ->
     return ~allowed  # True = masked
 
 
+def chunk_attention_mask(t: int, chunk: int, left_chunks: int, device) -> torch.Tensor:
+    c = torch.arange(t, device=device) // chunk
+    rel = c[None, :] - c[:, None]  # key chunk - query chunk
+    allowed = (rel <= 0) & (rel >= -left_chunks)
+    return ~allowed
+
+
 class ConformerCTC(nn.Module):
     def __init__(self, cfg: ModelConfig):
         super().__init__()
@@ -246,12 +301,19 @@ class ConformerCTC(nn.Module):
     def forward(self, spectrogram: torch.Tensor, return_hidden: bool = False):
         x = self.frontend(spectrogram)
         x = self.input_norm(self.input_projection(x))
-        x = x + sinusoidal_pe(x.shape[1], x.shape[2], x.device, x.dtype).unsqueeze(0)
+        pos = None
+        if self.cfg.pos == "rope":
+            pos = torch.arange(x.shape[1], device=x.device, dtype=torch.float32)
+        else:
+            x = x + sinusoidal_pe(x.shape[1], x.shape[2], x.device, x.dtype).unsqueeze(0)
         x = self.input_dropout(x)
-        mask = local_attention_mask(x.shape[1], self.cfg.attn_left, self.cfg.attn_right, x.device)
+        if self.cfg.chunk is not None:
+            mask = chunk_attention_mask(x.shape[1], self.cfg.chunk, self.cfg.left_chunks, x.device)
+        else:
+            mask = local_attention_mask(x.shape[1], self.cfg.attn_left, self.cfg.attn_right, x.device)
         hidden = []
         for blk in self.encoder:
-            x = blk(x, mask)
+            x = blk(x, mask, pos)
             hidden.append(x)
         logits = self.classifier(self.output_norm(x))
         log_probs = F.log_softmax(logits.float(), dim=-1)
