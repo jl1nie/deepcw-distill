@@ -144,7 +144,9 @@ def main():
     step = 0
     best = math.inf
     if a.resume:
-        ck = torch.load(a.resume, map_location=device)
+        # Load to CPU: with map_location=device AdamW's "step" counters land on the GPU, and
+        # the non-capturable optimizer then syncs on every param each step (~40% slower).
+        ck = torch.load(a.resume, map_location="cpu")
         student.load_state_dict(ck["model"]); ema.load_state_dict(ck["ema"])
         opt.load_state_dict(ck["opt"]); sched.load_state_dict(ck["sched"])
         step, best = ck["step"], ck.get("best", math.inf)
