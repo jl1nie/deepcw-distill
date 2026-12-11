@@ -69,6 +69,10 @@ def onnx_to_state_dict(path: str | Path) -> tuple[dict[str, torch.Tensor], list[
         sd[f"frontend.norms.{i}.weight"] = init[mul.input[1]].reshape(-1)
         sd[f"frontend.norms.{i}.bias"] = init[add.input[1]].reshape(-1)
 
+    # 1x1 Conv1d weights [out, in, 1] -> Linear weights [out, in]
+    for k in list(sd):
+        if ".pointwise_" in k and k.endswith(".weight") and sd[k].ndim == 3:
+            sd[k] = sd[k][:, :, 0]
     return {k: torch.from_numpy(np.array(v, dtype=np.float32)) for k, v in sd.items()}, act_scales
 
 

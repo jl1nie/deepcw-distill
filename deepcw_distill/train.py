@@ -25,13 +25,15 @@ from .decode import cer, greedy
 from .features import spectrogram
 from .model import ConformerCTC, count_params, make_config
 from .synth import BLANK
+from .svd_init import svd_student
 from .teacher import load_teacher
 
 
 def parse_args():
     ap = argparse.ArgumentParser()
     ap.add_argument("--teacher", default="third_party/deepcw-engine/model.onnx")
-    ap.add_argument("--preset", default="s128x6")
+    ap.add_argument("--preset", default="s128x6",
+                    help="s128x6 / s128x4 / s96x6 / s64x6 (from scratch) or svdR, e.g. svd48 (teacher factorised to rank R)")
     ap.add_argument("--d-model", type=int)
     ap.add_argument("--layers", type=int)
     ap.add_argument("--heads", type=int)
@@ -114,8 +116,13 @@ def main():
 
     cfg = make_config(a.preset, d_model=a.d_model, num_layers=a.layers, num_heads=a.heads,
                       attn_left=a.attn_left, attn_right=a.attn_right)
-    student = ConformerCTC(cfg).to(device)
     teacher = load_teacher(a.teacher).to(device)
+    if cfg.rank is not None and a.preset.startswith("svd"):
+        student = svd_student(teacher.cpu(), cfg.rank, cfg.dropout).to(device)
+        teacher.to(device)
+        cfg = student.cfg
+    else:
+        student = ConformerCTC(cfg).to(device)
     ema = copy.deepcopy(student).eval()
     for p in ema.parameters():
         p.requires_grad_(False)

@@ -38,6 +38,9 @@ class ModelConfig:
     attn_right: int | None = None
     # Fake-quantise frontend activations like the teacher's QDQ nodes.
     frontend_act_scales: tuple[float, ...] | None = None
+    # Low-rank factorisation of every encoder projection (FFN, attention,
+    # conv-module pointwise): W [out,in] ~= B [out,r] @ A [r,in]. None = full rank.
+    rank: int | None = None
 
     @staticmethod
     def teacher() -> "ModelConfig":
@@ -59,12 +62,35 @@ PRESETS: dict[str, dict] = {
 def make_config(preset: str, **overrides) -> ModelConfig:
     if preset == "teacher":
         cfg = ModelConfig.teacher()
+    elif preset.startswith("svd"):
+        # Teacher layout with every encoder projection factorised to rank r,
+        # initialised from the teacher by SVD (see svd_init.py).
+        cfg = ModelConfig.teacher()
+        cfg.rank = int(preset[3:])
+        cfg.dropout = 0.05
     else:
         cfg = ModelConfig(**PRESETS[preset])
     for k, v in overrides.items():
         if v is not None:
             setattr(cfg, k, v)
     return cfg
+
+
+class LowRankLinear(nn.Module):
+    def __init__(self, d_in: int, d_out: int, rank: int, bias: bool = True):
+        super().__init__()
+        self.A = nn.Linear(d_in, rank, bias=False)
+        self.B = nn.Linear(rank, d_out, bias=bias)
+
+    def forward(self, x):
+        return self.B(self.A(x))
+
+
+def make_proj(d_in: int, d_out: int, rank: int | None, bias: bool = True) -> nn.Module:
+    if rank is None or rank * (d_in + d_out) >= d_in * d_out:
+        # dense when factorising would not save parameters
+        return nn.Linear(d_in, d_out, bias=bias)
+    return LowRankLinear(d_in, d_out, rank, bias)
 
 
 def _fake_quant(x: torch.Tensor, scale: float) -> torch.Tensor:
@@ -108,11 +134,11 @@ def sinusoidal_pe(length: int, dim: int, device, dtype) -> torch.Tensor:
 
 
 class FeedForward(nn.Module):
-    def __init__(self, d: int, mult: int, dropout: float):
+    def __init__(self, d: int, mult: int, dropout: float, rank: int | None = None):
         super().__init__()
         self.norm = nn.LayerNorm(d)
-        self.linear1 = nn.Linear(d, d * mult)
-        self.linear2 = nn.Linear(d * mult, d)
+        self.linear1 = make_proj(d, d * mult, rank)
+        self.linear2 = make_proj(d * mult, d, rank)
         self.dropout = nn.Dropout(dropout)
 
     def forward(self, x):
@@ -120,10 +146,11 @@ class FeedForward(nn.Module):
 
 
 class ConvModule(nn.Module):
-    def __init__(self, d: int, kernel: int, norm: str, dropout: float):
+    def __init__(self, d: int, kernel: int, norm: str, dropout: float, rank: int | None = None):
         super().__init__()
         self.norm = nn.LayerNorm(d)
-        self.pointwise_in = nn.Conv1d(d, 2 * d, 1)
+        # 1x1 convolutions written as Linear on [B,T,D] (same maths as Conv1d k=1)
+        self.pointwise_in = make_proj(d, 2 * d, rank)
         self.depthwise = nn.Conv1d(d, d, kernel, padding=kernel // 2, groups=d)
         if norm == "batch":
             self.dw_norm = nn.BatchNorm1d(d)
@@ -131,33 +158,35 @@ class ConvModule(nn.Module):
             self.dw_norm = nn.GroupNorm(1, d)
         else:
             self.dw_norm = nn.Identity()
-        self.pointwise_out = nn.Conv1d(d, d, 1)
+        self.pointwise_out = make_proj(d, d, rank)
         self.dropout = nn.Dropout(dropout)
 
     def forward(self, x):  # [B,T,D]
-        y = self.norm(x).transpose(1, 2)
-        y = F.glu(self.pointwise_in(y), dim=1)
-        y = F.silu(self.dw_norm(self.depthwise(y)))
-        y = self.pointwise_out(y)
-        return self.dropout(y.transpose(1, 2))
+        y = F.glu(self.pointwise_in(self.norm(x)), dim=-1).transpose(1, 2)
+        y = F.silu(self.dw_norm(self.depthwise(y))).transpose(1, 2)
+        return self.dropout(self.pointwise_out(y))
 
 
 class SelfAttention(nn.Module):
     """Same parameter names as nn.MultiheadAttention (in_proj_*, out_proj) but
     written with reshape(-1) so ONNX export keeps the time axis dynamic."""
 
-    def __init__(self, d: int, heads: int, dropout: float):
+    def __init__(self, d: int, heads: int, dropout: float, rank: int | None = None):
         super().__init__()
         self.heads = heads
-        self.in_proj_weight = nn.Parameter(torch.empty(3 * d, d))
-        self.in_proj_bias = nn.Parameter(torch.zeros(3 * d))
-        self.out_proj = nn.Linear(d, d)
+        if rank is None:
+            self.in_proj_weight = nn.Parameter(torch.empty(3 * d, d))
+            self.in_proj_bias = nn.Parameter(torch.zeros(3 * d))
+            nn.init.xavier_uniform_(self.in_proj_weight)
+            self.in_proj = None
+        else:
+            self.in_proj = make_proj(d, 3 * d, rank)
+        self.out_proj = make_proj(d, d, rank)
         self.dropout = dropout
-        nn.init.xavier_uniform_(self.in_proj_weight)
 
     def forward(self, x, attn_mask=None):  # x [B,T,D]; attn_mask bool, True = masked
         b, t, d = x.shape
-        qkv = F.linear(x, self.in_proj_weight, self.in_proj_bias)
+        qkv = F.linear(x, self.in_proj_weight, self.in_proj_bias) if self.in_proj is None else self.in_proj(x)
         qkv = qkv.reshape(b, -1, 3, self.heads, d // self.heads).permute(2, 0, 3, 1, 4)
         q, k, v = qkv[0], qkv[1], qkv[2]
         mask = None if attn_mask is None else ~attn_mask
@@ -171,12 +200,12 @@ class ConformerBlock(nn.Module):
     def __init__(self, cfg: ModelConfig):
         super().__init__()
         d = cfg.d_model
-        self.ffn1 = FeedForward(d, cfg.ffn_mult, cfg.dropout)
+        self.ffn1 = FeedForward(d, cfg.ffn_mult, cfg.dropout, cfg.rank)
         self.attn_norm = nn.LayerNorm(d)
-        self.self_attn = SelfAttention(d, cfg.num_heads, cfg.dropout)
+        self.self_attn = SelfAttention(d, cfg.num_heads, cfg.dropout, cfg.rank)
         self.attn_dropout = nn.Dropout(cfg.dropout)
-        self.conv_module = ConvModule(d, cfg.conv_kernel, cfg.conv_norm, cfg.dropout)
-        self.ffn2 = FeedForward(d, cfg.ffn_mult, cfg.dropout)
+        self.conv_module = ConvModule(d, cfg.conv_kernel, cfg.conv_norm, cfg.dropout, cfg.rank)
+        self.ffn2 = FeedForward(d, cfg.ffn_mult, cfg.dropout, cfg.rank)
         self.final_norm = nn.LayerNorm(d)
 
     def forward(self, x, attn_mask=None):
