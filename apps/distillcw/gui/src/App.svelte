@@ -51,6 +51,7 @@
   let duration = $state<number | null>(null);
   let channels = $state<ChannelDto[]>([]);
   let focus = $state<number | null>(null);
+  let lastWorking = ''; // demo: the station whose channel was last focused for us
   let tick = $state(0);
   let rows = $state<Row[]>([]);
   let demo = $state<DemoDto | null>(null);
@@ -82,6 +83,7 @@
     channels = [];
     clearRows();
     focus = null;
+    lastWorking = '';
     store.clear();
     wf?.clear();
     showSettings = false;
@@ -211,6 +213,17 @@
     store.keep(new Set(s.channels.map((c) => c.id)));
     channels = s.channels;
     if (focus !== null && !s.channels.some((c) => c.id === focus)) focus = null;
+    // demo: when the operator starts answering a station, focus its channel (a click can
+    // still move the focus until the next station)
+    const w = s.demo?.working ?? null;
+    if (!w) lastWorking = '';
+    else if (`${w[0]}@${w[1].toFixed(0)}` !== lastWorking) {
+      const near = s.channels.filter((c) => Math.abs(c.f - w[1]) <= 25).sort((a, b) => Math.abs(a.f - w[1]) - Math.abs(b.f - w[1]))[0];
+      if (near) {
+        focus = near.id;
+        lastWorking = `${w[0]}@${w[1].toFixed(0)}`;
+      }
+    }
     if (focus === null && s.channels.length) {
       // follow the strongest channel until the user picks one
       focus = [...s.channels].sort((a, b) => b.level_db - a.level_db)[0].id;
