@@ -1,0 +1,11 @@
+[package]
+name = "deepcw-skim"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "Decode a WAV file with the DeepCW skimmer engine and print each channel's text."
+
+[dependencies]
+deepcw-skimmer-core = { path = "../core" }

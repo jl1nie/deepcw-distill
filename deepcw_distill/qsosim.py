@@ -5,14 +5,16 @@
     python -m deepcw_distill.qsosim --decoder steered --model export/st96p_stream.onnx --minutes 10 --rate 4
 
 The world: callers arrive as a Poisson process (`--rate` per minute), wait up to their
-patience, and call after each of our "TU <MY>" / "AGN?" / partial "<frag>?". Each caller
+patience, and call after each of our "TU" / "AGN?" / partial "<frag>?" -- mostly once,
+nearly all within 0.2-1.5 s -- and stop when they hear us transmit. Each caller
 has its own pitch (spread around ours), level, speed, keyer and Watterson-like fading
 (one complex Gaussian gain, continuous in time; the CCIR path delay is irrelevant for
 CW). The receiver adds white noise and runs a FAST AGC. At most `--max-callers` call
 at once.
 
-Protocol (DXpedition, "TU de call"): we send "<CALL> 5NN"; the station replies
-"TU 5NN" etc.; we send "TU <MY>" and log it. If we send a wrong call, the station it
+Protocol (DXpedition): a call fully copied is answered at once with "<CALL> 5NN"; the
+station replies "TU 5NN" etc.; we send "TU" (our call every 3-5 QSOs) and log it. A perfect
+decoder makes 240-300 QSO/h, as on the air. If we send a wrong call, the station it
 was meant for usually resends its call (costs time); sometimes it answers anyway
 and the QSO is busted (scored 0). Nothing copied -> partial call if a fragment is
 reliable, else "AGN?".
@@ -48,11 +50,18 @@ DT = 0.1                      # simulation step, s
 RESET_AFTER: float | None = 4.0   # streaming decoders: reset after this long with no character
 STEP = int(DT * FS)
 EXCH = {"5NN", "599", "TU", "R", "QSL", "73", "RR"}
-CALL_RE = re.compile(r"^(?=.*\d)(?=.*[A-Z])[A-Z0-9]{3,8}(/[A-Z0-9]{1,3})?$")
+# a complete call: 1-3 character prefix with a letter, area digit, 1-4 letter suffix, optional /x.
+# A copy missing its prefix ("2XZ") is a fragment, not a call.
+CALL_RE = re.compile(r"^(?=[A-Z0-9]{0,2}[A-Z])[A-Z0-9]{1,3}\d[A-Z]{1,4}(/[A-Z0-9]{1,3})?$")
 
 
 def is_call(w: str, my: str) -> bool:
     return w != my and w not in EXCH and w not in ("599", "5NN") and bool(CALL_RE.match(w))
+
+
+def strip_de(w: str, my: str) -> str:
+    """'DEJA1ABC' (DE run into the call) -> 'JA1ABC'."""
+    return w[2:] if w.startswith("DE") and is_call(w[2:], my) else w
 
 
 def is_fragment(w: str, my: str) -> bool:
@@ -90,6 +99,8 @@ class Tx:
     snr: float = 0.0
     word_ends: list = field(default_factory=list)   # absolute end time of each word
     seen: int = 0                                    # oracle: words already emitted
+    i0: int = 0
+    sig: np.ndarray | None = None                    # rendered signal, until it is on the air
 
 
 class World:
@@ -166,10 +177,38 @@ class World:
             g = np.interp(k, np.arange(len(c.gain)), c.gain.real) + 1j * np.interp(k, np.arange(len(c.gain)), c.gain.imag)
             z = z * g
         ps = 10 ** (c.snr / 10) * 2500.0 / (FS / 2)
-        self.raw[i0:i0 + n] += (np.sqrt(4 * ps) * z.real).astype(np.float32)
-        tx = Tx(c.call, text, t0, t0 + n / FS, c.f, c.snr, [t0 + e / FS for e in ends])
+        sig = (np.sqrt(4 * ps) * z.real).astype(np.float32)
+        self.raw[i0:i0 + n] += sig
+        tx = Tx(c.call, text, t0, t0 + n / FS, c.f, c.snr, [t0 + e / FS for e in ends], i0=i0, sig=sig)
         self.txs.append(tx)
         return tx
+
+    def stop_callers(self, t: float):
+        """Callers hear us start and stop by 0.2 s: calls not begun are dropped, calls under way
+        cut off (5 ms fade)."""
+        cut = int((t + 0.2) * FS)
+        fade = int(0.005 * FS)
+        keep = []
+        for tx in self.txs:
+            if tx.who and tx.sig is not None and tx.i0 + len(tx.sig) > cut:
+                k = max(0, cut - tx.i0)
+                rem = tx.sig[k:].copy()
+                m = min(fade, len(rem))
+                rem[:m] *= 1.0 - np.arange(1, m + 1, dtype=np.float32) / m   # leave a fade-out
+                self.raw[tx.i0 + k:tx.i0 + len(tx.sig)] -= rem
+                if k == 0:
+                    continue                      # never went on the air
+                tx.sig = tx.sig[:k]
+                tx.t1 = cut / FS
+                tx.word_ends = [e for e in tx.word_ends if e <= tx.t1]
+            keep.append(tx)
+        self.txs = keep
+
+    @staticmethod
+    def _caller_text(r: np.random.Generator, call: str) -> str:
+        """In a pileup most callers send their call once, a few twice."""
+        u = r.random()
+        return f"{call} {call}" if u < 0.12 else f"DE {call}" if u < 0.17 else call
 
     def call_round(self, t_end: float, frag: str | None = None):
         """Callers answer our TU/AGN?/partial: staggered starts, max `max_callers` at once."""
@@ -186,8 +225,8 @@ class World:
         r.shuffle(cand)
         self.last_cycle = []
         for c in cand[: self.max_callers]:
-            delay = float(r.uniform(2.0, 4.0) if r.random() < 0.15 else r.uniform(0.2, 1.5))
-            self.transmit(c, pileup._call_text(r, c.call), t_end + delay)
+            delay = float(r.uniform(2.0, 3.5) if r.random() < 0.03 else r.uniform(0.2, 1.5))   # late starters are rare
+            self.transmit(c, self._caller_text(r, c.call), t_end + delay)
             self.last_cycle.append((t_end + delay, c.call))
 
     def answer(self, sent: str, t_end: float) -> tuple[str, Caller | None]:
@@ -211,16 +250,18 @@ class World:
                 return "bust", c
             self.transmit(c, f"{c.call} {c.call}", t_end + delay)   # resends its call
             return "correct", c
-        # nobody: a few impatient callers go again
-        for c in self.pool:
-            if r.random() < 0.3:
-                self.transmit(c, c.call, t_end + float(r.uniform(1.0, 2.5)))
+        # nobody: a few callers go again
+        for _ in range(int(r.integers(1, 4))):
+            if self.pool:
+                c = self.pool[int(r.integers(0, len(self.pool)))]
+                self.transmit(c, c.call, t_end + float(r.uniform(0.3, 1.5)))
         return "none", None
 
     def _tailenders(self, t_end: float, worked: Caller):
-        for c in self.pool:
-            if c is not worked and self.r.random() < 0.05:
-                self.transmit(c, c.call, t_end + float(self.r.uniform(0.5, 3.0)))
+        others = [c for c in self.pool if c is not worked]
+        if others and self.r.random() < 0.3:              # now and then one tail-ender
+            c = others[int(self.r.integers(0, len(others)))]
+            self.transmit(c, c.call, t_end + float(self.r.uniform(1.0, 3.0)))
 
     def active(self, t: float, audible_db: float = -12.0) -> bool:
         """Is anyone on the air now? (What the operator hears, whatever the decoder makes of it.)"""
@@ -241,6 +282,9 @@ class World:
         y = self.agc.process(x)
         self.rx[self.pos:i1] = y
         self.pos = i1
+        for tx in self.txs[-60:]:
+            if tx.sig is not None and tx.i0 + len(tx.sig) <= i1:
+                tx.sig = None
         return y
 
 
@@ -319,12 +363,19 @@ class _WordAssembler:
     def _flush(self, level_fn) -> list[Token]:
         if not self.cur:
             return []
-        txt = "".join(c for c, _, _ in self.cur)
+        tok = self.peek(level_fn)
+        self.cur = []
+        return [tok]
+
+    def peek(self, level_fn=None) -> Token | None:
+        """The word being assembled, as it stands."""
+        if not self.cur:
+            return None
+        txt = strip_de("".join(c for c, _, _ in self.cur), "")
         t0, t1 = self.cur[0][1], self.cur[-1][1]
         conf = min(p for _, _, p in self.cur)
-        self.cur = []
         lv = level_fn(t0, t1) if level_fn else 0.0
-        return [Token(txt, t0, t1, conf, self.f, lv)]
+        return Token(txt, t0, t1, conf, self.f, lv)
 
 
 class EngineDecoder:
@@ -569,7 +620,20 @@ class Skimmer:
                 seg = [v for tt, v in lv if t0 - DT <= tt <= t1 + DT]
                 return 10 * math.log10(max(seg) + 1e-12) if seg else -120.0
             out += c["asm"].feed(chars, horizon, level)
+            c["level"] = level
         return out
+
+    def pending(self) -> list[Token]:
+        """Words on screen that have not ended yet."""
+        return [k for c in self.chans if (k := c["asm"].peek(c.get("level"))) is not None]
+
+    def reset(self):
+        """Our transmission ended (the receiver was muted): fresh streaming decoders, so the
+        calls that follow are heard from their first character. The reference engine decodes
+        windows and has no state to reset."""
+        for c in self.chans:
+            if isinstance(c["be"], _StreamBackend):
+                c["be"].dec.reset()
 
 
 # ---------------------------------------------------------------------- operator
@@ -611,9 +675,12 @@ class Operator:
         self.fails = 0
         self.answering: Caller | None = None
         self.answer_kind = ""
+        self.pending: list[Token] = []   # words on screen not yet ended (read once the caller stops)
+        self.since_id, self.id_every = 0, 4
 
     def send(self, text: str, t: float) -> float:
         t0 = t + self.react
+        self.w.stop_callers(t0)          # callers who hear us stop
         self.tx_end = t0 + tx_seconds(text, self.wpm)
         if getattr(self, "verbose", False):
             print(f"{t:7.1f} >>> {text}")
@@ -665,8 +732,13 @@ class Operator:
             return None if since >= 2.0 else False
         return t - self.last_act >= 0.3 + self.latency
 
-    def _calls(self):
-        toks = [k for k in self.tokens if is_call(k.text, self.my)]
+    def _words(self, all_: bool) -> list[Token]:
+        """Words heard since our transmission; with all_, also those not yet ended."""
+        extra = [k for k in self.pending if k.t_end >= self.listen_from - 0.2] if all_ else []
+        return self.tokens + extra
+
+    def _calls(self, all_: bool = False):
+        toks = [k for k in self._words(all_) if is_call(k.text, self.my)]
         if self.selective:
             toks = [k for k in self._merge(toks) if k.conf >= self.theta]
         return toks
@@ -676,10 +748,10 @@ class Operator:
         if over is None:                       # silence: call CQ again
             self._cq(t)
             return
-        calls = self._calls()
-        # a fully copied call does not have to wait for the rest of the burst for long
-        early = calls and t - min(k.t_end for k in calls) >= 2.5 + self.latency
-        if not over and not early:
+        calls = self._calls(over)
+        # a fully copied call is answered at once (the pileup stops when we transmit); otherwise
+        # wait for the burst to end before a partial call or AGN?
+        if not over and not calls:
             return
         if calls:
             pick = self._choose(calls)
@@ -691,7 +763,7 @@ class Operator:
             self.answer_kind, self.answering = self.w.answer(pick.text, end)
             self.state = "exchange"
             return
-        frag = self._fragment() if self.use_partial else None
+        frag = self._fragment(over) if self.use_partial else None
         if frag:
             self.stats.partials += 1
             end = self.send(f"{frag}?", t)
@@ -701,8 +773,8 @@ class Operator:
             end = self.send("AGN?", t)
             self.w.call_round(end)
 
-    def _fragment(self) -> str | None:
-        frags = [k for k in self.tokens if is_fragment(k.text, self.my)]
+    def _fragment(self, all_: bool = False) -> str | None:
+        frags = [k for k in self._words(all_) if is_fragment(k.text, self.my)]
         if self.selective:
             frags = [k for k in frags if k.conf >= self.theta]
         frags.sort(key=lambda k: (-len(k.text), k.t_first))
@@ -722,14 +794,15 @@ class Operator:
             first = min(self.w.last_cycle)[1]
             self.stats.first_caller += int(first == pick.text)
 
-    def _heard(self) -> list[Token]:
-        toks = self.tokens
+    def _heard(self, all_: bool = False) -> list[Token]:
+        toks = self._words(all_)
         if self.selective and self.lock_f is not None:
             toks = [k for k in toks if k.f is None or abs(k.f - self.lock_f) <= 75]
         return toks
 
     def _decide_exchange(self, t: float):
-        heard = self._heard()
+        over = self._burst_over(t)
+        heard = self._heard(over is True)
         words = [k.text for k in heard]
         # a call close to what we sent is the station correcting us; others are tail-enders
         corr = [k for k in heard if is_call(k.text, self.my) and k.text != self.sent
@@ -737,7 +810,6 @@ class Operator:
         # a human reading a garbled transcript still spots "5NN" inside a run of characters
         got_exch = any(w in EXCH for w in words) or (
             not self.selective and any(("5NN" in w or "599" in w) for w in words))
-        over = self._burst_over(t)
         if not over and not (got_exch and t - self.last_arrival >= 0.3):
             if over is None:                  # nobody answered within 2 s
                 self._retry(t)
@@ -757,7 +829,13 @@ class Operator:
             else:
                 self.stats.busts += 1
             self.stats.log.append((round(t, 1), self.sent, ok))
-            end = self.send(f"TU {self.my}", t)
+            # "TU"; our call every 3-5 QSOs
+            self.since_id += 1
+            if self.since_id >= self.id_every:
+                self.since_id, self.id_every = 0, int(self.w.r.integers(3, 6))
+                end = self.send(f"TU {self.my}", t)
+            else:
+                end = self.send("TU", t)
             self.w.call_round(end)
             self.state = "calls"
             return
@@ -804,7 +882,11 @@ def run(decoder: str, minutes: float, rate: float, seed: int, model: str | None,
     while t < t_end:
         t = round(t + DT, 6)
         new = w.advance(t)
+        if decoder == "skimmer" and t - DT < op.tx_end <= t:
+            dec.reset()
         toks = dec.step(t, new) if decoder in ("steered", "skimmer") else dec.step(t)
+        if decoder == "skimmer":
+            op.pending = dec.pending()
         op.step(t, toks)
         if verbose and toks:
             print(f"{t:7.1f} [{op.state}] " + " ".join(f"{k.text}({k.conf:.2f}{'' if k.f is None else f'@{k.f:.0f}'})" for k in toks))

@@ -1,0 +1,4 @@
+# deepcw_gui (the Python reference of the skimmer engine, used to check apps/skimmer): no torch
+numpy>=1.24
+onnxruntime>=1.17
+soundfile>=0.12

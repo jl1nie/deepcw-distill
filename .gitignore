@@ -1,9 +1,11 @@
 __pycache__/
 *.pyc
 .venv/
+.venv-gui/
 third_party/
 runs/
 export/
 *.pt
 *.onnx
 data/
+!apps/skimmer/models/*.onnx

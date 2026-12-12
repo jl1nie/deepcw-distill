@@ -63,6 +63,8 @@ class StreamingDecoder:
         self.recent: list[np.ndarray] = []   # raw frames of the last chunks, for the replay
         self.idle_frames = 0                 # output frames since the last character
         self.resets = 0
+        self.on_spec = None                  # optional callback(spec [frames, bins]) for displays
+        self._replaying = False
 
     def _noise(self) -> float:
         flat = np.sort(self.hist.reshape(-1))
@@ -98,6 +100,8 @@ class StreamingDecoder:
 
     def _run(self, raw: np.ndarray) -> str:
         spec = np.log1p(raw / self._noise()).astype(np.float32)[None, None]
+        if self.on_spec is not None and not self._replaying:
+            self.on_spec(spec[0, 0])
         feed = {"spectrogram": spec}
         feed.update({f"in_{n}": v for n, v in zip(self.names, self.state)})
         t0 = time.perf_counter()
@@ -134,8 +138,10 @@ class StreamingDecoder:
         self.idle_frames = 0
         c_out = self.meta["chunk_encoder_frames"]
         self.frames_out -= (len(self.recent) - self.la) * c_out
+        self._replaying = True
         for raw in self.recent:
             self._run(raw)
+        self._replaying = False
 
     def flush(self) -> str:
         pad = np.zeros(int(1.5 * FS), np.float32)  # push silence so the last chunk runs

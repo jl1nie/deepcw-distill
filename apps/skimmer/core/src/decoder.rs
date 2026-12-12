@@ -1,0 +1,307 @@
+//! Streaming decoder for a `*_stream.onnx` student (port of `scripts/stream_decode.py`).
+//!
+//! Audio (3200 Hz) becomes STFT frames as it arrives (hop 48, FFT 256, periodic Hann, bins
+//! 32..97 = 400-1200 Hz). The noise level is the 90th percentile of the last 6 s of frames
+//! over the Rayleigh factor; the model sees log1p(|X| / noise). Every `chunk_input_frames`
+//! frames one model step runs with explicit state tensors, and the CTC output is collapsed
+//! greedily. After `reset_after_s` of output with no character the state is zeroed and the
+//! last chunks are replayed (a long stretch of noise otherwise drives the causal model into a
+//! state where it stops decoding).
+
+use std::path::Path;
+use std::sync::Arc;
+
+use ort::session::Session;
+use ort::value::Tensor;
+use rustfft::{num_complex::Complex, Fft, FftPlanner};
+use serde::Deserialize;
+
+pub const FFT: usize = 256;
+pub const HOP: usize = 48;
+pub const BIN0: usize = 32;
+pub const BIN1: usize = 97;
+pub const BINS: usize = BIN1 - BIN0;
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Meta {
+    pub chars: Vec<String>,
+    pub blank_index: usize,
+    pub chunk_input_frames: usize,
+    pub chunk_encoder_frames: usize,
+    pub state_names: Vec<String>,
+    pub state_shapes: std::collections::HashMap<String, Vec<usize>>,
+    #[serde(default)]
+    pub lookahead_chunks: usize,
+}
+
+/// A loaded model, shared by every channel (each channel keeps its own state).
+pub struct Model {
+    session: std::sync::Mutex<Session>,
+    pub meta: Meta,
+    out_names: Vec<String>,
+}
+
+pub type Error = Box<dyn std::error::Error + Send + Sync>;
+
+impl Model {
+    /// `path` is the `*_stream.onnx`; its metadata is `path` + ".json".
+    pub fn load(path: impl AsRef<Path>) -> Result<Arc<Self>, Error> {
+        let path = path.as_ref();
+        let onnx = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let meta = std::fs::read(format!("{}.json", path.display()))?;
+        Self::from_memory(&onnx, &meta)
+    }
+
+    /// A model held in memory (e.g. built into the program with include_bytes!).
+    pub fn from_memory(onnx: &[u8], meta_json: &[u8]) -> Result<Arc<Self>, Error> {
+        let meta: Meta = serde_json::from_slice(meta_json)?;
+        let env = ort::init().with_name("deepcw").build()?;
+        // builder errors carry the (non-Send) builder: pass them on as text
+        let session = Session::builder(&env)?
+            .with_intra_threads(1)
+            .map_err(|e| -> Error { e.to_string().into() })?
+            .commit_from_memory(onnx)?;
+        let out_names = session.outputs().iter().map(|o| o.name().to_string()).collect();
+        Ok(Arc::new(Self { session: std::sync::Mutex::new(session), meta, out_names }))
+    }
+
+    /// One step: spectrogram [chunk_input_frames × 65] and the state; returns log-probs
+    /// [frames × classes] (row-major) and the new state.
+    fn run(&self, spec: &[f32], state: &[Vec<f32>]) -> Result<(Vec<f32>, usize, Vec<Vec<f32>>), Error> {
+        let m = &self.meta;
+        let mut inputs = ort::inputs!["spectrogram" => Tensor::from_array(([1usize, 1, m.chunk_input_frames, BINS], spec.to_vec()))?];
+        for (name, s) in m.state_names.iter().zip(state) {
+            let shape = m.state_shapes[name].clone();
+            inputs.push((format!("in_{name}").into(), Tensor::from_array((shape, s.clone()))?.into()));
+        }
+        let mut sess = self.session.lock().unwrap();
+        let out = sess.run(inputs)?;
+        let (shape, lp) = out["log_probs"].try_extract_tensor::<f32>()?;
+        let classes = shape[2] as usize;
+        let lp = lp.to_vec();
+        let mut new = Vec::with_capacity(m.state_names.len());
+        for name in &m.state_names {
+            let key = format!("out_{name}");
+            debug_assert!(self.out_names.contains(&key));
+            new.push(out[key.as_str()].try_extract_tensor::<f32>()?.1.to_vec());
+        }
+        Ok((lp, classes, new))
+    }
+}
+
+pub struct StreamingDecoder {
+    model: Arc<Model>,
+    fft: Arc<dyn Fft<f32>>,
+    window: Vec<f32>,
+    state: Vec<Vec<f32>>,
+    buf: Vec<f32>,
+    off: i64,
+    next_frame: i64,
+    raw: Vec<[f32; BINS]>,
+    hist: std::collections::VecDeque<[f32; BINS]>,
+    hist_len: usize,
+    recent: std::collections::VecDeque<Vec<[f32; BINS]>>,
+    replay_chunks: usize,
+    prev: i64,
+    skip: usize,
+    pub reset_after_s: Option<f64>,
+    idle_frames: usize,
+    replaying: bool,
+    pub text: String,
+    pub frames_out: i64,
+    pub resets: usize,
+    /// decoder input frames (log1p(|X| / noise)), for displays; replays are not added
+    pub spec_out: Vec<[f32; BINS]>,
+    /// frames ever added to spec_out (it may be trimmed by the owner)
+    pub spec_count: u64,
+    /// every model output row (log-probs), for tests; off unless enabled
+    pub record_logp: Option<Vec<Vec<f32>>>,
+    /// every emitted character with its output frame and probability; off unless enabled
+    pub events: Option<Vec<CharEvent>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CharEvent {
+    pub ch: String,
+    /// output frame (30 ms each) counted from the first audio sample pushed
+    pub frame: i64,
+    pub prob: f32,
+}
+
+const RAYLEIGH: f32 = 2.145_966; // sqrt(-2 ln 0.1)
+
+impl StreamingDecoder {
+    pub fn new(model: Arc<Model>, reset_after_s: Option<f64>) -> Self {
+        let m = &model.meta;
+        let state = m.state_names.iter().map(|n| vec![0.0f32; m.state_shapes[n].iter().product()]).collect();
+        let skip = m.lookahead_chunks;
+        // np.hanning(FFT + 1)[:-1]
+        let window = (0..FFT)
+            .map(|n| (0.5 - 0.5 * (2.0 * std::f64::consts::PI * n as f64 / FFT as f64).cos()) as f32)
+            .collect();
+        Self {
+            fft: FftPlanner::new().plan_fft_forward(FFT),
+            window,
+            state,
+            buf: vec![0.0; FFT / 2],
+            off: -(FFT as i64) / 2,
+            next_frame: 0,
+            raw: vec![],
+            hist: Default::default(),
+            hist_len: (6.0 * crate::FS as f64 / HOP as f64) as usize,
+            recent: Default::default(),
+            replay_chunks: 2,
+            prev: -1,
+            skip,
+            reset_after_s,
+            idle_frames: 0,
+            replaying: false,
+            text: String::new(),
+            frames_out: 0,
+            resets: 0,
+            spec_out: vec![],
+            spec_count: 0,
+            record_logp: None,
+            events: None,
+            model,
+        }
+    }
+
+    pub fn meta(&self) -> &Meta {
+        &self.model.meta
+    }
+
+    fn noise(&self) -> f32 {
+        let mut flat: Vec<f32> = self.hist.iter().flat_map(|r| r.iter().copied()).collect();
+        flat.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let i = (0.9 * (flat.len() - 1) as f64).floor() as usize;
+        let q = flat[i] / RAYLEIGH;
+        q.max(flat[flat.len() - 1] * 1e-3).max(1e-5)
+    }
+
+    /// Feed audio (3200 Hz); returns newly decoded text.
+    pub fn push(&mut self, samples: &[f32]) -> Result<String, Error> {
+        self.buf.extend_from_slice(samples);
+        let mut out = String::new();
+        let mut spec = vec![Complex::new(0.0f32, 0.0); FFT];
+        while self.next_frame * HOP as i64 + (FFT / 2) as i64 <= self.off + self.buf.len() as i64 {
+            let st = (self.next_frame * HOP as i64 - (FFT / 2) as i64 - self.off) as usize;
+            for (k, c) in spec.iter_mut().enumerate() {
+                *c = Complex::new(self.buf[st + k] * self.window[k], 0.0);
+            }
+            self.fft.process(&mut spec);
+            let mut row = [0.0f32; BINS];
+            for (k, r) in row.iter_mut().enumerate() {
+                *r = spec[BIN0 + k].norm();
+            }
+            self.raw.push(row);
+            self.next_frame += 1;
+            if self.raw.len() == self.model.meta.chunk_input_frames {
+                out += &self.step()?;
+            }
+        }
+        let drop = self.next_frame * HOP as i64 - (FFT / 2) as i64 - self.off;
+        if drop > 0 {
+            self.buf.drain(..drop as usize);
+            self.off += drop;
+        }
+        Ok(out)
+    }
+
+    fn step(&mut self) -> Result<String, Error> {
+        let raw = std::mem::take(&mut self.raw);
+        self.hist.extend(raw.iter().copied());
+        while self.hist.len() > self.hist_len {
+            self.hist.pop_front();
+        }
+        self.recent.push_back(raw.clone());
+        while self.recent.len() > self.replay_chunks {
+            self.recent.pop_front();
+        }
+        let out = self.run(&raw)?;
+        if let Some(t) = self.reset_after_s {
+            if self.idle_frames as f64 * 0.03 > t {
+                self.reset()?;
+            }
+        }
+        Ok(out)
+    }
+
+    fn run(&mut self, raw: &[[f32; BINS]]) -> Result<String, Error> {
+        let noise = self.noise();
+        let spec: Vec<[f32; BINS]> = raw.iter().map(|r| r.map(|v| (v / noise).ln_1p())).collect();
+        if !self.replaying {
+            self.spec_out.extend_from_slice(&spec);
+            self.spec_count += spec.len() as u64;
+        }
+        let flat: Vec<f32> = spec.iter().flat_map(|r| r.iter().copied()).collect();
+        let (lp, classes, state) = self.model.run(&flat, &self.state)?;
+        self.state = state;
+        if self.skip > 0 {
+            self.skip -= 1;
+            return Ok(String::new());
+        }
+        let s = self.emit(&lp, classes);
+        let frames = lp.len() / classes;
+        self.idle_frames = if s.trim().is_empty() { self.idle_frames + frames } else { 0 };
+        Ok(s)
+    }
+
+    fn emit(&mut self, lp: &[f32], classes: usize) -> String {
+        let m = &self.model.meta;
+        let mut s = String::new();
+        for (k, row) in lp.chunks(classes).enumerate() {
+            if let Some(rec) = &mut self.record_logp {
+                rec.push(row.to_vec());
+            }
+            // first maximum, as numpy's argmax
+            let mut i = 0;
+            for (k, &v) in row.iter().enumerate() {
+                if v > row[i] {
+                    i = k;
+                }
+            }
+            let i = i as i64;
+            if i != self.prev && i != m.blank_index as i64 {
+                s += &m.chars[i as usize];
+                if let Some(ev) = &mut self.events {
+                    ev.push(CharEvent { ch: m.chars[i as usize].clone(), frame: self.frames_out + k as i64, prob: row[i as usize].exp() });
+                }
+            }
+            self.prev = i;
+        }
+        self.frames_out += (lp.len() / classes) as i64;
+        self.text += &s;
+        s
+    }
+
+    /// Fresh model state, then replay the recent chunks (frames_out is rewound so it stays
+    /// aligned with the audio). The noise estimate is kept.
+    pub fn reset(&mut self) -> Result<(), Error> {
+        self.resets += 1;
+        let m = &self.model.meta;
+        for s in self.state.iter_mut() {
+            s.iter_mut().for_each(|v| *v = 0.0);
+        }
+        self.skip = m.lookahead_chunks;
+        self.prev = -1;
+        self.idle_frames = 0;
+        self.frames_out -= ((self.recent.len() as i64) - m.lookahead_chunks as i64) * m.chunk_encoder_frames as i64;
+        self.replaying = true;
+        let recent: Vec<_> = self.recent.iter().cloned().collect();
+        for raw in recent {
+            self.run(&raw)?;
+        }
+        self.replaying = false;
+        Ok(())
+    }
+
+    /// Push 1.5 s of silence so the last chunk runs.
+    pub fn flush(&mut self) -> Result<String, Error> {
+        self.push(&vec![0.0; (1.5 * crate::FS as f64) as usize])
+    }
+
+    pub fn result(&self) -> String {
+        self.text.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+}

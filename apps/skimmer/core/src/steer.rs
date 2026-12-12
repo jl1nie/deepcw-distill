@@ -1,0 +1,83 @@
+//! Channel filter (port of `deepcw_distill.qsosim.Steer`): mix the station at `f` to 0 Hz,
+//! linear-phase FIR low-pass of half-width `bw` (a band-pass of 2·bw around it), mix up to
+//! `out_pitch`. Phase-continuous, so `f` may be retuned between blocks (AFC).
+
+use num_complex::Complex;
+use std::f64::consts::PI;
+
+use crate::FS;
+
+pub struct Steer {
+    pub f: f64,
+    out_pitch: f64,
+    h: Vec<f32>,
+    hist: Vec<Complex<f32>>,
+    ph_in: f64,
+    ph_out: f64,
+    /// group delay of the filter, s
+    pub delay: f64,
+}
+
+impl Steer {
+    pub fn new(f: f64, bw: f64, out_pitch: f64) -> Self {
+        let taps = 63.max(((4.0 * FS as f64 / (2.0 * bw)) as usize) | 1);
+        let m = (taps - 1) as f64;
+        let mut h: Vec<f64> = (0..taps)
+            .map(|n| {
+                let k = n as f64 - m / 2.0;
+                let w = 0.54 - 0.46 * (2.0 * PI * n as f64 / m).cos();
+                crate::resample::sinc(2.0 * bw / FS as f64 * k) * w
+            })
+            .collect();
+        let s: f64 = h.iter().sum();
+        h.iter_mut().for_each(|v| *v /= s);
+        Self {
+            f,
+            out_pitch,
+            h: h.into_iter().map(|v| v as f32).collect(),
+            hist: vec![Complex::new(0.0, 0.0); taps - 1],
+            ph_in: 0.0,
+            ph_out: 0.0,
+            delay: m / 2.0 / FS as f64,
+        }
+    }
+
+    /// Returns the steered audio and the power of the station's own carrier in this block.
+    pub fn process(&mut self, x: &[f32]) -> (Vec<f32>, f64) {
+        if x.is_empty() {
+            return (vec![], 0.0);
+        }
+        let taps = self.h.len();
+        let mut zz = std::mem::take(&mut self.hist);
+        zz.reserve(x.len());
+        let w_in = 2.0 * PI * self.f / FS as f64;
+        for (i, &v) in x.iter().enumerate() {
+            let ph = self.ph_in + w_in * (i + 1) as f64;
+            let c = Complex::new(ph.cos(), -ph.sin()) * v as f64;
+            zz.push(Complex::new(c.re as f32, c.im as f32));
+        }
+        self.ph_in = (self.ph_in + w_in * x.len() as f64).rem_euclid(2.0 * PI);
+        let y: Vec<Complex<f32>> = (0..x.len())
+            .map(|i| {
+                zz[i..i + taps]
+                    .iter()
+                    .zip(self.h.iter().rev())
+                    .fold(Complex::new(0.0f32, 0.0f32), |acc, (a, &b)| acc + a * b)
+            })
+            .collect();
+        self.hist = zz[zz.len() - (taps - 1)..].to_vec();
+        let mean = y.iter().fold(Complex::new(0.0f32, 0.0f32), |a, b| a + b) / y.len() as f32;
+        let nb = mean.norm_sqr() as f64;
+        let w_out = 2.0 * PI * self.out_pitch / FS as f64;
+        let out = y
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                let ph = self.ph_out + w_out * (i + 1) as f64;
+                (c.re as f64 * ph.cos() - c.im as f64 * ph.sin()) as f32
+            })
+            .collect();
+        self.ph_out = (self.ph_out + w_out * x.len() as f64).rem_euclid(2.0 * PI);
+        (out, nb)
+    }
+}
