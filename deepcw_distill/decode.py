@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from .synth import BLANK, CHARS
+from .synth import BLANK, CHARS, PROSIGN_TOKENS
 
 
 def greedy(log_probs: np.ndarray) -> str:
@@ -12,7 +12,7 @@ def greedy(log_probs: np.ndarray) -> str:
     for i in ids:
         i = int(i)
         if i != prev and i != BLANK:
-            out.append(CHARS[i])
+            out.append(CHARS[i] if i < len(CHARS) else PROSIGN_TOKENS[i - BLANK - 1])
         prev = i
     return " ".join("".join(out).split())
 

@@ -6,7 +6,8 @@ SNR follows the DeepCW README: time-averaged signal power over the whole clip
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+import os
+from dataclasses import dataclass, field
 
 import numpy as np
 
@@ -26,13 +27,39 @@ BLANK = 41
 
 WORDS = (
     "CQ DE TEST UR RST 599 5NN TU 73 88 GM GA GE NAME OP QTH RIG ANT WX HR ES FB BK K KN AGN PSE TNX QSL "
-    "QRZ QRL QRM QRN QSB QSO QSY QRP QRO SOTA POTA IOTA JCC JCG WKD CFM DR OM YL HW CPY SRI NR FER"
+    "QRZ QRL QRM QRN QSB QSO QSY QRP QRO SOTA POTA IOTA JCC JCG WKD CFM DR OM YL HW CPY SRI NR FER AR SK UP"
 ).split()
 PREFIXES = "JA JH JR JE JF JG JI JJ JK JL JM JN JO JP JQ JS 7K 7L 8J K W N AA KH6 VE DL G F I EA OH SM UA BY BV HL VK ZL PY LU".split()
 LETTERS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
 
 
+_CALL_POOL: list[str] | None = None
+
+
+def load_callsigns(path: str) -> list[str]:
+    """JTDX's ALLCALL7.TXT (one 'CALL,' per line, '//' comments): real callsigns seen on the air.
+    Not vendored; mfsk-core points the same JTDX_ALLCALL7 variable at it."""
+    calls = []
+    for line in open(path, encoding="ascii", errors="ignore"):
+        c = line.strip().rstrip(",").upper()
+        if c and not c.startswith("//") and all(ch in MORSE for ch in c):
+            calls.append(c)
+    return calls
+
+
+def set_callsign_pool(calls: list[str] | None) -> None:
+    global _CALL_POOL
+    _CALL_POOL = calls or None
+
+
+if os.environ.get("JTDX_ALLCALL7"):
+    set_callsign_pool(load_callsigns(os.environ["JTDX_ALLCALL7"]))
+
+
 def callsign(r: np.random.Generator) -> str:
+    """A callsign: from the real-callsign pool if one is loaded (90 %), else made up."""
+    if _CALL_POOL and r.random() < 0.9:
+        return _CALL_POOL[int(r.integers(0, len(_CALL_POOL)))]
     cs = r.choice(PREFIXES) + str(r.integers(0, 10)) + "".join(r.choice(list(LETTERS), r.integers(1, 4)))
     if r.random() < 0.08:
         cs += "/" + r.choice(["P", "M", "QRP", str(r.integers(0, 10))])
@@ -46,7 +73,10 @@ def random_word(r: np.random.Generator) -> str:
     if u < 0.70:
         return r.choice(WORDS)
     if u < 0.82:
-        return "".join(r.choice(list("0123456789"), r.integers(1, 5)))
+        num = "".join(r.choice(list("0123456789"), r.integers(1, 5)))
+        if r.random() < 0.15:          # cut numbers: T = 0, N = 9 (now and then A = 1)
+            num = num.replace("0", "T").replace("9", "N").replace("1", "A" if r.random() < 0.3 else "1")
+        return num
     pool = list(MORSE.keys())
     return "".join(r.choice(pool, r.integers(1, 7)))
 
@@ -58,7 +88,23 @@ class KeyingParams:
     jitter: float = 0.0        # std of element length, fraction of dit
     char_stretch: float = 1.0  # Farnsworth-like spacing stretch
     word_stretch: float = 1.0
+    word_jitter: float = 0.0   # std of each word gap, fraction (word gaps are timed by hand)
+    spans: list = field(default_factory=list)   # set by keying_envelope: (start_s, end_s) of run-together prosigns
     rise_ms: float = 5.0
+
+
+# Prosigns are always keyed run-together on the air (no letter gap): <BK> = -...-.- , etc.
+# The vocabulary has no prosign symbols, so the label stays the two letters, as the teacher
+# writes them. Probability that an occurrence of the word is sent run-together.
+RUN_TOGETHER = {"BK": 1.0, "KN": 1.0, "AR": 1.0, "SK": 1.0}
+
+
+def short_word_gaps(r: np.random.Generator, kp: KeyingParams) -> None:
+    """On the air the word space is timed by hand even with a keyer: usually somewhat shorter
+    than the textbook 7 dits (4-6 is common), and it wanders a little from gap to gap."""
+    if r.random() < 0.7:
+        kp.word_stretch = float(r.uniform(0.6, 1.0))
+    kp.word_jitter = float(r.uniform(0.03, 0.15))
 
 
 def keying_envelope(r: np.random.Generator, words: list[str], kp: KeyingParams) -> tuple[np.ndarray, list[int]]:
@@ -67,6 +113,7 @@ def keying_envelope(r: np.random.Generator, words: list[str], kp: KeyingParams) 
     segs: list[tuple[float, float]] = []
     word_end_t: list[float] = []
     t = 0.0
+    kp.spans = []
 
     def add(level: float, dur: float):
         nonlocal t
@@ -76,15 +123,22 @@ def keying_envelope(r: np.random.Generator, words: list[str], kp: KeyingParams) 
 
     for wi, w in enumerate(words):
         if wi:
-            add(0, 7 * dit * kp.word_stretch)
-        for ci, c in enumerate(w):
+            add(0, 7 * dit * kp.word_stretch * max(0.5, 1.0 + kp.word_jitter * r.standard_normal()))
+        codes = [MORSE[c] for c in w]
+        t_word = t
+        if w in RUN_TOGETHER and r.random() < RUN_TOGETHER[w]:
+            codes = ["".join(codes)]
+            kp.spans.append([t_word, None])
+        for ci, code in enumerate(codes):
             if ci:
                 add(0, 3 * dit * kp.char_stretch)
-            for si, s in enumerate(MORSE[c]):
+            for si, s in enumerate(code):
                 if si:
                     add(0, dit)
                 add(1, dit if s == "." else kp.dah_ratio * dit)
         word_end_t.append(t)
+        if kp.spans and kp.spans[-1][1] is None:
+            kp.spans[-1][1] = t
     n = [int(round(d * FS)) for _, d in segs]
     env = np.concatenate([np.full(k, lv, np.float32) for (lv, _), k in zip(segs, n)]) if segs else np.zeros(0, np.float32)
     rise = max(1, int(kp.rise_ms * 1e-3 * FS))
@@ -132,6 +186,17 @@ class Clip:
     text: str
     snr_db: float
     wpm: float
+    # (start_s, end_s) of labelled run-together prosigns: the teacher misreads about a third of
+    # them, so train.py drops the KL term there and lets CTC alone teach them
+    kd_skip: list = field(default_factory=list)
+    f0: float = 700.0          # tone pitch (Hz), for channel views
+
+
+# Farnsworth spacing in augmented clips. Stretched letter gaps make a normal 7-dit word gap
+# ambiguous until the decoder has heard enough of a sender to know his spacing; a causal
+# (streaming) student pays for that at the start of a transmission ("H OH8O" -> "HOH8O").
+FARNSWORTH_P = 0.2
+FARNSWORTH_MAX = 2.5
 
 
 def make_clip(
@@ -141,6 +206,7 @@ def make_clip(
     wpm: float | None = None,
     augment: bool = False,
     empty_prob: float = 0.0,
+    words: list[str] | None = None,
 ) -> Clip:
     n = int(duration * FS)
     if snr_db is None:
@@ -156,9 +222,11 @@ def make_clip(
     if augment:
         kp.dah_ratio = float(r.uniform(2.6, 3.6)) if r.random() < 0.5 else 3.0
         kp.jitter = float(r.uniform(0.0, 0.15)) if r.random() < 0.5 else 0.0
-        if r.random() < 0.2:
-            kp.char_stretch = float(r.uniform(1.0, 2.5))
+        if r.random() < FARNSWORTH_P:
+            kp.char_stretch = float(r.uniform(1.0, FARNSWORTH_MAX))
             kp.word_stretch = kp.char_stretch
+        else:
+            short_word_gaps(r, kp)
         kp.rise_ms = float(r.uniform(2, 8))
         f0 = float(r.uniform(450, 1150))
         drift = float(r.uniform(-10, 10)) if r.random() < 0.3 else 0.0
@@ -167,16 +235,19 @@ def make_clip(
         sig = np.zeros(n, np.float32)
         ref = 0.1 * tone(n, f0, 0, r)  # reference power for the noise level
         audio = noise_for_snr(r, ref * 0.7, snr_db)
-        return Clip(_normalise(audio), "", snr_db, wpm)
+        return Clip(_normalise(audio), "", snr_db, wpm, f0=f0)
 
     # Build words until the clip is full, then drop the ones that overflow.
     lead = int(r.uniform(0.2, 1.5) * FS)
-    words: list[str] = []
-    while True:
-        words.append(random_word(r))
-        env, ends = keying_envelope(r, words, kp)
-        if lead + len(env) > n - int(0.3 * FS) or len(words) > 40:
-            break
+    if words is None:
+        words = []
+        while True:
+            words.append(random_word(r))
+            env, ends = keying_envelope(r, words, kp)
+            if lead + len(env) > n - int(0.3 * FS) or len(words) > 40:
+                break
+    else:
+        words = list(words)
     env, ends = keying_envelope(r, words, kp)
     keep = [i for i, e in enumerate(ends) if lead + e <= n - int(0.3 * FS)]
     if not keep:
@@ -203,7 +274,9 @@ def make_clip(
         foff = f0 + float(r.choice([-1, 1]) * r.uniform(80, 300))
         foff = float(np.clip(foff, 420, 1180))
         audio += 10 ** (-r.uniform(6, 15) / 20) * qenv * tone(n, foff, 0, r)
-    return Clip(_normalise(audio), " ".join(words), snr_db, wpm)
+    t_lead, t_max = lead / FS, n / FS - 0.3
+    skip = [(t_lead + s, t_lead + e) for s, e in kp.spans if t_lead + e <= t_max]
+    return Clip(_normalise(audio), " ".join(words), snr_db, wpm, skip, f0=f0)
 
 
 def _normalise(x: np.ndarray) -> np.ndarray:
@@ -211,5 +284,27 @@ def _normalise(x: np.ndarray) -> np.ndarray:
     return (x / max(peak, 1e-9) * 0.9).astype(np.float32)
 
 
-def encode(text: str) -> list[int]:
-    return [CHAR_TO_ID[c] for c in text]
+# Optional prosign tokens (students with num_classes 46): a run-together prosign is one
+# symbol to an operator, so it gets one output class instead of two letters (which taught
+# a causal model to emit a letter in the middle of a code: 6 = -.... read as B6). Class ids
+# come after BLANK (41) so the first 42 classes keep the teacher's meaning; export folds
+# them back into the two letters (see prosign.py).
+PROSIGN_TOKENS = ["BK", "KN", "AR", "SK"]
+PROSIGN_ID = {p: 42 + i for i, p in enumerate(PROSIGN_TOKENS)}
+USE_PROSIGN_TOKENS = False      # set by train.py before the DataLoader forks
+
+
+def encode(text: str, prosign_tokens: bool | None = None) -> list[int]:
+    if prosign_tokens is None:
+        prosign_tokens = USE_PROSIGN_TOKENS
+    if not prosign_tokens:
+        return [CHAR_TO_ID[c] for c in text]
+    out: list[int] = []
+    for wi, w in enumerate(text.split(" ")):
+        if wi:
+            out.append(CHAR_TO_ID[" "])
+        if w in PROSIGN_ID and w in RUN_TOGETHER:
+            out.append(PROSIGN_ID[w])
+        else:
+            out.extend(CHAR_TO_ID[c] for c in w)
+    return out

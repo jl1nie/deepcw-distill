@@ -49,6 +49,7 @@ class StreamingDecoder:
         self.prev = -1
         self.text = ""
         self.frames_out = 0
+        self.skip = self.meta.get("lookahead_chunks", 0)
         self.step_seconds = 0.0
 
     def _noise(self) -> float:
@@ -84,6 +85,9 @@ class StreamingDecoder:
         res = self.sess.run(None, feed)
         self.step_seconds += time.perf_counter() - t0
         lp, self.state = res[0][0], res[1:]
+        if self.skip > 0:            # look-ahead model: the first outputs belong to no chunk yet
+            self.skip -= 1
+            return ""
         out = []
         for i in lp.argmax(-1):
             i = int(i)

@@ -8,7 +8,7 @@ import numpy as np
 import torch
 from torch.utils.data import IterableDataset, get_worker_info
 
-from . import synth
+from . import channel, pileup, synth
 from .synth import FS
 
 
@@ -61,13 +61,21 @@ class CWBatches(IterableDataset):
     """Yields dicts with audio [B, N], targets (concatenated), target_lengths, labeled mask."""
 
     def __init__(self, batch_size: int, durations: list[float], seed: int = 0,
-                 real_dir: str | None = None, real_frac: float = 0.0, empty_prob: float = 0.03):
+                 real_dir: str | None = None, real_frac: float = 0.0, empty_prob: float = 0.03,
+                 pileup_frac: float = 0.0, channel_bp: float = 0.8, channel_err: float = 22.0,
+                 channel_synth: float = 0.0):
         self.batch_size = batch_size
         self.durations = durations
         self.seed = seed
         self.real_dir = real_dir
         self.real_frac = real_frac if real_dir else 0.0
         self.empty_prob = empty_prob
+        # Fraction of operating-scene clips (pileup.py). They carry a separate teacher input
+        # (the wanted station alone), so batches then also hold "teacher_audio".
+        self.pileup_frac = pileup_frac
+        self.channel_err = channel_err   # Hz, tuning error range of the skimmer channel view
+        self.channel_bp = channel_bp     # pileup clips: skimmer channel view, else a 500 Hz rig filter
+        self.channel_synth = channel_synth   # ordinary clips: share seen through a skimmer channel
 
     def __iter__(self):
         wi = get_worker_info()
@@ -77,35 +85,93 @@ class CWBatches(IterableDataset):
         while True:
             dur = float(r.choice(self.durations))
             n = int(dur * FS)
-            audio, targets, lengths, labeled, snrs = [], [], [], [], []
+            audio, t_audio, targets, lengths, labeled, snrs, is_pile, skips = [], [], [], [], [], [], [], []
             for _ in range(self.batch_size):
                 if pool is not None and r.random() < self.real_frac:
                     audio.append(pool.crop(r, n))
+                    t_audio.append(audio[-1])
                     lengths.append(0)
                     labeled.append(False)
                     snrs.append(float("nan"))
+                    is_pile.append(False)
+                    skips.append([])
                     continue
-                c = synth.make_clip(r, duration=dur, augment=True, empty_prob=self.empty_prob)
-                a = c.audio[:n] if len(c.audio) >= n else np.pad(c.audio, (0, n - len(c.audio)))
-                audio.append(a)
+                if self.pileup_frac and r.random() < self.pileup_frac:
+                    c = pileup.make_scene(r, duration=dur)
+                    a, ta = c.audio[:n], c.teacher_audio[:n]
+                    f0 = next((s.f0 for s in c.stations if s.target), 700.0)
+                    if r.random() < self.channel_bp:
+                        # a skimmer channel: 40-100 Hz filter, station pulled to DeepCW's 800 Hz,
+                        # with the detector/AFC tuning error
+                        # (half the time accurate, as a good front end; else anywhere within
+                        # +/- channel_err, which a 50 Hz channel still passes)
+                        err = float(r.normal(0, 4) if r.random() < 0.5 else r.uniform(-self.channel_err, self.channel_err))
+                        bw = float(r.uniform(40, 100))
+                        a, ta = channel.channel_view(a, f0, bw, err), channel.channel_view(ta, f0, bw, err)
+                    else:
+                        # a rig's ~500 Hz CW filter, roughly centred by the operator; pitch untouched
+                        fc, bw = f0 + float(r.normal(0, 30)), float(r.uniform(400, 600))
+                        a, ta = channel.bandpass(a, fc, bw), channel.bandpass(ta, fc, bw)
+                    a, ta = synth._normalise(a), synth._normalise(ta)   # filtered audio is quiet
+                    audio.append(a)
+                    t_audio.append(ta)
+                    is_pile.append(True)
+                else:
+                    c = synth.make_clip(r, duration=dur, augment=True, empty_prob=self.empty_prob)
+                    a = c.audio[:n] if len(c.audio) >= n else np.pad(c.audio, (0, n - len(c.audio)))
+                    if self.channel_synth and r.random() < self.channel_synth:
+                        # a single station through the skimmer channel (AFC + FIR), as in a QSO:
+                        # without these the model only ever saw channel views of pileups
+                        err = float(r.normal(0, 4) if r.random() < 0.5 else r.uniform(-self.channel_err, self.channel_err))
+                        a = synth._normalise(channel.channel_view(a, c.f0, float(r.uniform(40, 100)), err))
+                    audio.append(a)
+                    t_audio.append(a)
+                    is_pile.append(False)
+                skips.append([sp for sp in c.kd_skip if sp[0] < dur])
                 ids = synth.encode(c.text)
                 targets.extend(ids)
                 lengths.append(len(ids))
                 labeled.append(True)
                 snrs.append(c.snr_db)
-            yield {
+            b = {
                 "audio": torch.from_numpy(np.stack(audio)),
                 "targets": torch.tensor(targets, dtype=torch.long),
                 "target_lengths": torch.tensor(lengths, dtype=torch.long),
                 "labeled": torch.tensor(labeled, dtype=torch.bool),
                 "snr": torch.tensor(snrs, dtype=torch.float32),
+                "pileup": torch.tensor(is_pile, dtype=torch.bool),
             }
+            k = max(1, max(len(s) for s in skips))
+            sk = np.full((len(skips), k, 2), -1.0, np.float32)
+            for i, s in enumerate(skips):
+                if s:
+                    sk[i, :len(s)] = s
+            b["kd_skip"] = torch.from_numpy(sk)
+            if self.pileup_frac:
+                b["teacher_audio"] = torch.from_numpy(np.stack(t_audio))
+            yield b
 
 
-def fixed_eval_set(n: int, snrs: list[float], seed: int = 1234, duration: float = 11.5):
-    """Deterministic clean-keying clips per SNR (same text/speed across SNRs)."""
+def fixed_eval_set(n: int, snrs: list[float], seed: int = 1234, duration: float = 11.5,
+                   wpm: tuple[float, float] | None = None, texts=None, prosigns: bool = False):
+    """Deterministic clean-keying clips per SNR (same text/speed across SNRs).
+
+    By default prosign words are kept out (so strong-signal CER measures gaps and letters,
+    not prosign handling); `prosigns=True` keys them run-together as on the air. `texts`
+    (callable r -> list of words) fixes the content; `wpm` draws the speed from a range."""
     r = np.random.default_rng(seed)
-    base = [synth.make_clip(r, duration=duration, snr_db=99.0) for _ in range(n)]
+    saved = synth.RUN_TOGETHER
+    synth.RUN_TOGETHER = saved if prosigns else {}
+    base = []
+    try:
+        while len(base) < n:
+            w = None if wpm is None else float(r.uniform(*wpm))
+            c = synth.make_clip(r, duration=duration, snr_db=99.0, wpm=w, words=texts(r) if texts else None)
+            if not prosigns and any(x in saved for x in c.text.split()):
+                continue
+            base.append(c)
+    finally:
+        synth.RUN_TOGETHER = saved
     out = {}
     for snr in snrs:
         rr = np.random.default_rng([seed, int(snr * 10) + 1000])

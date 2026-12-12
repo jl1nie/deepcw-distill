@@ -13,6 +13,8 @@ from __future__ import annotations
 import math
 from dataclasses import asdict, dataclass, field
 
+import os
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -52,6 +54,10 @@ class ModelConfig:
     # previous left_chunks chunks. Frames are 30 ms at the encoder rate.
     chunk: int | None = None
     left_chunks: int = 10
+    # Look-ahead for chunked students: the *last* encoder layer may also attend to the next
+    # `lookahead_chunks` chunks. Only one layer may look ahead, otherwise the look-ahead
+    # compounds with depth; so the latency grows by exactly lookahead_chunks * chunk frames.
+    lookahead_chunks: int = 0
 
     @staticmethod
     def teacher() -> "ModelConfig":
@@ -72,6 +78,9 @@ PRESETS: dict[str, dict] = {
                   causal=True, frontend_norm="batch", pos="rope", chunk=16, left_chunks=10),
     "st96": dict(d_model=96, num_layers=6, num_heads=4, frontend_channels=(16, 32, 48), conv_kernel=15,
                  causal=True, frontend_norm="batch", pos="rope", chunk=16, left_chunks=10),
+    # st96 whose top layer also sees the next chunk: +0.48 s latency (about 1 s in all)
+    "st96la": dict(d_model=96, num_layers=6, num_heads=4, frontend_channels=(16, 32, 48), conv_kernel=15,
+                   causal=True, frontend_norm="batch", pos="rope", chunk=16, left_chunks=10, lookahead_chunks=1),
 }
 
 
@@ -182,6 +191,28 @@ class FeedForward(nn.Module):
         return self.dropout(self.linear2(self.dropout(F.silu(self.linear1(self.norm(x))))))
 
 
+# Off by default: under torch.compile on ROCm the fused shift-sum kernel gave NaN/huge
+# gradients for st96 on ~1 step in 5 (not st96la; not eager). ~7 % faster when it works.
+_DW_SHIFT = os.environ.get("DEEPCW_DW_SHIFT", "0") == "1"
+
+
+def _depthwise_shift_sum(conv: nn.Conv1d, y: torch.Tensor) -> torch.Tensor:
+    """The depthwise Conv1d written as a sum of shifted slices: same parameters and result
+    (max diff ~1e-6), but under torch.compile it fuses into one kernel and trains ~15 %
+    faster than MIOpen's depthwise conv on ROCm. Training only; eval/export use the Conv1d."""
+    k, pad = conv.kernel_size[0], conv.padding[0]
+    if pad:
+        y = F.pad(y, (pad, pad))
+    t = y.shape[-1] - k + 1
+    w = conv.weight[:, 0, :]
+    out = y[..., 0:t] * w[None, :, 0:1]
+    for j in range(1, k):
+        out = out + y[..., j:j + t] * w[None, :, j:j + 1]
+    if conv.bias is not None:
+        out = out + conv.bias[None, :, None]
+    return out
+
+
 class ConvModule(nn.Module):
     def __init__(self, d: int, kernel: int, norm: str, dropout: float, rank: int | None = None,
                  causal: bool = False):
@@ -205,7 +236,8 @@ class ConvModule(nn.Module):
         y = F.glu(self.pointwise_in(self.norm(x)), dim=-1).transpose(1, 2)
         if self.causal:
             y = F.pad(y, (self.kernel - 1, 0))
-        y = F.silu(self.dw_norm(self.depthwise(y))).transpose(1, 2)
+        dw = _depthwise_shift_sum(self.depthwise, y) if (self.training and _DW_SHIFT) else self.depthwise(y)
+        y = F.silu(self.dw_norm(dw)).transpose(1, 2)
         return self.dropout(self.pointwise_out(y))
 
 
@@ -279,10 +311,10 @@ def local_attention_mask(t: int, left: int | None, right: int | None, device) ->
     return ~allowed  # True = masked
 
 
-def chunk_attention_mask(t: int, chunk: int, left_chunks: int, device) -> torch.Tensor:
+def chunk_attention_mask(t: int, chunk: int, left_chunks: int, device, right_chunks: int = 0) -> torch.Tensor:
     c = torch.arange(t, device=device) // chunk
     rel = c[None, :] - c[:, None]  # key chunk - query chunk
-    allowed = (rel <= 0) & (rel >= -left_chunks)
+    allowed = (rel <= right_chunks) & (rel >= -left_chunks)
     return ~allowed
 
 
@@ -307,13 +339,17 @@ class ConformerCTC(nn.Module):
         else:
             x = x + sinusoidal_pe(x.shape[1], x.shape[2], x.device, x.dtype).unsqueeze(0)
         x = self.input_dropout(x)
+        last_mask = None
         if self.cfg.chunk is not None:
             mask = chunk_attention_mask(x.shape[1], self.cfg.chunk, self.cfg.left_chunks, x.device)
+            if self.cfg.lookahead_chunks:
+                last_mask = chunk_attention_mask(x.shape[1], self.cfg.chunk, self.cfg.left_chunks, x.device,
+                                                 self.cfg.lookahead_chunks)
         else:
             mask = local_attention_mask(x.shape[1], self.cfg.attn_left, self.cfg.attn_right, x.device)
         hidden = []
-        for blk in self.encoder:
-            x = blk(x, mask, pos)
+        for j, blk in enumerate(self.encoder):
+            x = blk(x, last_mask if (last_mask is not None and j == len(self.encoder) - 1) else mask, pos)
             hidden.append(x)
         logits = self.classifier(self.output_norm(x))
         log_probs = F.log_softmax(logits.float(), dim=-1)

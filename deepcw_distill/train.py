@@ -22,8 +22,9 @@ from torch.utils.data import DataLoader
 
 from .data import CWBatches, fixed_eval_set
 from .decode import cer, greedy
-from .features import spectrogram
+from .features import spectrogram, spectrogram_train
 from .model import ConformerCTC, count_params, make_config
+from .prosign import _letters, fold_kd
 from .synth import BLANK
 from .svd_init import svd_student
 from .teacher import load_teacher
@@ -61,6 +62,33 @@ def parse_args():
                     help="optionally skip the KL term for synthetic clips above this SNR")
     ap.add_argument("--real-dir", help="folder of unlabeled .wav recordings")
     ap.add_argument("--real-frac", type=float, default=0.0)
+    ap.add_argument("--pileup-frac", type=float, default=0.0,
+                    help="fraction of operating-scene clips (pileups / QSOs, pileup.py); the teacher hears "
+                         "the wanted station alone, the student the whole passband")
+    ap.add_argument("--norm-causal", type=float, default=0.0,
+                    help="share of clips whose student features use the streaming (past 6 s) noise reference")
+    ap.add_argument("--norm-jitter-p", type=float, default=0.0,
+                    help="share of clips whose student noise reference is scaled by exp(U(-j, j))")
+    ap.add_argument("--norm-jitter", type=float, default=1.0, help="j above (natural log)")
+    ap.add_argument("--prosign-tokens", action="store_true",
+                    help="46 output classes: one token per run-together prosign (BK KN AR SK); "
+                         "export folds them back to the 42-class contract")
+    ap.add_argument("--farnsworth", type=float, nargs=2, default=None, metavar=("P", "MAX"),
+                    help="share of synthetic clips with Farnsworth spacing and the largest stretch "
+                         "(default 0.2 2.5, see synth.FARNSWORTH_P)")
+    ap.add_argument("--channel-err", type=float, default=22.0,
+                    help="skimmer channel view: tuning error up to +/- this many Hz (half the clips; the rest N(0,4))")
+    ap.add_argument("--ctc-gate", type=float, default=None,
+                    help="drop the CTC term for a clip when the teacher, hearing the teacher input (for pileup "
+                         "clips: the wanted station alone), copies its label with CER above this (e.g. 0.3); "
+                         "the KL term still applies, so unreadable clips teach 'unsure' instead of a guess")
+    ap.add_argument("--ctc-gate-scope", choices=["pileup", "all"], default="pileup")
+    ap.add_argument("--channel-synth", type=float, default=0.0,
+                    help="share of ordinary (single-station) clips seen through a skimmer channel "
+                         "(shift to 800 Hz + 40-100 Hz FIR, tuning error as --channel-err)")
+    ap.add_argument("--channel-bp", type=float, default=0.8,
+                    help="share of pileup clips seen as a skimmer channel (40-100 Hz, station at 800 Hz); "
+                         "the rest through a ~500 Hz rig filter")
     ap.add_argument("--workers", type=int, default=8)
     ap.add_argument("--amp", choices=["bf16", "fp16", "none"], default="bf16")
     ap.add_argument("--teacher-amp", action="store_true", help="run the teacher under autocast too (default fp32)")
@@ -71,8 +99,23 @@ def parse_args():
     ap.add_argument("--eval-snrs", default="99,30,10,-10,-12,-14,-15,-16")
     ap.add_argument("--eval-w1aw", help="W1AW eval set (.npz from `deepcw_distill.w1aw build`); logged as w1aw_cer")
     ap.add_argument("--eval-w1aw-snrs", default="99,-10,-13", help="99 = clean recording")
+    ap.add_argument("--eval-w1aw-min-wpm", type=float, default=12.0,
+                    help="skip slower W1AW runs (10 wpm is Farnsworth code practice, not heard on the air)")
     ap.add_argument("--eval-w1aw-clips", type=int, default=256)
+    ap.add_argument("--eval-pileup", type=int, default=0,
+                    help="clips per operating-scene eval set (0 = off); logged as pileup")
     ap.add_argument("--resume")
+    ap.add_argument("--eval-strong-clips", type=int, default=300,
+                    help="clips in the +20 dB prosign-free slice used by the --clean-max gate")
+    ap.add_argument("--select", choices=["strong", "gate"], default="strong",
+                    help="best.pt: 'strong' = mean CER of the strong-signal slices (+0.02 x overall mean); "
+                         "'gate' = overall mean, gated by --clean-max")
+    ap.add_argument("--clean-max", type=float, default=0.3,
+                    help="best.pt selection: a checkpoint whose CER on strong signals (synthetic >= 10 dB and "
+                         "W1AW noise-free) exceeds this %% only wins if no checkpoint meets it")
+    ap.add_argument("--keep-every", type=int, default=10_000,
+                    help="also keep the EMA weights as step<N>.pt every this many steps (0 = off)")
+    ap.add_argument("--init", help="start from these weights (a best.pt's EMA, or last.pt's model); fresh optimizer")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     return ap.parse_args()
@@ -112,6 +155,102 @@ def evaluate(model, eval_set, device, amp_dtype, teacher_cache=None, teacher=Non
     return res
 
 
+@torch.no_grad()
+def recalibrate_bn(model: torch.nn.Module, batches, device, peak_floor: float = 1e-3, n: int = 50) -> int:
+    """Re-estimate BatchNorm running statistics for *these* weights (e.g. the EMA weights,
+    which otherwise carry the raw student's running stats) from `n` training batches.
+    Cumulative average (momentum=None); dropout stays off. Returns the number of BN layers."""
+    bns = [m for m in model.modules() if isinstance(m, torch.nn.modules.batchnorm._BatchNorm)]
+    if not bns:
+        return 0
+    was = model.training
+    model.eval()
+    saved = [m.momentum for m in bns]
+    for m in bns:
+        m.reset_running_stats()
+        m.momentum = None
+        m.train()
+    for i, batch in enumerate(batches):
+        if i >= n:
+            break
+        model(spectrogram(batch["audio"].to(device), peak_floor))
+    for m, mom in zip(bns, saved):
+        m.momentum = mom
+    model.train(was)
+    if not was:
+        model.eval()
+    return len(bns)
+
+
+SPACE = 40   # synth.CHARS.index(" ")
+_PS1, _PS2 = _letters(0), _letters(1)
+
+
+def teacher_can_copy(t_lp: torch.Tensor, targets: torch.Tensor, lengths: torch.Tensor, max_cer: float,
+                     check: torch.Tensor | None = None) -> torch.Tensor:
+    """Per clip: does the teacher's greedy output match the label within max_cer (char edit
+    distance / label length)? Empty labels, and clips not selected by `check`, count as
+    copyable (the edit distance runs in Python, so only check the clips that need it)."""
+    sel = torch.ones(len(lengths), dtype=torch.bool) if check is None else check.cpu()
+    ids = t_lp[sel.to(t_lp.device)].argmax(-1).cpu().numpy() if sel.any() else []
+    it = iter(ids)
+    out, off = [], 0
+    tg = targets.tolist()
+    for n, want in zip(lengths.tolist(), sel.tolist()):
+        ref = tg[off:off + n]
+        off += n
+        if any(k > BLANK for k in ref):        # prosign token -> its two letters, as the teacher writes it
+            ref = [c for k in ref for c in ((_PS1[k - BLANK - 1], _PS2[k - BLANK - 1]) if k > BLANK else (k,))]
+            n = len(ref)
+        if not want:
+            out.append(True)
+            continue
+        row = next(it)
+        hyp, prev = [], -1
+        for k in row:
+            if k != prev and k != BLANK and not (k == SPACE and (not hyp or hyp[-1] == SPACE)):
+                hyp.append(int(k))
+            prev = k
+        while hyp and hyp[-1] == SPACE:
+            hyp.pop()
+        if n == 0:
+            out.append(True)
+            continue
+        d = list(range(len(hyp) + 1))
+        for i in range(1, n + 1):
+            p, d[0] = d[0], i
+            for j in range(1, len(hyp) + 1):
+                p, d[j] = d[j], min(d[j] + 1, d[j - 1] + 1, p + (ref[i - 1] != hyp[j - 1]))
+        out.append(d[len(hyp)] / n <= max_cer)
+    return torch.tensor(out, dtype=torch.bool)
+
+
+@torch.no_grad()
+def evaluate_pileup(model, sets, device, amp_dtype, teacher_cache, teacher, peak_floor=1e-3):
+    """Scene sets -> score dicts (pileup.score). The teacher is scored once on the mixture
+    and on the wanted station alone (its upper bound without interference)."""
+    from .pileup import score
+
+    def run(m, audio, amp):
+        hyps = []
+        for i in range(0, len(audio), 16):
+            x = spectrogram(torch.from_numpy(audio[i:i + 16]).to(device), peak_floor)
+            with torch.autocast(device.type, dtype=amp_dtype, enabled=amp and amp_dtype is not None):
+                lp = m(x)
+            hyps += [greedy(o) for o in lp.float().cpu().numpy()]
+        return hyps
+
+    model.eval()
+    res = {}
+    for name, (mix, alone, refs, clips) in sets.items():
+        res[name] = score(run(model, mix, True), refs, clips)
+        if name not in teacher_cache:
+            teacher_cache[name] = {"mix": score(run(teacher, mix, False), refs, clips),
+                                   "alone": score(run(teacher, alone, False), refs, clips)}
+    model.train()
+    return res
+
+
 def main():
     a = parse_args()
     torch.manual_seed(a.seed)
@@ -123,7 +262,8 @@ def main():
         amp_dtype = None
 
     cfg = make_config(a.preset, d_model=a.d_model, num_layers=a.layers, num_heads=a.heads,
-                      attn_left=a.attn_left, attn_right=a.attn_right, chunk=a.chunk, left_chunks=a.left_chunks)
+                      attn_left=a.attn_left, attn_right=a.attn_right, chunk=a.chunk, left_chunks=a.left_chunks,
+                      num_classes=46 if a.prosign_tokens else None)
     teacher = load_teacher(a.teacher).to(device)
     if cfg.rank is not None and a.preset.startswith("svd"):
         student = svd_student(teacher.cpu(), cfg.rank, cfg.dropout).to(device)
@@ -151,87 +291,200 @@ def main():
         opt.load_state_dict(ck["opt"]); sched.load_state_dict(ck["sched"])
         step, best = ck["step"], ck.get("best", math.inf)
 
-    fwd = torch.compile(student) if a.compile else student
+    elif a.init:
+        ck = torch.load(a.init, map_location="cpu")
+        sd = dict(ck.get("ema", ck.get("model")))
+        n_new = cfg.num_classes - sd["classifier.weight"].shape[0]
+        if n_new > 0:
+            # new prosign classes start as a weak copy of their first letter's row
+            from .prosign import _letters
+            first = torch.tensor(_letters(0))
+            sd["classifier.weight"] = torch.cat([sd["classifier.weight"], sd["classifier.weight"][first]])
+            sd["classifier.bias"] = torch.cat([sd["classifier.bias"], sd["classifier.bias"][first] - 4.0])
+        student.load_state_dict(sd)
+        ema.load_state_dict(student.state_dict())
+        print(f"init from {a.init} (step {ck.get('step', '?')})")
+
+    if a.prosign_tokens:             # labels: one id per run-together prosign
+        from . import synth as _synth
+        _synth.USE_PROSIGN_TOKENS = True
+    if a.farnsworth is not None:     # set before the DataLoader forks its workers
+        from . import synth as _synth
+        _synth.FARNSWORTH_P, _synth.FARNSWORTH_MAX = a.farnsworth
+
+    # dynamic=False: batches come in 3 clip lengths only; one static graph each is faster than
+    # the dynamic-shape graph dynamo would switch to on the second length
+    fwd = torch.compile(student, dynamic=False) if a.compile else student
     durations = [float(x) for x in a.durations.split(",")]
-    loader = DataLoader(CWBatches(a.batch, durations, seed=a.seed + step, real_dir=a.real_dir, real_frac=a.real_frac),
+    loader = DataLoader(CWBatches(a.batch, durations, seed=a.seed + step, real_dir=a.real_dir, real_frac=a.real_frac,
+                                  pileup_frac=a.pileup_frac, channel_bp=a.channel_bp, channel_synth=a.channel_synth,
+                                  channel_err=a.channel_err),
                         batch_size=None, num_workers=a.workers, pin_memory=device.type == "cuda",
                         persistent_workers=a.workers > 0, prefetch_factor=4 if a.workers > 0 else None)
     eval_set = fixed_eval_set(a.eval_clips, [float(s) for s in a.eval_snrs.split(",")])
+    # extra slices: many strong clips for the selection gate (no prosigns), run-together
+    # prosigns as on the air, and fast senders
+    from . import synth as _s
+    ends = [["5NN", "BK"], ["R", "TU", "5NN", "BK"], ["TU", "73", "SK"], ["R", "TU", "KN"], ["73", "AR"],
+            ["BK", "TU", "5NN", "BK"], ["DE", "JA1ZZZ", "KN"]]
+    extra_sets = {"strong": fixed_eval_set(a.eval_strong_clips, [20.0], seed=777),
+                  "prosign": fixed_eval_set(64, [10.0, -10.0], seed=778, prosigns=True,
+                                            texts=lambda r: [_s.callsign(r)] + list(ends[int(r.integers(len(ends)))])),
+                  "fast": fixed_eval_set(64, [99.0, 10.0], seed=779, wpm=(35.0, 40.0))}
+    teacher_extra: dict = {k: {} for k in extra_sets}
     teacher_cer: dict = {}
     w1aw_set, teacher_w1aw = None, {}
     if a.eval_w1aw:
         from .w1aw import load_eval
         w1aw_set = load_eval(a.eval_w1aw, [float(s) for s in a.eval_w1aw_snrs.split(",")],
-                             max_clips=a.eval_w1aw_clips)
+                             max_clips=a.eval_w1aw_clips, wpm=(a.eval_w1aw_min_wpm, 1000.0))
+    pileup_set, teacher_pileup = None, {}
+    if a.eval_pileup:
+        from .pileup import fixed_pileup_set
+        pileup_set = fixed_pileup_set(a.eval_pileup)
+        # the same scenes as a skimmer channel: 50 Hz filter, station at 800 Hz, exact tuning
+        from .channel import channel_view
+        from .synth import _normalise
+        for name in ["dense6", "dense10", "strong", "weak", "empty"]:
+            mix, alone, refs, clips = pileup_set[name]
+            f = [next((s.f0 for s in c.stations if s.target), 700.0) for c in clips]
+            view = lambda xs: np.stack([_normalise(channel_view(x, g, 50.0)) for x, g in zip(xs, f)])
+            pileup_set[name + "_bp50"] = (view(mix), view(alone), refs, clips)
     log = open(out / "log.jsonl", "a")
 
     t0 = time.time()
+    nonfinite = 0
     student.train()
     for batch in loader:
         if step >= a.steps:
             break
         audio = batch["audio"].to(device, non_blocking=True)
         labeled = batch["labeled"].to(device)
-        x = spectrogram(audio, a.peak_floor)
+        x_ref = spectrogram(audio, a.peak_floor)            # the teacher always gets the reference features
+        x = spectrogram_train(audio, a.peak_floor, a.norm_causal, a.norm_jitter_p, a.norm_jitter) \
+            if a.norm_jitter_p or a.norm_causal else x_ref
         with torch.no_grad(), torch.autocast(device.type, dtype=amp_dtype,
                                              enabled=a.teacher_amp and amp_dtype is not None):
-            t_lp = teacher(x).float()
+            x_t = spectrogram(batch["teacher_audio"].to(device, non_blocking=True), a.peak_floor) \
+                if "teacher_audio" in batch else x_ref
+            t_lp = teacher(x_t).float()
         with torch.autocast(device.type, dtype=amp_dtype, enabled=amp_dtype is not None):
             s_lp = fwd(x).float()
         snr = batch["snr"].to(device)
         # NaN SNR (real audio) compares False, so real clips always keep the KL term.
         kd_mask = torch.ones_like(snr) if a.kd_max_snr is None else (~(snr > a.kd_max_snr)).float()
         kd_mask = kd_mask[:, None].expand(-1, s_lp.shape[1])
+        if "kd_skip" in batch:
+            # no KL over run-together prosigns (the teacher misreads about a third of them):
+            # student frames from 0.1 s before the prosign to 0.25 s + kd-delay after it
+            sk = batch["kd_skip"].to(device)                              # [B, K, 2] seconds, -1 = none
+            tt = torch.arange(s_lp.shape[1], device=device) * 0.03
+            on = (sk[..., :1] >= 0) & (tt >= sk[..., :1] - 0.1) & (tt <= sk[..., 1:] + 0.25 + 0.03 * a.kd_delay)
+            kd_mask = kd_mask * (~on.any(1)).float()
         if a.kd_delay > 0:
             D = a.kd_delay
-            kd = kd_loss(s_lp[:, D:], t_lp[:, :-D], a.tau, a.blank_weight, kd_mask[:, D:])
+            kd = kd_loss(fold_kd(s_lp)[:, D:], t_lp[:, :-D], a.tau, a.blank_weight, kd_mask[:, D:])
         else:
-            kd = kd_loss(s_lp, t_lp, a.tau, a.blank_weight, kd_mask)
+            kd = kd_loss(fold_kd(s_lp), t_lp, a.tau, a.blank_weight, kd_mask)
         ctc = torch.zeros((), device=device)
+        gated = 0
         if a.alpha > 0 and labeled.any():
             idx = labeled.nonzero().squeeze(1)
             tl = batch["target_lengths"]
+            tl_l = tl[batch["labeled"]]
             # targets are concatenated only for labeled clips, in order
-            ctc = F.ctc_loss(s_lp[idx].transpose(0, 1),
+            per = F.ctc_loss(s_lp[idx].transpose(0, 1),
                              batch["targets"].to(device),
                              torch.full((len(idx),), s_lp.shape[1], dtype=torch.long, device=device),
-                             tl[batch["labeled"]].to(device), blank=BLANK, zero_infinity=True)
+                             tl_l.to(device), blank=BLANK, zero_infinity=True, reduction="none")
+            per = per / tl_l.clamp(min=1).to(device)
+            if a.ctc_gate is not None:
+                check = batch["pileup"][batch["labeled"]] if a.ctc_gate_scope == "pileup" else None
+                keep = teacher_can_copy(t_lp[idx], batch["targets"], tl_l, a.ctc_gate, check)
+                gated = int((~keep).sum())
+                keep = keep.to(device).float()
+                ctc = (per * keep).sum() / keep.sum().clamp(min=1.0)
+            else:
+                ctc = per.mean()
         loss = a.alpha * ctc + (1 - a.alpha) * kd
 
         opt.zero_grad(set_to_none=True)
         scaler.scale(loss).backward()
         scaler.unscale_(opt)
         gn = torch.nn.utils.clip_grad_norm_(student.parameters(), 5.0)
-        scaler.step(opt); scaler.update(); sched.step()
-        with torch.no_grad():
-            for pe, ps in zip(ema.parameters(), student.parameters()):
-                pe.lerp_(ps, 1 - a.ema)
-            for be, bs in zip(ema.buffers(), student.buffers()):
-                be.copy_(bs)
+        if not bool(torch.isfinite(loss) & torch.isfinite(gn)):
+            # a non-finite step would poison the weights for good: skip it, and undo the
+            # BatchNorm statistics that this forward pass already updated
+            nonfinite += 1
+            opt.zero_grad(set_to_none=True)
+            sched.step()
+            with torch.no_grad():
+                for be, bs in zip(ema.buffers(), student.buffers()):
+                    bs.copy_(be)
+            if nonfinite > 200:
+                raise RuntimeError("more than 200 non-finite steps")
+        else:
+            scaler.step(opt); scaler.update(); sched.step()
+            with torch.no_grad():
+                for pe, ps in zip(ema.parameters(), student.parameters()):
+                    pe.lerp_(ps, 1 - a.ema)
+                # BN running stats are averaged like the weights: copying the student's (which follow
+                # only the last ~10 batches) next to EMA weights made clean-signal evals jump 0.2 -> 4 %
+                for be, bs in zip(ema.buffers(), student.buffers()):
+                    if be.is_floating_point():
+                        be.lerp_(bs, 1 - a.ema)
+                    else:
+                        be.copy_(bs)
         step += 1
 
         if step % 100 == 0:
             el = time.time() - t0
             print(f"step {step} loss {loss.item():.4f} kd {kd.item():.4f} ctc {ctc.item():.4f} "
-                  f"gn {gn.item():.2f} lr {sched.get_last_lr()[0]:.2e} {100 / el:.2f} it/s", flush=True)
+                  + (f"gated {gated} " if a.ctc_gate is not None else "") +
+                  f"gn {gn.item():.2f} lr {sched.get_last_lr()[0]:.2e} {100 / el:.2f} it/s"
+                  + (f" nonfinite {nonfinite}" if nonfinite else ""), flush=True)
             t0 = time.time()
         if step % a.eval_every == 0 or step == a.steps:
             res = evaluate(ema, eval_set, device, amp_dtype, teacher_cer, teacher, a.peak_floor)
             mean = float(np.mean(list(res.values())))
             row = {"step": step, "student_cer": res, "teacher_cer": teacher_cer, "mean": mean}
+            clean = [v for k, v in res.items() if float(k) >= 10]
+            for k, es in extra_sets.items():
+                row[f"{k}_cer"] = evaluate(ema, es, device, amp_dtype, teacher_extra[k], teacher, a.peak_floor)
+                row[f"{k}_teacher_cer"] = teacher_extra[k]
+            clean += list(row["strong_cer"].values())
             if w1aw_set is not None:
                 row["w1aw_cer"] = evaluate(ema, w1aw_set, device, amp_dtype, teacher_w1aw, teacher, a.peak_floor)
                 row["w1aw_teacher_cer"] = teacher_w1aw
+                clean += [v for k, v in row["w1aw_cer"].items() if float(k) >= 90]
+            # Selection score: the mean CER is dominated by the weakest SNRs, so it happily trades
+            # away strong-signal accuracy (seen on st96 after ~110k steps). Gate on strong signals.
+            row["clean_cer"] = max(clean) if clean else 0.0
+            row["clean_mean"] = float(np.mean(clean)) if clean else 0.0
+            if a.select == "strong":
+                # an error on a strong signal is worse than a miss on a weak one (the user's call):
+                # rank by the strong-signal slices, the weak-signal mean only breaks near-ties
+                score = row["clean_mean"] + 0.02 * mean
+            else:
+                score = mean + (100.0 if row["clean_cer"] > a.clean_max else 0.0)
+            row["score"] = score
+            if pileup_set is not None:
+                row["pileup"] = evaluate_pileup(ema, pileup_set, device, amp_dtype, teacher_pileup, teacher, a.peak_floor)
+                row["pileup_teacher"] = teacher_pileup
             print("eval", json.dumps(row), flush=True)
             log.write(json.dumps(row) + "\n"); log.flush()
             ck = {"model": student.state_dict(), "ema": ema.state_dict(), "opt": opt.state_dict(),
-                  "sched": sched.state_dict(), "step": step, "best": min(best, mean),
+                  "sched": sched.state_dict(), "step": step, "best": min(best, score),
                   "config": cfg.to_dict(), "preset": a.preset}
             torch.save(ck, out / "last.pt")
-            if mean < best:
-                best = mean
+            # at the first eval at or past each multiple of keep_every (evals need not divide it)
+            if a.keep_every and step // a.keep_every > (step - a.eval_every) // a.keep_every:
+                torch.save({"ema": ema.state_dict(), "config": cfg.to_dict(), "step": step, "cer": res},
+                           out / f"step{step}.pt")
+            if score < best:
+                best = score
                 torch.save({"ema": ema.state_dict(), "config": cfg.to_dict(), "step": step, "cer": res}, out / "best.pt")
-                print(f"  new best mean CER {best:.2f}%", flush=True)
+                print(f"  new best: mean CER {mean:.2f}%, strong-signal CER {row['clean_cer']:.2f}%", flush=True)
 
 
 if __name__ == "__main__":

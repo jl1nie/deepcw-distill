@@ -39,12 +39,24 @@ def main():
 
     model = load_checkpoint(a.checkpoint)
     cfg = model.cfg
+    full = model
+    if cfg.num_classes > 42:
+        # prosign tokens: fold back to the teacher's 42 classes so the file stays drop-in
+        from .prosign import Fold42
+
+        class _Full42(torch.nn.Module):
+            def __init__(self, m):
+                super().__init__(); self.m = m; self.f = Fold42()
+
+            def forward(self, x):
+                return self.f(self.m(x))[0]
+        full = _Full42(model).eval()
 
     out = Path(a.out)
     out.parent.mkdir(parents=True, exist_ok=True)
     dummy = torch.randn(1, 1, 400, cfg.freq_bins)
     torch.onnx.export(
-        model, (dummy,), str(out), input_names=["spectrogram"], output_names=["log_probs"],
+        full, (dummy,), str(out), input_names=["spectrogram"], output_names=["log_probs"],
         dynamic_axes={"spectrogram": {0: "batch", 2: "time"}, "log_probs": {0: "batch", 1: "frames"}},
         opset_version=a.opset, dynamo=False,
     )
@@ -61,6 +73,9 @@ def main():
         meta.update({
             "streaming": True, "chunk_encoder_frames": cfg.chunk, "chunk_input_frames": 2 * cfg.chunk,
             "left_context_frames": cfg.chunk * cfg.left_chunks,
+            # >0: each step returns the log_probs of the chunk *before* the one fed; drop the
+            # first lookahead_chunks steps' outputs
+            "lookahead_chunks": cfg.lookahead_chunks,
             "state_names": names,
             "state_shapes": {n: list(v) for n, v in step.state_shapes(1).items()},
             "onnx_input_layout": ["batch", "channel", "time(2*chunk)", "frequency"],

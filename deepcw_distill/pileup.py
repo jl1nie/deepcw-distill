@@ -1,0 +1,263 @@
+"""Operating-scene synthesis: pileups after a CQ, and the exchange once a QSO has started.
+
+The decoder is a *steered single-station* decoder: the wanted station sits at the
+receiver's pitch (600-800 Hz, where operators tune CW) and everything else in the
+passband is interference to be ignored. A pileup is decoded by steering one decoder
+to each caller (see scripts, step 4); which caller to work is application logic, not
+something the model learns.
+
+Every clip is built from noise-free stations, each with its own pitch, start, speed,
+keying, level and Watterson channel, summed with one white-noise realisation and
+passed through a fast AGC (CW is always run with AGC FAST, and without it strong
+signals clip). Alongside the mixture we return `teacher_audio`: the wanted station
+alone in the same noise, through its own AGC, so the teacher's targets are the ones
+it would give if the interference were not there.
+
+Levels use synth.py's SNR scale: average power over the clip at ~50 % keying duty
+against noise in 2500 Hz, i.e. key-down power is about 3 dB above the quoted SNR.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+import numpy as np
+
+from . import channel, synth
+from .synth import FS, KeyingParams, callsign, keying_envelope, tone
+
+SCENES = {"dense": 0.40, "strong": 0.10, "weak": 0.20, "qso": 0.25, "empty": 0.05}
+CHANNEL_P = {"awgn": 0.40, "good": 0.20, "moderate": 0.25, "poor": 0.15}
+
+EXCHANGE = ["599 BK", "5NN BK", "5NN TU", "R 599 BK", "R 5NN TU", "TU 599 BK", "BK TU 599 BK", "R TU 73",
+            "TU", "TU E E", "73 TU", "QSL TU 73", "E E", "599", "5NN", "R", "BK", "TU 5NN"]
+
+
+@dataclass
+class Station:
+    text: str
+    f0: float
+    start: float      # s
+    wpm: float
+    snr_db: float
+    chan: str
+    target: bool = False
+    kd_skip: list = field(default_factory=list)
+    cochannel: bool = False   # same pitch as the target but keyed after it: part of the label
+
+
+@dataclass
+class PileupClip:
+    audio: np.ndarray
+    teacher_audio: np.ndarray
+    text: str
+    snr_db: float
+    scene: str
+    stations: list[Station] = field(default_factory=list)
+    kd_skip: list = field(default_factory=list)
+
+
+def _keying(r: np.random.Generator, wpm: float) -> KeyingParams:
+    """Mostly electronic keyers: exact timing; a few with some jitter or a weighted dah."""
+    kp = KeyingParams(wpm=wpm)
+    if r.random() < 0.15:
+        kp.jitter = float(r.uniform(0.02, 0.10))
+    if r.random() < 0.2:
+        kp.dah_ratio = float(r.uniform(2.8, 3.4))
+    kp.rise_ms = float(r.uniform(2.0, 8.0))
+    synth.short_word_gaps(r, kp)
+    return kp
+
+
+def _wpm(r: np.random.Generator) -> float:
+    u = r.random()      # mostly 15-25 wpm; now and then a fast one (DXpeditions see 30-40 wpm callers)
+    return float(r.uniform(15, 25) if u < 0.75 else r.uniform(12, 30) if u < 0.95 else r.uniform(30, 40))
+
+
+def _call_text(r: np.random.Generator, call: str) -> str:
+    u = r.random()
+    if u < 0.40:
+        return f"{call} {call}"
+    if u < 0.50:
+        return f"DE {call}"
+    return call
+
+
+def _exchange_text(r: np.random.Generator) -> str:
+    parts = [str(r.choice(EXCHANGE)) for _ in range(int(r.integers(1, 4)))]
+    # 5NN (cut numbers) is far more common than 599 on the air
+    parts = [p.replace("599", "5NN") if r.random() < 0.8 else p for p in parts]
+    if r.random() < 0.1:   # the other station resends its call after we sent it wrong
+        parts.insert(0, _call_text(r, callsign(r)))
+    return " ".join(parts)
+
+
+def _render(r: np.random.Generator, st: Station, n: int, sigma: float = 1.0,
+            fit: bool = False) -> tuple[np.ndarray, str]:
+    """Noise-free signal of one station in an n-sample clip (noise std `sigma`).
+
+    With `fit`, words that would run past the end of the clip are dropped (the label must
+    match the audio); otherwise the transmission is simply cut off at the end."""
+    words = st.text.split()
+    kp = _keying(r, st.wpm)
+    env, ends = keying_envelope(r, words, kp)
+    st.kd_skip = [(st.start + s, st.start + e) for s, e in kp.spans if st.start + e <= n / FS - 0.3]
+    lead = int(st.start * FS)
+    if fit:
+        keep = [i for i, e in enumerate(ends) if lead + e <= n - int(0.3 * FS)]
+        words = words[: keep[-1] + 1] if keep else []
+        env = env[: ends[keep[-1]] + int(0.01 * FS)] if keep else env[:0]
+    full = np.zeros(n, np.float32)
+    seg = env[: max(0, n - lead)]
+    full[lead: lead + len(seg)] = seg
+    drift = float(r.uniform(-3, 3)) if r.random() < 0.1 else 0.0
+    sig = full * tone(n, st.f0, drift, r)
+    ps = sigma ** 2 * 10 ** (st.snr_db / 10) * 2500.0 / (FS / 2)  # average power at 50 % duty
+    sig = sig * np.float32(np.sqrt(4 * ps))                          # key-down amplitude
+    fdop, delay = channel.draw_channel(r, st.chan)
+    sig = channel.watterson(sig, r, fdop, delay)
+    return sig, " ".join(words)
+
+
+def _chan(r: np.random.Generator) -> str:
+    return str(r.choice(list(CHANNEL_P), p=list(CHANNEL_P.values())))
+
+
+def _interferer_f(r: np.random.Generator, f_target: float) -> tuple[float, bool]:
+    """Pitch of a non-wanted station; True if it is near zero beat with the target."""
+    for _ in range(20):
+        near = r.random() < 0.2
+        d = r.uniform(15, 60) if near else r.uniform(60, 700)
+        f = f_target + float(r.choice([-1, 1])) * d
+        if 150 <= f <= 1500:
+            return float(f), near
+    return float(f_target + 300), False
+
+
+def make_scene(r: np.random.Generator, duration: float = 12.0, scene: str | None = None,
+               target_snr: float | None = None, n_callers: int | None = None) -> PileupClip:
+    n = int(duration * FS)
+    scene = scene or str(r.choice(list(SCENES), p=list(SCENES.values())))
+    f_t = float(r.uniform(600, 800))
+    stations: list[Station] = []
+
+    if scene in ("dense", "empty"):
+        base = float(r.uniform(-6, 15)) if target_snr is None else target_snr
+        k = int(r.integers(3, 11)) if n_callers is None else n_callers
+        t_snr = base + float(r.uniform(-6, 6))
+        others = [(base + float(r.uniform(-6, 6))) for _ in range(k - 1)]
+    elif scene == "strong":
+        t_snr = float(r.uniform(20, 35)) if target_snr is None else target_snr
+        k = int(r.integers(3, 8)) if n_callers is None else n_callers
+        others = [float(r.uniform(-6, 10)) for _ in range(k - 1)]
+    elif scene == "weak":
+        t_snr = float(r.uniform(-16, -4)) if target_snr is None else target_snr
+        k = int(r.integers(1, 5)) if n_callers is None else n_callers
+        others = [t_snr + float(r.uniform(-12, 6)) for _ in range(k - 1)]
+    elif scene == "qso":
+        t_snr = float(r.uniform(-14, 25)) if target_snr is None else target_snr
+        k = int(r.integers(1, 4)) if n_callers is None else n_callers
+        others = [t_snr + float(r.uniform(-15, 6)) for _ in range(k - 1)]
+    else:
+        raise ValueError(scene)
+
+    t_text = _exchange_text(r) if scene == "qso" else _call_text(r, callsign(r))
+    t_start = float(r.uniform(0.2, min(3.0, 0.25 * duration)))
+    if scene != "empty":
+        stations.append(Station(t_text, f_t, t_start, _wpm(r), t_snr, _chan(r), target=True))
+    for lv in others:
+        f, near = _interferer_f(r, f_t)
+        if near and lv > t_snr - 6:    # keep zero-beat callers separable: >= 6 dB under the target
+            lv = t_snr - float(r.uniform(6, 12))
+        if scene == "empty":           # nobody at the receiver's pitch
+            f = f_t + float(r.choice([-1, 1])) * float(r.uniform(120, 600))
+        start = float(np.clip(t_start + r.uniform(-1.5, 4.0), 0.0, duration - 1.0))
+        text = _exchange_text(r) if scene == "qso" and r.random() < 0.3 else _call_text(r, callsign(r))
+        stations.append(Station(text, f, start, _wpm(r), lv, _chan(r)))
+
+    noise = r.standard_normal(n).astype(np.float32)
+    if r.random() < 0.15:          # impulsive static (QRN), as synth.make_clip; part of the noise,
+        noise += synth.qrn(r, n, 1.0)  # so the teacher hears it too
+    mix = noise.copy()
+    tgt = noise.copy()
+    label = ""
+    for st in stations:
+        sig, txt = _render(r, st, n, fit=st.target)
+        mix += sig
+        if st.target:
+            tgt += sig
+            label = txt
+            st.text = txt
+            t_end = (np.nonzero(sig)[0][-1] + 1) / FS if np.any(sig) else st.start
+    # a station on the target's pitch that calls once the target has finished (a late caller /
+    # tail-ender at zero beat): separable in time at any strength, so it is copied too
+    if scene in ("dense", "weak", "qso") and label and r.random() < 0.2:
+        st = Station(_call_text(r, callsign(r)), f_t + float(r.uniform(-40, 40)), t_end + float(r.uniform(0.3, 1.5)),
+                     _wpm(r), t_snr + float(r.uniform(-6, 10)), _chan(r), cochannel=True)
+        if st.start < duration - 2.0:
+            sig, txt = _render(r, st, n, fit=True)
+            if txt:
+                mix += sig
+                tgt += sig
+                st.text = txt
+                label = label + " " + txt
+                stations.append(st)
+    knee = float(r.uniform(3.0, 8.0))           # AGC threshold above the noise (sigma = 1)
+    att, dec = float(r.uniform(1.0, 4.0)), float(r.uniform(50.0, 300.0))
+    mix = channel.fast_agc(mix, r, knee, att, dec)
+    tgt = channel.fast_agc(tgt, r, knee, att, dec)
+    skip = [sp for st in stations if st.target or st.cochannel for sp in st.kd_skip]
+    return PileupClip(synth._normalise(mix), synth._normalise(tgt), label,
+                      t_snr if scene != "empty" else float("nan"), scene, stations, skip)
+
+
+def fixed_pileup_set(n: int = 48, seed: int = 4321, duration: float = 11.5) -> dict[str, tuple]:
+    """Deterministic operating-scene eval sets: name -> (audio [n,N], teacher_audio, texts, clips)."""
+    specs = {
+        "qso_clean": dict(scene="qso", n_callers=1, target_snr=10.0),
+        "qso_-10": dict(scene="qso", n_callers=1, target_snr=-10.0),
+        "qso_qrm": dict(scene="qso", n_callers=3, target_snr=0.0),
+        "dense3": dict(scene="dense", n_callers=3, target_snr=5.0),
+        "dense6": dict(scene="dense", n_callers=6, target_snr=5.0),
+        "dense10": dict(scene="dense", n_callers=10, target_snr=5.0),
+        "strong": dict(scene="strong", n_callers=5),
+        "weak": dict(scene="weak", n_callers=3, target_snr=-10.0),
+        "empty": dict(scene="empty", n_callers=4, target_snr=5.0),
+    }
+    out = {}
+    for j, (name, kw) in enumerate(specs.items()):
+        r = np.random.default_rng([seed, j])
+        clips = [make_scene(r, duration, **kw) for _ in range(n)]
+        out[name] = (np.stack([c.audio for c in clips]), np.stack([c.teacher_audio for c in clips]),
+                     [c.text for c in clips], clips)
+    return out
+
+
+def is_call(w: str) -> bool:
+    return any(c.isdigit() for c in w) and any(c.isalpha() for c in w) and w not in ("599", "5NN")
+
+
+def score(hyps: list[str], refs: list[str], clips: list | None = None) -> dict[str, float]:
+    """CER, callsign recall (a reference callsign appears as a whole word in the output),
+    and false callsigns (output callsign-like words not in the reference) per clip.
+
+    With `clips`, only the wanted station counts: a late caller at its pitch (cochannel
+    tail-ender) is neither required nor a false call, and its words are dropped from the
+    output before the CER (operators don't work tail-enders off the wanted channel)."""
+    from .decode import cer
+    if clips is not None:
+        refs = [next((s.text for s in c.stations if s.target), "") for c in clips]
+        extra = [{w for s in c.stations if s.cochannel for w in s.text.split()} for c in clips]
+        hyps = [" ".join(w for w in h.split() if w not in x) for h, x in zip(hyps, extra)]
+    hit = tot = false = 0
+    for h, ref in zip(hyps, refs):
+        rc = {w for w in ref.split() if is_call(w)}
+        hw = set(h.split())
+        tot += len(rc)
+        hit += len(rc & hw)
+        false += len({w for w in hw if is_call(w)} - rc)
+    out = {"false_calls": false / max(len(hyps), 1), "chars": sum(len(h) for h in hyps) / max(len(hyps), 1)}
+    if any(refs):
+        out["cer"] = cer(hyps, refs)
+    if tot:
+        out["call"] = 100.0 * hit / tot
+    return out

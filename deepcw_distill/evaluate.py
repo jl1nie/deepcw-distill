@@ -28,6 +28,7 @@ def main():
     ap.add_argument("--engine", default="third_party/deepcw-engine")
     ap.add_argument("--clips", type=int, help="clips per SNR (default 80 synthetic, all W1AW)")
     ap.add_argument("--w1aw", help="use this W1AW eval set (.npz) instead of synthetic clips; SNR 99 = clean")
+    ap.add_argument("--w1aw-min-wpm", type=float, default=12.0, help="skip slower (Farnsworth practice) runs")
     ap.add_argument("--snrs", default="99,30,20,10,0,-8,-10,-12,-13,-14,-15,-16")
     ap.add_argument("--peak-floor", type=float, default=1e-3,
                     help="NOISE_LEVEL_MIN_RELATIVE_TO_PEAK in the reference preprocessing (0.001 = as shipped)")
@@ -43,7 +44,7 @@ def main():
     snrs = [float(s) for s in a.snrs.split(",")]
     if a.w1aw:
         from .w1aw import load_eval
-        data = load_eval(a.w1aw, snrs, max_clips=a.clips)
+        data = load_eval(a.w1aw, snrs, max_clips=a.clips, wpm=(a.w1aw_min_wpm, 1000.0))
     else:
         data = fixed_eval_set(a.clips or 80, snrs)
     n_clips = len(next(iter(data.values()))[1])

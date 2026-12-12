@@ -11,6 +11,7 @@ ap = argparse.ArgumentParser()
 ap.add_argument("--preset", default="st96")
 ap.add_argument("--checkpoint", help="optional trained checkpoint (best.pt)")
 ap.add_argument("--chunks", type=int, default=30)
+ap.add_argument("--num-classes", type=int, default=None, help="46: prosign tokens")
 a = ap.parse_args()
 
 torch.manual_seed(0)
@@ -18,7 +19,7 @@ if a.checkpoint:
     from deepcw_distill.export import load_checkpoint
     model = load_checkpoint(a.checkpoint)
 else:
-    model = ConformerCTC(make_config(a.preset))
+    model = ConformerCTC(make_config(a.preset, num_classes=a.num_classes))
     # give BatchNorms non-trivial statistics
     with torch.no_grad():
         for mod in model.modules():
@@ -30,13 +31,20 @@ C = step.C
 spec = torch.rand(1, 1, 2 * C * a.chunks, model.cfg.freq_bins) * 3
 
 with torch.no_grad():
-    full = model(spec)[0]
+    full = model(spec)
+    if model.cfg.num_classes > 42:      # prosign tokens: the streaming step folds to 42 classes
+        from deepcw_distill.prosign import Fold42
+        full = Fold42()(full)[0]
+    full = full[0]
     state = step.init_state(1)
     outs = []
+    LA = model.cfg.lookahead_chunks
+    # with look-ahead the output lags one chunk: compare the first chunks-LA chunks
     for i in range(a.chunks):
         lp, *state = step(spec[:, :, 2 * C * i: 2 * C * (i + 1)], *state)
         outs.append(lp[0])
-    stream = torch.cat(outs)
+    stream = torch.cat(outs[LA:])
+    full = full[: len(stream)]
 print(f"torch  full vs streaming: max|diff| {float((full - stream).abs().max()):.2e}, "
       f"argmax agreement {100 * float((full.argmax(-1) == stream.argmax(-1)).float().mean()):.2f}%")
 
@@ -55,7 +63,7 @@ with tempfile.TemporaryDirectory() as d:
         res = sess.run(None, feed)
         t += time.perf_counter() - t0
         outs.append(res[0][0]); st = res[1:]
-    onnx_stream = np.concatenate(outs)
+    onnx_stream = np.concatenate(outs[LA:])
     print(f"onnx   streaming vs torch full: max|diff| {np.abs(onnx_stream - full.numpy()).max():.2e}")
     chunk_s = C * 0.03
     print(f"onnx   {1000 * t / a.chunks:.2f} ms per chunk ({chunk_s:.2f} s of audio), 1 thread "

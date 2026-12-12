@@ -10,7 +10,12 @@ Core ML / NNAPI). For a model trained with chunk C and left_chunks L:
             new state
 
 The result is identical to running the full model on the whole sequence
-(see scripts/check_streaming.py). Per chunk the cost no longer depends on how
+(see scripts/check_streaming.py).
+
+With cfg.lookahead_chunks = 1 (top layer sees the next chunk) every step runs the lower
+layers on the new chunk but finishes the top layer for the *previous* chunk, kept in the
+state as "pend": the log_probs returned belong to the chunk before the one just fed. The
+first step's output (no previous chunk yet) must be dropped; metadata "lookahead_chunks". Per chunk the cost no longer depends on how
 much audio came before, only on C and the L*C cached frames.
 """
 from __future__ import annotations
@@ -34,6 +39,13 @@ class StreamingStep(nn.Module):
         self.heads = cfg.num_heads
         self.dh = cfg.d_model // cfg.num_heads
         self.k = cfg.conv_kernel
+        self.fold = None
+        if cfg.num_classes > 42:            # prosign tokens -> 42-class contract (see prosign.py)
+            from .prosign import Fold42
+            self.fold = Fold42()
+        self.la = cfg.lookahead_chunks
+        if self.la not in (0, 1):
+            raise ValueError("streaming supports lookahead_chunks 0 or 1")
 
     def state_shapes(self, batch: int = 1) -> dict[str, tuple[int, ...]]:
         cfg = self.m.cfg
@@ -48,6 +60,12 @@ class StreamingStep(nn.Module):
             shapes[f"v{j}"] = (batch, self.heads, self.L, self.dh)
             shapes[f"cv{j}"] = (batch, cfg.d_model, self.k - 1)
         shapes["valid"] = (batch, self.L)
+        if self.la:
+            shapes["pend"] = (batch, self.C, cfg.d_model)      # input of the top layer, previous chunk
+            shapes["pvalid"] = (batch, 1)                       # 1 once a previous chunk exists
+            shapes["valid_top"] = (batch, self.L)               # top layer's K/V cache lags a chunk
+        if cfg.num_classes > 42:
+            shapes["ps"] = (batch, cfg.num_classes - 42)        # prosign probs of the last frame out
         return shapes
 
     def init_state(self, batch: int = 1, device=None) -> list[torch.Tensor]:
@@ -79,7 +97,11 @@ class StreamingStep(nn.Module):
         pos_q = torch.arange(self.C, device=x.device, dtype=torch.float32)
         pos_k = torch.arange(-self.L, self.C, device=x.device, dtype=torch.float32)
 
+        top = len(m.encoder) - 1
         for j, blk in enumerate(m.encoder):
+            if self.la and j == top:
+                x = self._top_lookahead(blk, j, x, st, new, b)
+                break
             x = x + 0.5 * blk.ffn1(x)
             y = blk.attn_norm(x)
             q, k, v = blk.self_attn.qkv(y)  # [B,H,C,dh]
@@ -101,7 +123,46 @@ class StreamingStep(nn.Module):
             x = blk.final_norm(x)
 
         log_probs = F.log_softmax(m.classifier(m.output_norm(x)).float(), dim=-1)
+        if self.fold is not None:
+            log_probs, ps = self.fold(log_probs, st["ps"])
+            # with look-ahead the first step's output is a dummy: carry nothing from it
+            new["ps"] = ps * st["pvalid"] if self.la else ps
         return (log_probs, *[new[n] for n in names])
+
+    def _top_lookahead(self, blk, j, x_new, st, new, b):
+        """Top layer with one chunk of look-ahead: finish the pending chunk p, attending to
+        its left cache, itself and the new chunk c. Returns the top-layer output for p."""
+        C = self.C
+        x_p = st["pend"]
+        new["pend"] = x_new
+        pv = st["pvalid"]                                       # [B,1]
+        new["pvalid"] = torch.ones_like(pv)
+        xp = x_p + 0.5 * blk.ffn1(x_p)
+        xc = x_new + 0.5 * blk.ffn1(x_new)
+        qp, kp, vp = blk.self_attn.qkv(blk.attn_norm(xp))
+        _, kc, vc = blk.self_attn.qkv(blk.attn_norm(xc))
+        k_all = torch.cat([st[f"k{j}"], kp, kc], dim=2)
+        v_all = torch.cat([st[f"v{j}"], vp, vc], dim=2)
+        vt = st["valid_top"]
+        kv_valid = torch.cat([vt, pv.expand(b, C), torch.ones(b, C, device=x_new.device, dtype=vt.dtype)], dim=1)
+        new[f"k{j}"] = torch.cat([st[f"k{j}"], kp], dim=2)[:, :, -self.L:]
+        new[f"v{j}"] = torch.cat([st[f"v{j}"], vp], dim=2)[:, :, -self.L:]
+        new["valid_top"] = torch.cat([vt, pv.expand(b, C)], dim=1)[:, -self.L:]
+        mask = (kv_valid > 0.5)[:, None, None, :]
+        pos_q = torch.arange(C, device=x_new.device, dtype=torch.float32)
+        pos_k = torch.arange(-self.L, 2 * C, device=x_new.device, dtype=torch.float32)
+        a = F.scaled_dot_product_attention(rope(qp, pos_q), rope(k_all, pos_k), v_all, attn_mask=mask)
+        x = xp + blk.self_attn.out_proj(a.transpose(1, 2).reshape(b, C, -1))
+        cm = blk.conv_module
+        g = F.glu(cm.pointwise_in(cm.norm(x)), dim=-1).transpose(1, 2)
+        gin = torch.cat([st[f"cv{j}"], g], dim=2)
+        # the very first step has no real pending chunk: keep the (zero) conv history as is
+        pvf = pv[:, :, None]
+        new[f"cv{j}"] = pvf * gin[:, :, -(self.k - 1):] + (1 - pvf) * st[f"cv{j}"]
+        g = F.silu(cm.dw_norm(cm.depthwise(gin))).transpose(1, 2)
+        x = x + cm.pointwise_out(g)
+        x = x + 0.5 * blk.ffn2(x)
+        return blk.final_norm(x)
 
 
 def export_streaming_onnx(model: ConformerCTC, path: str, opset: int = 18) -> list[str]:

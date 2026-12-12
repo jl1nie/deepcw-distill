@@ -99,6 +99,67 @@ L = α·CTC(生徒, 合成ラベル) + (1−α)·τ²·KL(教師_τ ‖ 生徒_�
 - 正規化（ノイズレベルの推定）は、学習では従来どおりクリップ全体から、推論では `scripts/stream_decode.py` が過去6秒のバッファから推定します。
   この差による劣化は `stream_decode.py --synthetic` で確認できます。
 
+### 採用モデル：st96la_c（2026-12-12）
+
+DX ペディションのパイルアップで、スキマー（局ごとに 800 Hz へずらし、50 Hz の FIR を通すチャネル）の後段に置く前提のモデルです。経緯と判断の理由は `docs/training_plan.md` にあります。
+
+| 項目 | 内容 |
+|---|---|
+| ファイル | `export/st96la_c.onnx`（全区間）、`export/st96la_c_stream.onnx`（ストリーミング）、学習済みの重みは `runs/st96la_c/best.pt` |
+| 大きさ | 約 92 万パラメータ（st96 と同じ構造。最上位の層だけが次のチャンクを見る） |
+| 遅れ | 最大約 1 秒（チャンク 0.48 秒 + 先読み 0.48 秒） |
+| 速度 | 1 スレッドの CPU で、音声 1 秒あたり 1.6 ms |
+| 入出力 | 42 クラス。DeepCW の差し替えとしてそのまま使える（内部の出力は 46 クラスで、プロサインを 1 トークンとして扱う） |
+
+学習の手順（いずれも前の段階の重みを `--init` で引き継ぐ）：
+
+```bash
+export JTDX_ALLCALL7=$HOME/src/WSJT-X/ALLCALL7.TXT     # パイルアップに実在のコールサインを使う
+AUG="--farnsworth 0.05 1.8 --norm-causal 0.3 --norm-jitter-p 0.5 --norm-jitter 1.0 --teacher-amp --compile --eval-w1aw data/w1aw/eval.npz"
+# 1 段目：雑音の正規化の揺らし、短めの語間、連結プロサイン、カットナンバー
+python -m deepcw_distill.train --preset st96 --out runs/st96n --init runs/st96/best.pt --alpha 0.5 --kd-delay 4 --lr 5e-4 --steps 40000 $AUG
+# 先読み 1 チャンク + プロサイントークン（1 万ステップ時点を採用）
+python -m deepcw_distill.train --preset st96la --prosign-tokens --out runs/ab_st96la --init runs/st96n/best.pt --alpha 0.5 --kd-delay 4 --lr 3e-4 --warmup 500 --steps 20000 --seed 11 $AUG --keep-every 5000
+# スキマーのチャネル（AFC + FIR）の音とパイルアップ
+python -m deepcw_distill.train --preset st96la --prosign-tokens --out runs/st96la_c --init runs/ab_st96la/step10000.pt \
+  --alpha 0.5 --kd-delay 4 --lr 3e-4 --steps 25000 --pileup-frac 0.15 --channel-synth 0.5 --channel-err 22 \
+  --ctc-gate 0.3 --ctc-gate-scope pileup --eval-pileup 48 --seed 13 $AUG
+```
+
+結果（DeepCW は全区間を一度に見た値。CER は %）：
+
+| 評価 | st96la_c | DeepCW |
+|---|---|---|
+| 強い信号 +20 dB、300 クリップ | **0.00**（誤り 0 件） | 0.00 |
+| 35〜40 wpm、雑音なし | 0.00 | 0.00 |
+| W1AW 実録音、雑音なし、13〜40 wpm | 0.09〜0.59 | 0〜0.09 |
+| 合成 −14 / −15 / −16 dB | 9.7 / **14.1** / **27.9** | 9.7 / 18.5 / 45.8 |
+| 雑音だけのときに出た文字 | 0 文字 / 分 | 0.1〜0.3 文字 / 分 |
+
+AFC + 50 Hz FIR を通したときの、目的局のコールサインの正解率（192 シーン、`scripts/eval_pileup.py`）：
+
+| シーン | st96la_c | DeepCW + FIR |
+|---|---|---|
+| 1 対 1 の QSO 雑音なし / −10 dB | 90.5 / **60.0** | 90.5 / 45.0 |
+| 3 / 6 / 10 局のパイルアップ | **89.6 / 84.4 / 83.3** | 74.0 / 66.2 / 66.2 |
+| 強い目的局 / 弱い目的局 | **96.4 / 59.4** | 72.4 / 50.5 |
+
+- 誤ったコールサインは、パイルアップで DeepCW + FIR の約半分です（6 局で 1 シーンあたり 0.17 個、DeepCW は 0.39 個）。
+- **FIR は必須です。** 帯域全体（400〜1200 Hz）をそのまま入れると、6 局で 17% まで下がります。
+- W1AW の 10 wpm（ファーンズワース方式の練習）は読めません。実運用にないので対象外です。
+- 同じ周波数で後から呼ぶ局は、評価で数えません。読めても正解にせず、誤りとしても数えません。
+
+#### 学習の主なフラグ（今回追加したもの）
+
+- `--prosign-tokens`：BK、KN、AR、SK を 1 つの出力クラスにします（46 クラス）。書き出すときに 42 クラスへ戻します（`prosign.py`）。
+- `--preset st96la`：最上位の層だけが次のチャンクも見ます（`lookahead_chunks=1`）。
+- `--channel-synth P`：普通のクリップの割合 P を、スキマーのチャネル（800 Hz へずらし、40〜100 Hz の FIR）を通して学習します。周波数のずれは `--channel-err` に従います。
+- `--pileup-frac`、`--channel-err`、`--ctc-gate`：パイルアップのシーンを混ぜます。CTC ゲートは、DeepCW に目的局だけを聞かせても読めないクリップを、正解ラベルの学習から外します。
+- `--norm-causal`、`--norm-jitter-p`、`--norm-jitter`：生徒の雑音の正規化を、推論と同じ「過去 6 秒」から推定したり、ランダムに揺らしたりします。
+- `--farnsworth P MAX`：ファーンズワース方式のクリップの割合と、間隔の伸ばし方の上限です。
+- `--select strong`（標準）：最良の重みを、強い信号の評価の平均 CER で選びます。全体の平均 CER は同点に近いときの判定だけに使います。
+- `--init`：重みだけを引き継ぎます（最適化器は新しく作ります）。`--keep-every N`：N ステップごとに重みを残します。
+
 ### 合成データ（`deepcw_distill/synth.py`）
 
 学習中にその場で生成します。速度12–40WPM、長点比2.6–3.6、手送りのばらつき、Farnsworth風の間隔、立ち上がり2–8ms、
@@ -185,10 +246,10 @@ python -m deepcw_distill.evaluate third_party/deepcw-engine/model.onnx export/st
 python scripts/stream_decode.py export/st96_stream.onnx --w1aw data/w1aw/eval.npz --snr -10
 ```
 
-- `--eval-w1aw` を付けると、評価のたびに `log.jsonl` に `w1aw_cer`（既定はSNR 99, −10, −13で256区間）と教師の値が加わります。`best.pt` の選択は今までどおり合成の評価セットで行います。
+- `--eval-w1aw` を付けると、評価のたびに `log.jsonl` に `w1aw_cer`（既定はSNR 99, −10, −13で256区間）と教師の値が加わります。12 wpm 未満（ファーンズワース方式の練習）は除きます（`--eval-w1aw-min-wpm`）。雑音なしの値は、`best.pt` を選ぶときの強い信号の評価に含まれます。
 - MP3の読み込みには `soundfile`（requirements.txtに追加済み）を使います。ffmpegは不要です。
 
-- 学習中は2000ステップごとに固定の評価セット（雑音なし、+30, +10, −10〜−16dB）でCERを測り、EMA重みの成績が最良のものを `best.pt` に保存します。ログは `runs/*/log.jsonl` です。
+- 学習中は2000ステップごとに固定の評価セット（雑音なし、+30, +10, −10〜−16dB）と、強い信号・連結プロサイン・35〜40 wpm の評価セットで CER を測ります。強い信号の成績が最良の EMA 重みを `best.pt` に保存します（`--select strong`）。ログは `runs/*/log.jsonl` です。
 - ROCmで `--amp bf16` が不安定なら `--amp fp16` を試してください。`--compile` は任意です。
 - 学習の速さは CPU側のデータ生成で決まることがあります。`it/s` が伸びない場合は `--workers` を増やしてください。
 
@@ -207,11 +268,20 @@ deepcw_distill/
   export.py     ONNX書き出し＋int8量子化
   evaluate.py   ONNXモデルのSN比スイープ比較
   w1aw.py       ARRL W1AWコード練習の取得と、区間に切った評価セットの作成
+  prosign.py    プロサイントークン（46 クラス）を 42 クラスへ戻す処理
+  channel.py    スキマーのチャネル（周波数シフト、FIR）、速い AGC、伝搬
+  pileup.py     パイルアップのシーン生成と評価（コールサインの正解率、誤ったコールサイン）
+  qsosim.py     QSO シミュレータ（スキマーの前段、AFC、1 時間あたりの QSO 数）
 scripts/
   setup.sh            deepcw-engine を third_party/ に取得
   verify_teacher.py   教師の再現を確認
   check_streaming.py  チャンク推論＝全系列推論の確認と速度測定
   stream_decode.py    ストリーミング推論の参照実装（numpy + onnxruntime、逐次STFT・逐次正規化・逐次CTC）
+  eval_pileup.py      パイルアップのシーン別評価（FIR、周波数ずれ）
+  eval_hallucination.py  雑音だけのときの出力と、確信度の高い文字の誤り率
+  eval_latency.py     先読みの長さを制限したときの精度
+  render_pileup.py    パイルアップの音声を WAV に書き出す（聞いて確かめる用）
+  bn_recal.py         BatchNorm の統計値を取り直したときの比較
 ```
 
 ## 既知の制約
@@ -220,4 +290,5 @@ scripts/
 - 合成データだけでは、実際の手送りや混信への強さは測れません。段階4の実録音での確認が必要です。
   W1AWの評価セットは実際の送信の符号ですが、雑音は合成の白色雑音で、伝搬（QSB、混信）は含みません。
 - `--attn-left/--attn-right` の局所アテンションは学習時のマスクだけです（キャッシュ推論はチャンク注意の `st*` のみ対応）。
-- ストリーミング生徒の精度（チャンク長と誤り率の関係）は、まだGPUで学習して確かめていません。
+- 長い連続音声（局の交代、チャネルを開いた直後）でのストリーミングの評価は、まだ行っていません。
+- 学習時に depthwise 畳み込みを「ずらして掛けて足す」形に書き換える高速化は、ROCm と `--compile` の組み合わせで勾配が NaN になるため、標準では無効です（`DEEPCW_DW_SHIFT=1` で有効）。
