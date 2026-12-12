@@ -701,6 +701,8 @@ pub struct Token {
     pub conf: f32,
     pub f: f64,
     pub level: f64,
+    /// the engine channel that decoded it (None: the oracle's perfect copy)
+    pub ch: Option<u64>,
 }
 
 #[derive(Default)]
@@ -728,7 +730,7 @@ fn collect_tokens(e: &mut Engine, asm: &mut HashMap<u64, Assembler>) -> Vec<Toke
             let (t0, t1) = (a.cur[0].1, a.cur[a.cur.len() - 1].1);
             let conf = a.cur.iter().map(|x| x.2).fold(1.0, f32::min);
             a.cur.clear();
-            out.push(Token { text: strip_de(&text, ""), t_first: t0, t_end: t1, conf, f: ch.f, level: ch.level_between(t0, t1) });
+            out.push(Token { text: strip_de(&text, ""), t_first: t0, t_end: t1, conf, f: ch.f, level: ch.level_between(t0, t1), ch: Some(ch.id) });
         };
         for c in ev {
             let t = ch.frame_time(c.frame);
@@ -760,7 +762,7 @@ fn pending_tokens(e: &Engine, asm: &HashMap<u64, Assembler>) -> Vec<Token> {
             let text: String = a.cur.iter().map(|x| x.0.as_str()).collect();
             let (t0, t1) = (a.cur[0].1, a.cur[a.cur.len() - 1].1);
             let conf = a.cur.iter().map(|x| x.2).fold(1.0, f32::min);
-            Some(Token { text: strip_de(&text, ""), t_first: t0, t_end: t1, conf, f: ch.f, level: ch.level_between(t0, t1) })
+            Some(Token { text: strip_de(&text, ""), t_first: t0, t_end: t1, conf, f: ch.f, level: ch.level_between(t0, t1), ch: Some(ch.id) })
         })
         .collect()
 }
@@ -816,6 +818,8 @@ pub struct Operator {
     last_act: f64,
     pub sent: String,
     pub lock_f: Option<f64>,
+    /// the engine channel of the station we answer (what the GUI focuses)
+    pub lock_ch: Option<u64>,
     retries: usize,
     answering: Option<String>,
 
@@ -846,6 +850,7 @@ impl Operator {
             last_act: -1e9,
             sent: String::new(),
             lock_f: None,
+            lock_ch: None,
             retries: 0,
             answering: None,
             answer_kind: Answer::None,
@@ -951,6 +956,7 @@ impl Operator {
             let pick = self.choose(&calls);
             self.sent = pick.text.clone();
             self.lock_f = Some(pick.f);
+            self.lock_ch = pick.ch;
             self.retries = 0;
             let end = self.send(w, &format!("{} 5NN", pick.text), t);
             (self.answer_kind, self.answering) = w.answer(&pick.text, end);
@@ -1106,7 +1112,7 @@ impl Demo {
         for tx in self.world.txs.iter_mut().filter(|x| !x.who.is_empty()) {
             let words: Vec<&str> = tx.text.split_whitespace().collect();
             while tx.seen < tx.word_ends.len() && tx.word_ends[tx.seen] + 0.3 <= t {
-                toks.push(Token { text: words[tx.seen].into(), t_first: tx.t0, t_end: tx.word_ends[tx.seen], conf: 1.0, f: tx.f, level: tx.snr });
+                toks.push(Token { text: words[tx.seen].into(), t_first: tx.t0, t_end: tx.word_ends[tx.seen], conf: 1.0, f: tx.f, level: tx.snr, ch: None });
                 tx.seen += 1;
             }
         }
@@ -1146,7 +1152,7 @@ impl Demo {
 mod tests {
     #[test]
     fn runon_copy_is_read_into_words() {
-        let tok = |t: &str| super::Token { text: t.into(), t_first: 0.0, t_end: 1.0, conf: 1.0, f: 700.0, level: 0.0 };
+        let tok = |t: &str| super::Token { text: t.into(), t_first: 0.0, t_end: 1.0, conf: 1.0, f: 700.0, level: 0.0, ch: None };
         let read = |t: &str| super::split_runon(&tok(t), "XX9DX").into_iter().map(|k| k.text).collect::<Vec<_>>().join(" ");
         assert_eq!(read("5NNTU"), "5NN TU");
         assert_eq!(read("HL3ANF5NN"), "HL3ANF 5NN");

@@ -8,7 +8,7 @@
   import FocusPanel from './lib/FocusPanel.svelte';
   import LogTable, { type Row } from './lib/LogTable.svelte';
   import OperatorPanel from './lib/OperatorPanel.svelte';
-  import { SpecStore, clean, cleanConf, mmss } from './lib/store';
+  import { SpecStore, clean, cleanConf, mmss, workingId } from './lib/store';
   import type { ChannelDto, DemoDto, Snapshot } from './lib/types';
 
   // ---- settings (kept between runs in localStorage)
@@ -58,6 +58,7 @@
   const store = new SpecStore();
   let wf = $state<WaterfallPanel>();
 
+  const workId = $derived(workingId(channels, demo));
   const focused = $derived(channels.find((c) => c.id === focus) ?? null);
   const status = $derived(error ? 'error' : running ? 'run' : 'off');
 
@@ -216,12 +217,13 @@
     // demo: when the operator starts answering a station, focus its channel (a click can
     // still move the focus until the next station)
     const w = s.demo?.working ?? null;
+    const key = w ? `${w[0]}@${s.demo?.working_ch ?? w[1].toFixed(0)}` : '';
     if (!w) lastWorking = '';
-    else if (`${w[0]}@${w[1].toFixed(0)}` !== lastWorking) {
-      const near = s.channels.filter((c) => Math.abs(c.f - w[1]) <= 25).sort((a, b) => Math.abs(a.f - w[1]) - Math.abs(b.f - w[1]))[0];
-      if (near) {
-        focus = near.id;
-        lastWorking = `${w[0]}@${w[1].toFixed(0)}`;
+    else if (key !== lastWorking) {
+      const id = workingId(s.channels, s.demo);
+      if (id !== null) {
+        focus = id;
+        lastWorking = key;
       }
     }
     if (focus === null && s.channels.length) {
@@ -351,7 +353,7 @@
 
 <main>
   <aside>
-    <ChannelList {channels} {store} {tick} {focus} working={demo?.working ?? null} onfocus={(id) => (focus = id)} onclose={closeCh} />
+    <ChannelList {channels} {store} {tick} {focus} working={demo?.working ?? null} {workId} onfocus={(id) => (focus = id)} onclose={closeCh} />
   </aside>
   <div class="right">
     <WaterfallPanel bind:this={wf} lo={demo ? 200 : lo} hi={demo ? 1200 : hi} {bw} truth={demo?.on_air ?? []} txing={!!demo?.sending} markers={channels} {focus} {running} bind:height={wfHeight}

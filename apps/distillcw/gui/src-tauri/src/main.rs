@@ -114,6 +114,8 @@ struct DemoDto {
     calls_from: String,
     /// the station we are answering now: (call as we copied it, frequency)
     working: Option<(String, f64)>,
+    /// the engine channel of that station (it may have closed since)
+    working_ch: Option<u64>,
 }
 
 /// The demo and whether it is the few-caller one worked in single mode.
@@ -148,6 +150,7 @@ fn demo_dto(run: &DemoRun, calls_from: &str) -> DemoDto {
         waiting: d.world.pool.len(),
         calls_from: calls_from.into(),
         working: (op.state == distillcw_core::demo::State::Exchange).then(|| (op.sent.clone(), op.lock_f.unwrap_or(0.0))),
+        working_ch: if op.state == distillcw_core::demo::State::Exchange { op.lock_ch } else { None },
     }
 }
 

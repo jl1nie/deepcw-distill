@@ -98,3 +98,16 @@ export function confWords(text: string, conf: number[]): { word: string; chars: 
   return out;
 }
 
+
+/** Demo: the channel of the station we are answering. By the engine's channel id; if that
+ *  channel has closed, the nearest one within 25 Hz of where we heard the station. */
+export function workingId(
+  channels: { id: number; f: number }[],
+  demo: { working: [string, number] | null; working_ch: number | null } | null,
+): number | null {
+  const w = demo?.working;
+  if (!w) return null;
+  if (demo.working_ch !== null && channels.some((c) => c.id === demo.working_ch)) return demo.working_ch;
+  const near = channels.filter((c) => Math.abs(c.f - w[1]) <= 25).sort((a, b) => Math.abs(a.f - w[1]) - Math.abs(b.f - w[1]))[0];
+  return near ? near.id : null;
+}

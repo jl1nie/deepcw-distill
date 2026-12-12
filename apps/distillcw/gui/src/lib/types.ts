@@ -32,4 +32,6 @@ export interface DemoDto {
   calls_from: string;
   /** the station we are answering now: [call as copied, Hz] */
   working: [string, number] | null;
+  /** the engine channel of the station we answer, if known */
+  working_ch: number | null;
 }

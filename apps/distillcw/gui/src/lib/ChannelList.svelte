@@ -5,9 +5,10 @@
   import { SPEC_COLS, clean, type SpecStore } from './store';
   import { SPEC_BINS, type ChannelDto } from './types';
 
-  let { channels, store, tick, focus, working = null, onfocus, onclose }: {
+  let { channels, store, tick, focus, working = null, workId = null, onfocus, onclose }: {
     channels: ChannelDto[]; store: SpecStore; tick: number; focus: number | null;
     working?: [string, number] | null;
+    workId?: number | null;
     onfocus: (id: number) => void; onclose: (id: number) => void;
   } = $props();
 
@@ -58,8 +59,8 @@
       <div
         class="row"
         class:on={ch.id === focus}
-        class:work={!!working && Math.abs(ch.f - working[1]) <= 25}
-        title={working && Math.abs(ch.f - working[1]) <= 25 ? `Answering ${working[0]}` : undefined}
+        class:work={!!working && ch.id === workId}
+        title={working && ch.id === workId ? `Answering ${working[0]}` : undefined}
         role="button"
         tabindex="0"
         onclick={() => onfocus(ch.id)}
