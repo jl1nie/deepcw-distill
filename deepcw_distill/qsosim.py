@@ -140,7 +140,8 @@ class World:
         patience = float(r.uniform(900, 3600))      # DXpedition callers are persistent
         cl = Caller(c, f, snr, kp.wpm, kp, fdop, t, t + patience, phase=float(r.random() * 2 * np.pi))
         if fdop > 0:
-            cl.gain = channel._gain_process(r, int((patience + 30) * FS), fdop)[:: FS // 50]
+            # copy: the strided view would pin the full audio-rate array (up to ~190 MB a caller)
+            cl.gain = channel._gain_process(r, int((patience + 30) * FS), fdop)[:: FS // 50].copy()
         return cl
 
     def update_pool(self, t: float):
@@ -411,6 +412,9 @@ class SteeredDecoder:
             feed.update({f"in_{n}": v for n, v in zip(self.names, self.state)})
             res = self.sess.run(None, feed)
             lp, self.state = res[0][0], res[1:]
+            if getattr(self, "skip", 0) > 0:   # look-ahead model: the first output is a dummy
+                self.skip -= 1
+                return ""
             for j, row in enumerate(lp):
                 i = int(row.argmax())
                 if i != self.prev and i != self.blank:
@@ -538,7 +542,7 @@ class Skimmer:
         st = Steer(f, bw=bw, out_pitch=out_pitch)
         be = _StreamBackend(self.model) if self.backend == "stream" else _EngineBackend(self.dm, self.model, self.meta)
         start = max(0, self.w.pos - new_len - int(3.0 * FS))     # catch up on the last 3 s
-        ch = dict(f=f, st=st, be=be, seen=t, t0=start / FS, lv=[], asm=_WordAssembler(f, gap_s=0.8 if self.backend == "stream" else 1.5))
+        ch = dict(f=f, st=st, be=be, seen=t, t0=start / FS, lv=[], asm=_WordAssembler(f, gap_s=1.5))
         hist = self.w.rx[start:self.w.pos - new_len]
         self.chans.append(ch)
         self.det_log.append((t, f))
