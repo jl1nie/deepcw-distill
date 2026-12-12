@@ -63,7 +63,7 @@ class CWBatches(IterableDataset):
     def __init__(self, batch_size: int, durations: list[float], seed: int = 0,
                  real_dir: str | None = None, real_frac: float = 0.0, empty_prob: float = 0.03,
                  pileup_frac: float = 0.0, channel_bp: float = 0.8, channel_err: float = 22.0,
-                 channel_synth: float = 0.0):
+                 channel_synth: float = 0.0, long_frac: float = 0.0, long_dur: float = 36.0):
         self.batch_size = batch_size
         self.durations = durations
         self.seed = seed
@@ -76,6 +76,10 @@ class CWBatches(IterableDataset):
         self.channel_err = channel_err   # Hz, tuning error range of the skimmer channel view
         self.channel_bp = channel_bp     # pileup clips: skimmer channel view, else a 500 Hz rig filter
         self.channel_synth = channel_synth   # ordinary clips: share seen through a skimmer channel
+        # Share of batches made of long channel recordings (synth.make_long_clip): transmissions
+        # with seconds of noise between them, for streaming students. Flagged "long" (CTC only).
+        self.long_frac = long_frac
+        self.long_dur = long_dur
 
     def __iter__(self):
         wi = get_worker_info()
@@ -83,11 +87,21 @@ class CWBatches(IterableDataset):
         r = np.random.default_rng([self.seed, wid])
         pool = RealAudioPool(self.real_dir) if self.real_frac > 0 else None
         while True:
-            dur = float(r.choice(self.durations))
+            is_long = bool(self.long_frac and r.random() < self.long_frac)
+            dur = self.long_dur if is_long else float(r.choice(self.durations))
             n = int(dur * FS)
             audio, t_audio, targets, lengths, labeled, snrs, is_pile, skips = [], [], [], [], [], [], [], []
             for _ in range(self.batch_size):
-                if pool is not None and r.random() < self.real_frac:
+                if is_long:
+                    c = synth.make_long_clip(r, dur)
+                    a = c.audio
+                    if self.channel_synth and r.random() < self.channel_synth:
+                        err = float(r.normal(0, 4) if r.random() < 0.5 else r.uniform(-self.channel_err, self.channel_err))
+                        a = synth._normalise(channel.channel_view(a, c.f0, float(r.uniform(40, 100)), err))
+                    audio.append(a)
+                    t_audio.append(a)
+                    is_pile.append(False)
+                elif pool is not None and r.random() < self.real_frac:
                     audio.append(pool.crop(r, n))
                     t_audio.append(audio[-1])
                     lengths.append(0)
@@ -96,7 +110,7 @@ class CWBatches(IterableDataset):
                     is_pile.append(False)
                     skips.append([])
                     continue
-                if self.pileup_frac and r.random() < self.pileup_frac:
+                elif self.pileup_frac and r.random() < self.pileup_frac:
                     c = pileup.make_scene(r, duration=dur)
                     a, ta = c.audio[:n], c.teacher_audio[:n]
                     f0 = next((s.f0 for s in c.stations if s.target), 700.0)
@@ -140,6 +154,7 @@ class CWBatches(IterableDataset):
                 "labeled": torch.tensor(labeled, dtype=torch.bool),
                 "snr": torch.tensor(snrs, dtype=torch.float32),
                 "pileup": torch.tensor(is_pile, dtype=torch.bool),
+                "long": torch.tensor(is_long),
             }
             k = max(1, max(len(s) for s in skips))
             sk = np.full((len(skips), k, 2), -1.0, np.float32)

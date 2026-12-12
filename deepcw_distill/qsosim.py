@@ -1,8 +1,8 @@
 """Closed-loop DXpedition pileup simulator: a virtual operator runs an hour of QSOs.
 
-    python -m deepcw_distill.qsosim --decoder oracle  --minutes 60 --rate 4
-    python -m deepcw_distill.qsosim --decoder engine  --minutes 60 --rate 4          # DeepCW as shipped
-    python -m deepcw_distill.qsosim --decoder steered --model export/st96p_stream.onnx --minutes 60 --rate 4
+    python -m deepcw_distill.qsosim --decoder oracle  --minutes 10 --rate 4
+    python -m deepcw_distill.qsosim --decoder engine  --minutes 10 --rate 4          # DeepCW as shipped
+    python -m deepcw_distill.qsosim --decoder steered --model export/st96p_stream.onnx --minutes 10 --rate 4
 
 The world: callers arrive as a Poisson process (`--rate` per minute), wait up to their
 patience, and call after each of our "TU <MY>" / "AGN?" / partial "<frag>?". Each caller
@@ -45,6 +45,7 @@ from .synth import FS, KeyingParams, callsign, keying_envelope, qrn
 
 PITCH = 700.0
 DT = 0.1                      # simulation step, s
+RESET_AFTER: float | None = 4.0   # streaming decoders: reset after this long with no character
 STEP = int(DT * FS)
 EXCH = {"5NN", "599", "TU", "R", "QSL", "73", "RR"}
 CALL_RE = re.compile(r"^(?=.*\d)(?=.*[A-Z])[A-Z0-9]{3,8}(/[A-Z0-9]{1,3})?$")
@@ -393,36 +394,28 @@ class SteeredDecoder:
         self.w = world
         self.chans = []
         for f in np.arange(PITCH - span_hz, PITCH + span_hz + 1, grid_hz):
-            dec = StreamingDecoder(model)
+            dec = StreamingDecoder(model, reset_after_s=RESET_AFTER)
             self._patch(dec)
             self.chans.append((float(f), Steer(float(f)), dec, _WordAssembler(float(f)), []))
         self.t = 0.0
 
     @staticmethod
     def _patch(dec):
-        """Make _step also record (char, frame, prob) for each emitted character."""
+        """Make _emit also record (char, frame, prob) for each emitted character. The decoder's
+        own _step keeps doing the rest (noise estimate, look-ahead skip, idle reset)."""
         dec.events = []
 
-        def _step(self=dec):
-            raw = np.stack(self.raw)
-            self.raw = []
-            self.hist = np.concatenate([self.hist, raw])[-self.hist_len:]
-            spec = np.log1p(raw / self._noise()).astype(np.float32)[None, None]
-            feed = {"spectrogram": spec}
-            feed.update({f"in_{n}": v for n, v in zip(self.names, self.state)})
-            res = self.sess.run(None, feed)
-            lp, self.state = res[0][0], res[1:]
-            if getattr(self, "skip", 0) > 0:   # look-ahead model: the first output is a dummy
-                self.skip -= 1
-                return ""
+        def _emit(lp, self=dec):
+            out = []
             for j, row in enumerate(lp):
                 i = int(row.argmax())
                 if i != self.prev and i != self.blank:
                     self.events.append((self.chars[i], self.frames_out + j, float(np.exp(row[i]))))
+                    out.append(self.chars[i])
                 self.prev = i
             self.frames_out += len(lp)
-            return ""
-        dec._step = _step
+            return "".join(out)
+        dec._emit = _emit
 
     def step(self, t: float, new: np.ndarray) -> list[Token]:
         out = []
@@ -472,7 +465,7 @@ class _StreamBackend:
     def __init__(self, model: str):
         sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
         from stream_decode import StreamingDecoder
-        self.dec = StreamingDecoder(model)
+        self.dec = StreamingDecoder(model, reset_after_s=RESET_AFTER)
         SteeredDecoder._patch(self.dec)
         self.latency = 1.0
 
@@ -622,6 +615,8 @@ class Operator:
     def send(self, text: str, t: float) -> float:
         t0 = t + self.react
         self.tx_end = t0 + tx_seconds(text, self.wpm)
+        if getattr(self, "verbose", False):
+            print(f"{t:7.1f} >>> {text}")
         self.listen_from = self.tx_end
         self.tokens = []
         self.last_arrival = -1e9
@@ -802,6 +797,7 @@ def run(decoder: str, minutes: float, rate: float, seed: int, model: str | None,
     if decoder == "skimmer" and backend != "stream":
         op.theta = 0.0          # the reference decoder gives no confidence
     op.policy = policy
+    op.verbose = verbose
     op.use_strong, op.use_partial = use_strong, use_partial
     t, t_end = 0.0, minutes * 60.0
     wall = time.time()
@@ -847,7 +843,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--decoder", choices=["oracle", "engine", "skimmer", "steered"], default="oracle")
     ap.add_argument("--model", help="engine: model.onnx (default the shipped one); steered: *_stream.onnx")
-    ap.add_argument("--minutes", type=float, default=60.0)
+    ap.add_argument("--minutes", type=float, default=10.0)
     ap.add_argument("--rate", type=float, default=6.0, help="new callers per minute at the start")
     ap.add_argument("--rate-end", type=float, default=3.0, help="... and at the end (linear)")
     ap.add_argument("--backlog", type=int, default=60, help="stations already waiting at our first CQ")
@@ -862,11 +858,15 @@ def main():
     ap.add_argument("--max-callers", type=int, default=10)
     ap.add_argument("--theta", type=float, default=0.9, help="confidence threshold (steered)")
     ap.add_argument("--grid-hz", type=float, default=50.0)
+    ap.add_argument("--reset-after", type=float, default=4.0,
+                    help="streaming decoders: reset the state after this many seconds with no character (0: never)")
     ap.add_argument("--my", default="XX9DX")
     ap.add_argument("--seeds", default="0")
     ap.add_argument("--json")
     ap.add_argument("-v", "--verbose", action="store_true")
     a = ap.parse_args()
+    global RESET_AFTER
+    RESET_AFTER = a.reset_after or None
     rows = []
     for s in [int(x) for x in a.seeds.split(",")]:
         row = run(a.decoder, a.minutes, a.rate, s, a.model, a.my, a.theta, a.max_callers, a.grid_hz, a.verbose,

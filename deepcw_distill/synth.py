@@ -279,6 +279,53 @@ def make_clip(
     return Clip(_normalise(audio), " ".join(words), snr_db, wpm, skip, f0=f0)
 
 
+def make_long_clip(r: np.random.Generator, duration: float = 36.0) -> Clip:
+    """A long stretch of one receiver channel: short transmissions (1-6 words, each its own
+    station, keying and level, all within +/-10 Hz of the channel pitch) separated by 1-15 s
+    of noise, after a noise-only lead of up to 15 s.
+
+    A streaming student runs on a channel for ever, and its output depends on the last ~30 s
+    (6 layers x 4.8 s of attention). Clips of <= 12 s starting with a signal never show it
+    "seconds of noise, then a station", after which it decoded nothing; these do."""
+    n = int(duration * FS)
+    base = float(r.choice([r.uniform(-15, -6), r.uniform(-6, 10), r.uniform(10, 35), 99.0], p=[0.4, 0.35, 0.2, 0.05]))
+    f0 = float(r.uniform(450, 1150))
+    sig = np.zeros(n, np.float32)
+    words_all: list[str] = []
+    skip: list[tuple[float, float]] = []
+    t = float(r.uniform(0.2, 15.0)) if r.random() < 0.7 else float(r.uniform(0.2, 2.0))
+    wpm = 20.0
+    while t < duration - 1.5:
+        kp = KeyingParams(wpm=float(r.uniform(12, 40)))
+        kp.dah_ratio = float(r.uniform(2.6, 3.6)) if r.random() < 0.5 else 3.0
+        kp.jitter = float(r.uniform(0.0, 0.15)) if r.random() < 0.5 else 0.0
+        short_word_gaps(r, kp)
+        kp.rise_ms = float(r.uniform(2, 8))
+        words = [callsign(r) if r.random() < 0.5 else random_word(r) for _ in range(int(r.integers(1, 7)))]
+        env, ends = keying_envelope(r, words, kp)
+        lead = int(t * FS)
+        keep = [i for i, e in enumerate(ends) if lead + e <= n - int(0.3 * FS)]
+        if not keep:
+            break
+        env = env[: ends[keep[-1]] + int(0.01 * FS)]
+        snr = base if base >= 99 else base + float(r.uniform(-6, 6))
+        amp = 1.0 if base >= 99 else float(np.sqrt(4 * 10 ** (snr / 10) * 2500.0 / (FS / 2)))
+        f = f0 + float(r.uniform(-10, 10))
+        sig[lead: lead + len(env)] += amp * env * tone(len(env), f, 0.0, r)
+        words_all += words[: keep[-1] + 1]
+        skip += [(t + s, t + e) for s, e in kp.spans if lead + e * FS <= lead + len(env)]
+        wpm = kp.wpm
+        t = (lead + len(env)) / FS + float(r.uniform(1.0, 15.0))
+    if base >= 99:
+        audio = sig + 0.001 * r.standard_normal(n).astype(np.float32)
+    else:
+        noise = r.standard_normal(n).astype(np.float32)
+        if r.random() < 0.15:
+            noise += qrn(r, n, 1.0)
+        audio = sig + noise
+    return Clip(_normalise(audio), " ".join(words_all), base, wpm, skip, f0=f0)
+
+
 def _normalise(x: np.ndarray) -> np.ndarray:
     peak = float(np.max(np.abs(x))) if x.size else 1.0
     return (x / max(peak, 1e-9) * 0.9).astype(np.float32)

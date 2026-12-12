@@ -86,6 +86,11 @@ def parse_args():
     ap.add_argument("--channel-synth", type=float, default=0.0,
                     help="share of ordinary (single-station) clips seen through a skimmer channel "
                          "(shift to 800 Hz + 40-100 Hz FIR, tuning error as --channel-err)")
+    ap.add_argument("--long-frac", type=float, default=0.0,
+                    help="share of batches of long channel recordings (transmissions with 1-15 s of noise "
+                         "between them, synth.make_long_clip): CTC only, no teacher")
+    ap.add_argument("--long-dur", type=float, default=36.0, help="length of those clips (s); > ~30 s covers "
+                    "the stacked attention context of a streaming student")
     ap.add_argument("--channel-bp", type=float, default=0.8,
                     help="share of pileup clips seen as a skimmer channel (40-100 Hz, station at 800 Hz); "
                          "the rest through a ~500 Hz rig filter")
@@ -318,7 +323,7 @@ def main():
     durations = [float(x) for x in a.durations.split(",")]
     loader = DataLoader(CWBatches(a.batch, durations, seed=a.seed + step, real_dir=a.real_dir, real_frac=a.real_frac,
                                   pileup_frac=a.pileup_frac, channel_bp=a.channel_bp, channel_synth=a.channel_synth,
-                                  channel_err=a.channel_err),
+                                  channel_err=a.channel_err, long_frac=a.long_frac, long_dur=a.long_dur),
                         batch_size=None, num_workers=a.workers, pin_memory=device.type == "cuda",
                         persistent_workers=a.workers > 0, prefetch_factor=4 if a.workers > 0 else None)
     eval_set = fixed_eval_set(a.eval_clips, [float(s) for s in a.eval_snrs.split(",")])
@@ -363,11 +368,13 @@ def main():
         x_ref = spectrogram(audio, a.peak_floor)            # the teacher always gets the reference features
         x = spectrogram_train(audio, a.peak_floor, a.norm_causal, a.norm_jitter_p, a.norm_jitter) \
             if a.norm_jitter_p or a.norm_causal else x_ref
-        with torch.no_grad(), torch.autocast(device.type, dtype=amp_dtype,
-                                             enabled=a.teacher_amp and amp_dtype is not None):
-            x_t = spectrogram(batch["teacher_audio"].to(device, non_blocking=True), a.peak_floor) \
-                if "teacher_audio" in batch else x_ref
-            t_lp = teacher(x_t).float()
+        is_long = bool(batch.get("long", False))   # long recordings: beyond the teacher's 12 s window, CTC only
+        if not is_long:
+            with torch.no_grad(), torch.autocast(device.type, dtype=amp_dtype,
+                                                 enabled=a.teacher_amp and amp_dtype is not None):
+                x_t = spectrogram(batch["teacher_audio"].to(device, non_blocking=True), a.peak_floor) \
+                    if "teacher_audio" in batch else x_ref
+                t_lp = teacher(x_t).float()
         with torch.autocast(device.type, dtype=amp_dtype, enabled=amp_dtype is not None):
             s_lp = fwd(x).float()
         snr = batch["snr"].to(device)
@@ -381,7 +388,9 @@ def main():
             tt = torch.arange(s_lp.shape[1], device=device) * 0.03
             on = (sk[..., :1] >= 0) & (tt >= sk[..., :1] - 0.1) & (tt <= sk[..., 1:] + 0.25 + 0.03 * a.kd_delay)
             kd_mask = kd_mask * (~on.any(1)).float()
-        if a.kd_delay > 0:
+        if is_long:
+            kd = torch.zeros((), device=device)
+        elif a.kd_delay > 0:
             D = a.kd_delay
             kd = kd_loss(fold_kd(s_lp)[:, D:], t_lp[:, :-D], a.tau, a.blank_weight, kd_mask[:, D:])
         else:
@@ -398,7 +407,7 @@ def main():
                              torch.full((len(idx),), s_lp.shape[1], dtype=torch.long, device=device),
                              tl_l.to(device), blank=BLANK, zero_infinity=True, reduction="none")
             per = per / tl_l.clamp(min=1).to(device)
-            if a.ctc_gate is not None:
+            if a.ctc_gate is not None and not is_long:
                 check = batch["pileup"][batch["labeled"]] if a.ctc_gate_scope == "pileup" else None
                 keep = teacher_can_copy(t_lp[idx], batch["targets"], tl_l, a.ctc_gate, check)
                 gated = int((~keep).sum())
@@ -406,7 +415,7 @@ def main():
                 ctc = (per * keep).sum() / keep.sum().clamp(min=1.0)
             else:
                 ctc = per.mean()
-        loss = a.alpha * ctc + (1 - a.alpha) * kd
+        loss = ctc if is_long else a.alpha * ctc + (1 - a.alpha) * kd
 
         opt.zero_grad(set_to_none=True)
         scaler.scale(loss).backward()

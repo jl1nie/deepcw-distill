@@ -27,7 +27,8 @@ RAYLEIGH = math.sqrt(-2.0 * math.log(0.1))
 
 
 class StreamingDecoder:
-    def __init__(self, model_path: str, noise_window_s: float = 6.0, threads: int = 1):
+    def __init__(self, model_path: str, noise_window_s: float = 6.0, threads: int = 1,
+                 reset_after_s: float | None = 4.0, replay_chunks: int = 2):
         meta = json.load(open(model_path + ".json"))
         self.meta = meta
         self.chars = meta["chars"]
@@ -49,8 +50,19 @@ class StreamingDecoder:
         self.prev = -1
         self.text = ""
         self.frames_out = 0
-        self.skip = self.meta.get("lookahead_chunks", 0)
+        self.la = self.meta.get("lookahead_chunks", 0)
+        self.skip = self.la
         self.step_seconds = 0.0
+        # Reset: after `reset_after_s` of decoded audio with no character, zero the model state
+        # and replay the last `replay_chunks` chunks into it. A long stretch of noise drives the
+        # causal model into a state it never met in training (it then misses even strong
+        # signals); this keeps the state within "a few seconds since the last decode or start".
+        # The replay recovers a character whose keying began just before the reset.
+        self.reset_after = reset_after_s
+        self.replay_chunks = replay_chunks
+        self.recent: list[np.ndarray] = []   # raw frames of the last chunks, for the replay
+        self.idle_frames = 0                 # output frames since the last character
+        self.resets = 0
 
     def _noise(self) -> float:
         flat = np.sort(self.hist.reshape(-1))
@@ -78,6 +90,13 @@ class StreamingDecoder:
         raw = np.stack(self.raw)
         self.raw = []
         self.hist = np.concatenate([self.hist, raw])[-self.hist_len:]
+        self.recent = (self.recent + [raw])[-self.replay_chunks:]
+        out = self._run(raw)
+        if self.reset_after is not None and self.idle_frames * 0.03 > self.reset_after:
+            self.reset()
+        return out
+
+    def _run(self, raw: np.ndarray) -> str:
         spec = np.log1p(raw / self._noise()).astype(np.float32)[None, None]
         feed = {"spectrogram": spec}
         feed.update({f"in_{n}": v for n, v in zip(self.names, self.state)})
@@ -88,6 +107,12 @@ class StreamingDecoder:
         if self.skip > 0:            # look-ahead model: the first outputs belong to no chunk yet
             self.skip -= 1
             return ""
+        s = self._emit(lp)
+        self.idle_frames = 0 if s.strip() else self.idle_frames + len(lp)
+        return s
+
+    def _emit(self, lp: np.ndarray) -> str:
+        """Greedy CTC collapse of one step's output frames; advances frames_out."""
         out = []
         for i in lp.argmax(-1):
             i = int(i)
@@ -98,6 +123,19 @@ class StreamingDecoder:
         s = "".join(out)
         self.text += s
         return s
+
+    def reset(self) -> None:
+        """Fresh model state, then replay the recent chunks (their output frames are rewound so
+        frames_out stays aligned with the audio). The noise estimate is kept."""
+        self.resets += 1
+        self.state = [np.zeros_like(x) for x in self.state]
+        self.skip = self.la
+        self.prev = -1
+        self.idle_frames = 0
+        c_out = self.meta["chunk_encoder_frames"]
+        self.frames_out -= (len(self.recent) - self.la) * c_out
+        for raw in self.recent:
+            self._run(raw)
 
     def flush(self) -> str:
         pad = np.zeros(int(1.5 * FS), np.float32)  # push silence so the last chunk runs
@@ -116,13 +154,15 @@ def main():
     ap.add_argument("--clips", type=int, help="with --w1aw: number of clips (default all)")
     ap.add_argument("--snr", type=float, default=-10.0, help="99 = clean (W1AW only)")
     ap.add_argument("--noise-window", type=float, default=6.0)
+    ap.add_argument("--reset-after", type=float, default=4.0,
+                    help="reset the model state after this many seconds with no character (0: never)")
     a = ap.parse_args()
 
     if a.wav:
         sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
         from deepcw_distill.data import read_wav
         x = read_wav(Path(a.wav))
-        d = StreamingDecoder(a.model, a.noise_window)
+        d = StreamingDecoder(a.model, a.noise_window, reset_after_s=a.reset_after or None)
         blk = int(0.1 * FS)
         for i in range(0, len(x), blk):
             s = d.push(x[i: i + blk])
@@ -142,7 +182,7 @@ def main():
             audio, refs = fixed_eval_set(a.synthetic, [a.snr])[a.snr]
         hyps = []
         for x in audio:
-            d = StreamingDecoder(a.model, a.noise_window)
+            d = StreamingDecoder(a.model, a.noise_window, reset_after_s=a.reset_after or None)
             d.push(x); d.flush()
             hyps.append(d.result())
         print(f"streaming CER at {a.snr:g} dB: {cer(hyps, refs):.2f}% ({len(refs)} {'W1AW' if a.w1aw else 'synthetic'} clips)")
