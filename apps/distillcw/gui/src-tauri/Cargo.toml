@@ -1,0 +1,19 @@
+[package]
+name = "distillcw"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "DistillCW, the Tauri GUI of the skimmer (students distilled from DeepCW): waterfall, per-channel decoder input and text, WAV or sound-card input."
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+cpal = "0.18"
+distillcw-core = { path = "../../core" }

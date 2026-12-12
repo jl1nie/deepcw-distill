@@ -6,6 +6,36 @@
 
 教師モデルは [e04/deepcw-engine](https://github.com/e04/deepcw-engine)（MIT License）のものを使います。このリポジトリには含めず、`scripts/setup.sh` で取得します。
 
+## まとめ：最終モデルと使い方
+
+**最終モデルは st96la_c**（約 92 万パラメータ、DeepCW の約 4 分の 1）です。音声を 0.48 秒ずつ受け取って逐次デコードし（遅れは最大約 1 秒）、1 スレッドの CPU で動きます（音声 1 秒あたり約 1.6 ms）。強い信号の誤りは 0 で、−15 dB 付近の弱い信号やパイルアップでは DeepCW より誤りが少なくなっています（数値は「最終モデル：st96la_c」の節）。
+
+| ファイル | 用途 |
+|---|---|
+| `export/st96la_c_stream.onnx`（＋ `.json`） | ストリーミング（逐次）デコード。DistillCW アプリに埋め込んでいるのはこれ（`apps/distillcw/models/model_stream.onnx` と同じもの） |
+| `export/st96la_c.onnx`（＋ `.json`） | 全区間を一度に見るデコード。DeepCW の `model.onnx` と入出力の形が同じ |
+
+リポジトリに入っているモデルは `apps/distillcw/models/` のストリーミング版だけです。ほかの ONNX と学習済みの重みは含めていません（`.gitignore`）。下の「使い方」で学習・書き出しをするか、DistillCW のリリースに含まれる実行ファイルを使ってください。
+
+**デコードのしかた**（どれも 3200 Hz に変換してから 400〜1200 Hz の帯域を見ます。WAV のサンプリング周波数は任意）
+
+1. **アプリ DistillCW**（Windows・macOS・Linux）：サウンドカードか WAV の音を、ウォーターフォールを見ながらデコードします。Windows 版は GitHub のリリースページに `DistillCW.exe`（そのまま実行）とインストーラーを置いています。下の「アプリ DistillCW」の節を参照。
+2. **コマンドライン**：WAV をデコードして、局（周波数）ごとに文字を出します。
+   ```bash
+   cd apps/distillcw && cargo run --release -p distillcw-cli -- recording.wav
+   cargo run --release -p distillcw-cli -- recording.wav --single 700   # 700 Hz の 1 局だけ
+   ```
+3. **Python（numpy + onnxruntime だけ）**：ストリーミングモデルの参照実装です。1 局だけの音声向けです。
+   ```bash
+   python scripts/stream_decode.py apps/distillcw/models/model_stream.onnx --wav recording.wav
+   ```
+4. **DeepCW の差し替え**：全区間版は DeepCW と入出力の形が同じなので、deepcw-engine のサンプルにも渡せます。
+   ```bash
+   cd third_party/deepcw-engine/examples/python
+   python decode_morse.py --model ../../../../export/st96la_c.onnx --metadata ../../model.onnx.json --wav test.wav
+   ```
+   ただし st96la_c は過去しか見ない（因果的な）モデルで、出力が最大約 1 秒遅れます。サンプルの窓の継ぎ合わせはこの遅れを前提にしていないので、録音の最後や窓の境目の文字が欠けます（例：`CQ CQ DE JA1ABC` が `CQ CQ DE JA`。同じ WAV をストリーミング版に通すと全部読めます）。デコードには 1〜3 のストリーミング版を使ってください。
+
 ## 教師モデルの構造（model.onnx から読み取ったもの）
 
 ```
@@ -102,7 +132,7 @@ L = α·CTC(生徒, 合成ラベル) + (1−α)·τ²·KL(教師_τ ‖ 生徒_�
   `stream_decode.py` の `StreamingDecoder` は、文字が 4 秒出ないと状態をゼロに戻し、直前の 2 チャンク（約 1 秒）を流し直します（`--reset-after`、0 で無効）。
   QSO シミュレータ（10 分、シード 0）で st96la_c は 24 → 126 QSO/h、合成クリップの CER は変わりません。（旧プロトコルでの値。下の注を参照）
 
-### 採用モデル：st96la_c（2026-12-12）
+### 最終モデル：st96la_c（2026-12-12）
 
 DX ペディションのパイルアップで、スキマー（局ごとに 800 Hz へずらし、50 Hz の FIR を通すチャネル）の後段に置く前提のモデルです。経緯と判断の理由は `docs/training_plan.md` にあります。
 
@@ -151,6 +181,15 @@ AFC + 50 Hz FIR を通したときの、目的局のコールサインの正解�
 - **FIR は必須です。** 帯域全体（400〜1200 Hz）をそのまま入れると、6 局で 17% まで下がります。
 - W1AW の 10 wpm（ファーンズワース方式の練習）は読めません。実運用にないので対象外です。
 - 同じ周波数で後から呼ぶ局は、評価で数えません。読めても正解にせず、誤りとしても数えません。
+
+**候補だった st96la_l50 を採らなかった理由**（2026-12-13）：st96la_c から、雑音の区間を挟む 36 秒のクリップを 50% 混ぜて 2 万ステップ追加学習したモデルです（`--long-frac 0.5 --long-dur 36 --channel-bp 0.8 --lr 2e-4 --seed 19`、ほかは st96la_c と同じ）。合成クリップでは弱い信号が少し良くなりました（−15 / −16 dB で 13.4 / 24.7%）が、AFC + 50 Hz FIR を通したパイルアップでは強い信号が悪くなりました。強い信号の誤りは致命的なので、st96la_c を残しています。
+
+| AFC + 50 Hz FIR（192 シーン、`runs/pileup_l50.log`） | st96la_c | st96la_l50 |
+|---|---|---|
+| 強い目的局：コールの正解率 / CER | **96.4% / 0.8%** | 92.7% / 3.3% |
+| 6 / 10 局のパイルアップ：正解率 | **84.4 / 83.3%** | 81.8 / 80.7% |
+| 弱い目的局 / 混信あり：正解率 | 59.4 / 83.3% | 62.5 / 95.8% |
+| DistillCW のデモ（10 分）：Pileup / Single | **210** / 132 QSO/h | 174 / 144 QSO/h |
 
 #### 学習の主なフラグ（今回追加したもの）
 
@@ -256,28 +295,47 @@ python scripts/stream_decode.py export/st96_stream.onnx --w1aw data/w1aw/eval.np
 - ROCmで `--amp bf16` が不安定なら `--amp fp16` を試してください。`--compile` は任意です。
 - 学習の速さは CPU側のデータ生成で決まることがあります。`it/s` が伸びない場合は `--workers` を増やしてください。
 
-## スキマー アプリ（`apps/skimmer`、Rust + Tauri）
+## アプリ DistillCW（`apps/distillcw`、Rust + Tauri）
 
-ストリーミング生徒をスキマーとして動かすデスクトップアプリです。Rust（ort = onnxruntime を静的リンク）と Tauri 2 + Svelte 5 で書いてあり、Windows・macOS・Linux で動きます。モデル（`apps/skimmer/models/model_stream.onnx`、今は st96la_c）は実行ファイルに埋め込んであり、exe 1 つで動きます。
+ストリーミング生徒を CW スキマーとして動かすデスクトップアプリです。名前は本家 DeepCW と区別するため DistillCW にしています（画面は `distillcw`、コマンドラインは `distillcw-cli`、エンジンのクレートは `distillcw-core`）。Rust（ort = onnxruntime を静的リンク）と Tauri 2 + Svelte 5 で書いてあり、Windows・macOS・Linux で動きます。モデル（`apps/distillcw/models/model_stream.onnx`、st96la_c）は実行ファイルに埋め込んであり、exe 1 つで動きます。
 
-- ヘッダ：入力（サウンドカード、WAV、デモ）、再生速度（1×、2×、4×、最大）、音量、スキマーと 1 チャネルの切り替え、⚙ 設定（チャネル幅、検出のしきい値、最大チャネル数、出力デバイス、デモの条件）。
-- 左：チャネル一覧（周波数、レベル、800 Hz 付近のデコーダー入力、最新の文字）。
-- 右上：ウォーターフォール（30 秒）。チャネルの帯域を重ねて表示。クリックするとその周波数だけをデコード（1 チャネル）。
-- 右中：選んだチャネルのデコーダー入力（400〜1200 Hz、6 秒）と全文。
-- 右下：送信ごとのログ（コールサインを強調、検索、1〜2 文字の行は既定で隠す）。
-- WAV とデモは 1× のとき音も出します。文字が 4 秒出ないとチャネルの状態をリセットします。
+**入手**：Windows 版は GitHub のリリースページにあります。`DistillCW.exe` はそのまま実行でき、`DistillCW_<版>_x64-setup.exe` はインストーラーです。タグ `distillcw-v*` を push すると `.github/workflows/distillcw-release.yml` がビルドして添付します。
 
-**デモ**：仮想のパイルアップ（待ち 60 局、毎分 6 局到着、同時に最大 10 局）を、スキマーがコピーした文字だけを使って自動でさばきます（CQ → `CALL 5NN` → 相手の TU 5NN → `TU`、部分コール、AGN?、訂正）。オペレータの送信、統計、交信ログ、実際に送信している局（正解）を表示します。プロトコルは下の QSO シミュレータと同じです。
+**使い方**
+
+1. 入力を選びます：サウンドカード（リグの受信音）、WAV ファイル、デモ。
+2. ▶ Start で始めます。WAV とデモは 1× のとき音も出ます（⚙ で出力デバイスを選べます）。
+3. 受信のしかたを選びます。
+   - **Skimmer**：帯域（既定 300〜1200 Hz）に現れた局すべてにチャネルを開き、AFC で追いながら並行してデコードします。20 秒聞こえない局のチャネルは閉じます。
+   - **Single**：帯域全体を聞き、最初に現れた局（同時なら一番強い局）をつかんで AFC と 50 Hz のフィルタで 1 局だけデコードします。5 秒聞こえなければ離し、次の局を待ちます。ウォーターフォールをクリックすると、その周波数に固定します。
+
+**画面**
+
+- 左：チャネル一覧（周波数、レベル、デコーダーの入力、最新の文字）。
+- 右上：ウォーターフォール（30 秒、帯域とチャネルを重ねて表示）。
+- 右中：選んだチャネルのデコーダー入力と全文。
+- 下：ログ。周波数ごとに 1 行で、送信ごとに右へ追記するので、1 つの交信が左から右へ読めます。15 秒途切れたら次の行、60 秒聞こえない行は隠します（Old で表示）。コールサインは強調し、**デコーダーの確信度が 60% 未満の文字は薄く点線の下線**で示します（マウスを載せると確信度）。
+
+**デモ**：仮想の運用を、デコーダーがコピーした文字だけを使って自動で進めます。こちらは XX9DX、送信は 30 wpm（⚙ で変更）。
+
+- **Pileup**：待ち 60 局、毎分 6 局到着、同時に最大 10 局のパイルアップを Skimmer でさばきます。
+- **Single**：呼ぶ局が少ない（毎分 2 局）運用を Single のデコーダーでさばきます。
+- 交信の流れは CQ → 相手のコール → `CALL 5NN` → 相手の `5NN TU` など → `TU`（自局のコールは 3〜5 交信ごと）。コールを 1〜2 文字間違えて送ると、相手が `DE 正しいコール 599` を返し、こちらは `正しいコール TU DE 自局` で終えます。レポートを受け取るまで交信を終えません。
+- 呼ぶ局のコールサインは、JTDX の ALLCALL7.TXT があれば 9 割をそこから取ります（`C:\JTDX64\…\share\jtdx` などを自動で探す。`JTDX_ALLCALL7` で指定も可）。オペレータはこの一覧を照合に使いません（答えを見ることになるため）。
+- 応答中の局は、ログとチャネル一覧で色を変え、ログの一番上に出します。交信を記録すると、その行はログから消えます。
+- 画面には、オペレータの送信、統計、交信ログ、実際に送信している局（正解）を表示します。
+
+10 分のデモ（シード 0、`distillcw-cli --demo 10 [--few]`、送信 30 wpm）での交信数：Pileup 210 QSO/h、Single 132 QSO/h（理想デコーダーではそれぞれ 300、168）。誤ったコールの記録はどちらも 0 件。
 
 ```bash
-cd apps/skimmer
-cargo test --release -p deepcw-skimmer-core         # Python 参照実装との一致（tests/data は scripts/make_skimmer_golden.py で作る）
-cargo run --release -p deepcw-skim -- file.wav       # WAV をデコードしてチャネルごとに表示
-cargo run --release -p deepcw-skim -- --demo 10 [--oracle] [--wpm 30]   # デモを画面なしで 10 分
+cd apps/distillcw
+cargo test --release -p distillcw-core         # Python 参照実装との一致（tests/data は scripts/make_distillcw_golden.py で作る）
+cargo run --release -p distillcw-cli -- file.wav       # WAV をデコードしてチャネルごとに表示
+cargo run --release -p distillcw-cli -- --demo 10 [--few] [--oracle] [--wpm 30]   # デモを画面なしで 10 分（--few は Single、--oracle は理想デコーダー）
 cd gui && npm install && npx tauri build             # インストーラ（Windows: NSIS、macOS: dmg）
 ```
 
-`deepcw_gui/engine.py`・`audio.py` はアプリの Python 参照実装です（画面はありません）。`scripts/make_skimmer_golden.py` がこれと `scripts/stream_decode.py` から Rust のテスト用データを作ります。
+`deepcw_gui/engine.py`・`audio.py` はアプリの Python 参照実装です（画面はありません）。`scripts/make_distillcw_golden.py` がこれと `scripts/stream_decode.py` から Rust のテスト用データを作ります。
 
 ## 構成
 
@@ -311,9 +369,9 @@ scripts/
 deepcw_gui/
   engine.py     スキマーの Python 参照実装（検出、AFC、チャネルごとのストリーミング推論）
   audio.py      WAV とサウンドカードの入力、3200 Hz への変換
-apps/skimmer/
+apps/distillcw/
   core/         スキマーの本体（Rust）：リサンプラ、チャネルフィルタ、ストリーミング推論、検出と AFC、デモ
-  cli/          deepcw-skim（WAV のデコード、画面なしのデモ）
+  cli/          distillcw-cli（WAV のデコード、画面なしのデモ）
   gui/          Tauri + Svelte の画面
   models/       埋め込むストリーミングモデル
 ```

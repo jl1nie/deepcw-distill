@@ -8,4 +8,6 @@ export/
 *.pt
 *.onnx
 data/
-!apps/skimmer/models/*.onnx
+# golden data for the Rust tests (synthetic audio only)
+!apps/distillcw/core/tests/data/
+!apps/distillcw/models/*.onnx

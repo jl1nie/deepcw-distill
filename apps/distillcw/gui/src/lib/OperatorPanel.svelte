@@ -1,0 +1,116 @@
+<script lang="ts">
+  // Demo: the virtual DX operator. What it sends, what it has logged, and the truth of the
+  // simulation (who is really on the air) to compare with what the skimmer copied.
+  import { mmss } from './store';
+  import type { DemoDto } from './types';
+
+  let { d, t, channels }: { d: DemoDto; t: number; channels: { f: number }[] } = $props();
+
+  const rate = $derived(t > 30 ? (d.stats.qsos * 3600) / t : 0);
+  const STATE: Record<DemoDto['state'], string> = { idle: 'idle', calls: 'listening for calls', exchange: 'exchange' };
+  let logEl = $state<HTMLDivElement>();
+  $effect(() => {
+    void d.log.length;
+    if (logEl) logEl.scrollTop = logEl.scrollHeight;
+  });
+  const covered = (f: number) => channels.some((c) => Math.abs(c.f - f) <= 25);
+  // the part of the current transmission already sent (by time)
+  const sentPart = $derived.by(() => {
+    const s = d.sending;
+    if (!s) return { done: '', rest: '' };
+    const k = Math.max(0, Math.min(1, (t - s.t) / Math.max(0.1, s.t1 - s.t)));
+    const n = Math.round(s.text.length * k);
+    return { done: s.text.slice(0, n), rest: s.text.slice(n) };
+  });
+</script>
+
+<section class="op">
+  <div class="bar">
+    <h2>Operator</h2>
+    <span class="me mono">{d.my}</span>
+    <span class="muted small">{d.wpm.toFixed(0)} wpm</span>
+    <span class="muted small">{d.kind === 'single' ? 'single decoder' : 'skimmer'}</span>
+    <span class="state {d.state}">{STATE[d.state]}</span>
+    <span class="spacer"></span>
+    <span class="big mono" title="QSOs an hour so far">{rate.toFixed(0)}<small> QSO/h</small></span>
+  </div>
+  <div class="tx mono" class:on={!!d.sending}>
+    <span class="lbl">TX</span>
+    {#if d.sending}
+      <span class="done">{sentPart.done}</span><span class="rest">{sentPart.rest}</span>
+    {:else}
+      <span class="muted">—</span>
+    {/if}
+  </div>
+  <div class="stats">
+    <div><b>{d.stats.qsos}</b><span>QSOs</span></div>
+    <div class:bad={d.stats.busts > 0}><b>{d.stats.busts}</b><span>busted</span></div>
+    <div><b>{d.stats.agn}</b><span>AGN?</span></div>
+    <div><b>{d.stats.partials}</b><span>partial</span></div>
+    <div><b>{d.stats.corrections}</b><span>corrected</span></div>
+    <div><b>{d.waiting}</b><span>waiting</span></div>
+  </div>
+  <div class="cols">
+    <div class="col">
+      <h3>Log <span class="muted" title={d.calls_from}>{d.calls_from.startsWith('made') ? '(made-up calls)' : '(real calls, ALLCALL7)'}</span></h3>
+      <div class="list mono" bind:this={logEl}>
+        {#each d.log as q, i (i)}
+          <div class="q" class:bust={!q.ok}><span class="muted">{mmss(q.t)}</span> <b>{q.call}</b> <span class="muted">{q.f.toFixed(0)} Hz</span>{#if !q.ok}<span class="tag">bust</span>{/if}</div>
+        {:else}
+          <div class="muted">no QSOs yet</div>
+        {/each}
+      </div>
+    </div>
+    <div class="col">
+      <h3>On the air <span class="muted">(truth: Hz, SNR dB, wpm)</span></h3>
+      <div class="list mono">
+        {#each [...d.on_air].sort((a, b) => a.f - b.f) as s (s.call + s.text)}
+          <div class="air" class:miss={!covered(s.f)} title={covered(s.f) ? 'a channel is on it' : 'no channel on this station'}>
+            <span class="f">{s.f.toFixed(0)}</span>
+            <span class="snr">{s.snr >= 0 ? '+' : ''}{s.snr.toFixed(0)}</span>
+            <span class="wpm">{s.wpm.toFixed(0)}w</span>
+            <span>{s.text}</span>
+          </div>
+        {:else}
+          <div class="muted">silence</div>
+        {/each}
+      </div>
+    </div>
+  </div>
+</section>
+
+<style>
+  .op { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; display: flex; flex-direction: column; min-height: 0; }
+  .bar { display: flex; align-items: center; gap: 10px; padding: 6px 10px; border-bottom: 1px solid var(--line); }
+  .me { font-weight: 700; color: var(--tx); }
+  .state { font-size: 11px; padding: 1px 8px; border-radius: 10px; background: var(--alt); color: var(--muted); }
+  .state.exchange { background: #3b2d0f; color: var(--tx); }
+  .state.calls { background: #12301f; color: var(--pin); }
+  .spacer { flex: 1; }
+  .big { font-size: 20px; font-weight: 700; }
+  .big small { font-size: 11px; color: var(--muted); font-weight: 400; }
+  .tx { display: flex; align-items: baseline; gap: 10px; padding: 8px 12px; font-size: 22px; letter-spacing: 0.08em; border-bottom: 1px solid var(--line); min-height: 48px; }
+  .tx .lbl { font-size: 11px; letter-spacing: 0; padding: 2px 6px; border-radius: 4px; background: var(--alt); color: var(--muted); align-self: center; }
+  .tx.on .lbl { background: #c2410c; color: #fff; box-shadow: 0 0 8px #c2410c; }
+  .done { color: var(--tx); }
+  .rest { color: #6b5a33; }
+  .stats { display: grid; grid-template-columns: repeat(6, 1fr); border-bottom: 1px solid var(--line); }
+  .stats div { display: flex; flex-direction: column; align-items: center; padding: 4px 0; }
+  .stats b { font-size: 16px; }
+  .stats span { font-size: 11px; color: var(--muted); }
+  .stats .bad b { color: #f87171; }
+  .cols { flex: 1; display: grid; grid-template-columns: 1fr 1.2fr; min-height: 0; }
+  .col { display: flex; flex-direction: column; min-height: 0; padding: 4px 10px; }
+  .col + .col { border-left: 1px solid var(--line); }
+  h3 { font-size: 11px; font-weight: 600; margin: 2px 0 4px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
+  .list { overflow-y: auto; flex: 1; font-size: 13px; line-height: 1.55; }
+  .q b { color: var(--text); }
+  .q.bust b { color: #f87171; text-decoration: line-through; }
+  .tag { margin-left: 6px; font-size: 10px; padding: 0 4px; border-radius: 3px; background: #7f1d1d; color: #fecaca; }
+  .air { display: flex; gap: 8px; }
+  .air .f { width: 3.2em; text-align: right; color: var(--muted); }
+  .air .snr { width: 2.6em; text-align: right; color: var(--muted); }
+  .air .wpm { width: 2.6em; text-align: right; color: var(--muted); }
+  .air.miss { opacity: 0.45; }
+  .small { font-size: 12px; }
+</style>

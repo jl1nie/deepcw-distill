@@ -1,0 +1,11 @@
+[package]
+name = "distillcw-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "DistillCW on the command line: decode a WAV file and print each channel's text, or run the demo headless."
+
+[dependencies]
+distillcw-core = { path = "../core" }

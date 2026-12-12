@@ -1,0 +1,75 @@
+# Build DistillCW (apps/distillcw) for Windows and attach it to a GitHub release.
+#
+#   git tag distillcw-v0.1.0 && git push origin distillcw-v0.1.0
+#
+# makes (or updates) the release of that tag with
+#   DistillCW_<version>_x64-setup.exe   the installer (NSIS)
+#   DistillCW.exe                       the program alone (the model is built in; no DLLs)
+# Run it by hand (Actions > DistillCW release > Run workflow) to get the same files as a
+# workflow artifact, without a release.
+name: DistillCW release
+
+on:
+  push:
+    tags: ["distillcw-v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    # ort links onnxruntime statically: it needs MSVC 14.44 (VS 2022 17.14) or newer
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: apps/distillcw
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: apps/distillcw/gui/package-lock.json
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/distillcw
+
+      - name: Test the engine
+        run: cargo test --release -p distillcw-core
+
+      - name: Build the installer and the program
+        working-directory: apps/distillcw/gui
+        run: |
+          npm ci
+          npx tauri build
+
+      - name: Collect the files
+        shell: bash
+        run: |
+          mkdir -p ../../dist-release
+          cp target/release/distillcw.exe ../../dist-release/DistillCW.exe
+          cp target/release/bundle/nsis/*-setup.exe ../../dist-release/
+          ls -la ../../dist-release
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DistillCW-windows
+          path: dist-release/*
+
+      - name: Attach to the release
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: bash
+        working-directory: dist-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="${GITHUB_REF_NAME}"
+          gh release view "$tag" >/dev/null 2>&1 \
+            || gh release create "$tag" --title "DistillCW ${tag#distillcw-v}" \
+                 --notes "DistillCW for Windows: run DistillCW.exe as is, or install with the setup program."
+          gh release upload "$tag" ./* --clobber
