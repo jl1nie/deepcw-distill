@@ -1,12 +1,13 @@
-# Build DistillCW (apps/distillcw) for Windows and attach it to a GitHub release.
+# Build DistillCW (apps/distillcw) for Windows and macOS and attach it to a GitHub release.
 #
 #   git tag distillcw-v0.1.0 && git push origin distillcw-v0.1.0
 #
 # makes (or updates) the release of that tag with
-#   DistillCW_<version>_x64-setup.exe   the installer (NSIS)
-#   DistillCW.exe                       the program alone (the model is built in; no DLLs)
-# Run it by hand (Actions > DistillCW release > Run workflow) to get the same files as a
-# workflow artifact, without a release.
+#   DistillCW_<version>_x64-setup.exe   Windows installer (NSIS)
+#   DistillCW.exe                       Windows program alone (the model is built in; no DLLs)
+#   DistillCW_<version>_aarch64.dmg     macOS, Apple Silicon (ad-hoc signed, not notarized)
+# Run it by hand (Actions > DistillCW release > Run workflow) to get the same files as
+# workflow artifacts, without a release.
 name: DistillCW release
 
 on:
@@ -18,9 +19,18 @@ permissions:
   contents: write
 
 jobs:
-  windows:
-    # ort links onnxruntime statically: it needs MSVC 14.44 (VS 2022 17.14) or newer
-    runs-on: windows-latest
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # ort links onnxruntime statically: it needs MSVC 14.44 (VS 2022 17.14) or newer
+          - os: windows-latest
+            name: windows
+          # Apple Silicon only: ort has no prebuilt static onnxruntime for Intel Macs
+          - os: macos-latest
+            name: macos
+    runs-on: ${{ matrix.os }}
     defaults:
       run:
         working-directory: apps/distillcw
@@ -42,34 +52,64 @@ jobs:
       - name: Test the engine
         run: cargo test --release -p distillcw-core
 
-      - name: Build the installer and the program
+      - name: Build the bundles
         working-directory: apps/distillcw/gui
+        shell: bash
         run: |
           npm ci
-          npx tauri build
+          if [ "${{ matrix.name }}" = macos ]; then
+            npx tauri build --bundles dmg
+          else
+            npx tauri build --bundles nsis
+          fi
 
       - name: Collect the files
         shell: bash
         run: |
           mkdir -p ../../dist-release
-          cp target/release/distillcw.exe ../../dist-release/DistillCW.exe
-          cp target/release/bundle/nsis/*-setup.exe ../../dist-release/
+          if [ "${{ matrix.name }}" = macos ]; then
+            cp target/release/bundle/dmg/*.dmg ../../dist-release/
+          else
+            cp target/release/distillcw.exe ../../dist-release/DistillCW.exe
+            cp target/release/bundle/nsis/*-setup.exe ../../dist-release/
+          fi
           ls -la ../../dist-release
 
       - uses: actions/upload-artifact@v4
         with:
-          name: DistillCW-windows
+          name: DistillCW-${{ matrix.name }}
           path: dist-release/*
 
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist-release
+          merge-multiple: true
+
       - name: Attach to the release
-        if: startsWith(github.ref, 'refs/tags/')
-        shell: bash
         working-directory: dist-release
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
+          ls -la
           tag="${GITHUB_REF_NAME}"
+          notes=$(cat <<'EOF'
+          **Windows**: run `DistillCW.exe` as is, or install with `DistillCW_<version>_x64-setup.exe`.
+
+          **macOS (Apple Silicon)**: open the `.dmg` and drag DistillCW to Applications. The app is not notarized, so macOS may say it "is damaged" or "cannot be verified". Remove the quarantine flag once:
+
+          ```
+          xattr -dr com.apple.quarantine /Applications/DistillCW.app
+          ```
+
+          The first time you pick a sound card, allow microphone access.
+          EOF
+          )
           gh release view "$tag" >/dev/null 2>&1 \
-            || gh release create "$tag" --title "DistillCW ${tag#distillcw-v}" \
-                 --notes "DistillCW for Windows: run DistillCW.exe as is, or install with the setup program."
+            || gh release create "$tag" --title "DistillCW ${tag#distillcw-v}" --notes "$notes"
           gh release upload "$tag" ./* --clobber

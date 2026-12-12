@@ -19,7 +19,7 @@
 
 **デコードのしかた**（どれも 3200 Hz に変換してから 400〜1200 Hz の帯域を見ます。WAV のサンプリング周波数は任意）
 
-1. **アプリ DistillCW**（Windows・macOS・Linux）：サウンドカードか WAV の音を、ウォーターフォールを見ながらデコードします。Windows 版は GitHub のリリースページに `DistillCW.exe`（そのまま実行）とインストーラーを置いています。下の「アプリ DistillCW」の節を参照。
+1. **アプリ DistillCW**（Windows・macOS・Linux）：サウンドカードか WAV の音を、ウォーターフォールを見ながらデコードします。GitHub のリリースページに Windows 版（`DistillCW.exe` はそのまま実行、ほかにインストーラー）と macOS 版（Apple Silicon の dmg）を置いています。下の「アプリ DistillCW」の節を参照。
 2. **コマンドライン**：WAV をデコードして、局（周波数）ごとに文字を出します。
    ```bash
    cd apps/distillcw && cargo run --release -p distillcw-cli -- recording.wav
@@ -299,7 +299,7 @@ python scripts/stream_decode.py export/st96_stream.onnx --w1aw data/w1aw/eval.np
 
 ストリーミング生徒を CW スキマーとして動かすデスクトップアプリです。名前は本家 DeepCW と区別するため DistillCW にしています（画面は `distillcw`、コマンドラインは `distillcw-cli`、エンジンのクレートは `distillcw-core`）。Rust（ort = onnxruntime を静的リンク）と Tauri 2 + Svelte 5 で書いてあり、Windows・macOS・Linux で動きます。モデル（`apps/distillcw/models/model_stream.onnx`、st96la_c）は実行ファイルに埋め込んであり、exe 1 つで動きます。
 
-**入手**：Windows 版は GitHub のリリースページにあります。`DistillCW.exe` はそのまま実行でき、`DistillCW_<版>_x64-setup.exe` はインストーラーです。タグ `distillcw-v*` を push すると `.github/workflows/distillcw-release.yml` がビルドして添付します。
+**入手**：GitHub のリリースページにあります。Windows 版の `DistillCW.exe` はそのまま実行でき、`DistillCW_<版>_x64-setup.exe` はインストーラーです。macOS 版 `DistillCW_<版>_aarch64.dmg` は Apple Silicon 用です（Intel Mac は ort に静的リンク用の onnxruntime がないため対象外）。公証していないので、初回は `xattr -dr com.apple.quarantine /Applications/DistillCW.app` で隔離属性を外してください。タグ `distillcw-v*` を push すると `.github/workflows/distillcw-release.yml` がビルドして添付します。
 
 **使い方**
 
