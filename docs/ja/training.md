@@ -1,0 +1,215 @@
+# モデルの学習
+
+[English](../en/training.md) ・ この文書は英語版（原本）の翻訳です（2026-12-13 の版）。
+
+モデルをさらに学習させたい人、別の構成を試したい人、st96la_c を再現したい人向けの説明です。環境の準備、蒸留のしくみ、st96la_c を作った手順、学習のフラグ、モデルの評価のしかた、新しいモデルをアプリに組み込む方法を扱います。
+
+このプロジェクトでは、どの変更も次のルールで判断しています。**強い信号の誤りは 0 のままでなければなりません。** 実際の運用では、強い信号を読み違えると交信を 1 つ失ったり、誤ったコールで記録したりします。弱い信号は、もともと耳でも難しい信号です。モデルを採用するのは、強い信号の文字誤り率が 0 のままで、そのモデルを使うとアプリの 1 時間あたりの交信数が増えるときだけです（7 節）。
+
+## 1. 準備
+
+PyTorch が動く GPU が必要です。ここのモデルは AMD Radeon RX 7900 XTX と ROCm で学習しました。NVIDIA の GPU と CUDA でも同じように動きます（PyTorch ではどちらもデバイス名が `cuda` です）。
+
+```bash
+python -m venv .venv && source .venv/bin/activate
+pip install torch --index-url https://download.pytorch.org/whl/rocmX.Y   # CUDA 版でも可。pytorch.org を参照
+pip install -r requirements.txt
+bash scripts/setup.sh                 # e04/deepcw-engine（教師）を third_party/ に取得
+python scripts/verify_teacher.py      # PyTorch 上の教師が ONNX Runtime と、どの SNR でも一致するか
+```
+
+`verify_teacher.py` は、argmax の一致 100%、最大誤差 1e-4〜1e-3 程度になるはずです。CPU で少しだけ回すと、学習の流れ全体を数分で確かめられます。
+
+```bash
+python -m deepcw_distill.train --preset st96 --device cpu --steps 30 --workers 0 --eval-every 30 --eval-clips 4 --out runs/smoke
+```
+
+なくても動くデータ：
+
+- `JTDX_ALLCALL7=/path/to/ALLCALL7.TXT`：パイルアップの場面に実在のコールサインを使います（コールの 9 割）。JTDX に付属しているファイルです。
+- W1AW の評価セット（ARRL のコード練習の実際の送信。7.2 節）。
+
+## 2. しくみ
+
+**教師。** DeepCW の `model.onnx` です（Conformer-CTC、360 万パラメータ、12 秒の窓全体を前後両方向に見る）。`teacher.py` が ONNX の重みを生徒と同じ PyTorch のクラスに読み込み、int8 の前段も再現して GPU で動かします。
+
+**損失**（出力フレームごと）：
+
+```
+L = α · CTC(生徒, 正解ラベル) + (1 − α) · τ² · KL(教師_τ ‖ 生徒_τ)
+```
+
+生徒の出力の間隔は教師と同じ（30 ms に 1 フレーム）なので、フレームが 1 対 1 で対応します。因果的な生徒は、前後を見る教師より遅れて文字を出します。`--kd-delay D` を付けると、生徒のフレーム *t* を教師のフレーム *t* − *D* と比べます（ストリーミングの生徒では 4）。使った値は α = 0.5、τ = 2 です。
+
+**データ。** クリップはすべて CPU のワーカーがその場で合成します（同じクリップは二度出ません）。スペクトログラムは GPU で計算し、DeepCW の前処理とビット単位で一致します。1 バッチは同じ長さ（4、8、12 秒のどれか）の 64 クリップです。
+
+**評価とチェックポイント。** `--eval-every` ステップごとに EMA の重みを評価し（7.1 節）、`runs/<out>/log.jsonl` に書きます。`best.pt` は強い信号の評価で一番良かった EMA の重みです（`--select strong`）。`last.pt` は `--resume` 用に学習の状態全体を持ちます。`--keep-every N` で `stepN.pt` を残せます。
+
+**ストリーミングの生徒**（`st*` のプリセット）は因果的です。前段は BatchNorm 付きの因果畳み込み、位置は RoPE、アテンションはチャンク単位（16 フレームのチャンクが、自分と直前 10 チャンク、つまり 4.8 秒を見る）、depthwise 畳み込みも因果的です。`la`（先読み）付きでは、最上位の層だけが次のチャンクも見ます。そのため計算はすべてチャンクごとに、状態を明示して行えます。`streaming.py` が、これを形の固定された ONNX として書き出します。
+
+## 3. プリセット
+
+| プリセット | 幅 | 層 | ヘッド | ストリーミング | パラメータ | 備考 |
+|---|---|---|---|---|---|---|
+| `teacher` | 192 | 6 | 6 | なし | 3,614,346 | DeepCW そのもの |
+| `s128x6`、`s128x4`、`s96x6`、`s64x6` | 128〜64 | 6 / 4 | 4 | なし | 163 万〜42 万 | 全区間の生徒 |
+| `svd16`〜`svd64` | 192 | 6 | 6 | なし | 72 万〜199 万 | 教師の射影をすべてランク R に切り詰め SVD で分解したもの |
+| `st128`、`st96` | 128 / 96 | 6 | 4 | あり | 162 万 / 92 万 | チャンク 0.48 秒、過去 4.8 秒 |
+| **`st96la`** | 96 | 6 | 4 | あり、1 チャンク先読み | 92 万 | **st96la_c はこのプリセット** |
+| `st120la` | 120 | 4 | 4 | あり、1 チャンク先読み | 96 万 | ストリーミングの状態が 17% 小さい（小さな機器向け）。試験中 |
+
+幅と層は `--d-model`、`--layers`、`--heads` でも、チャンクは `--chunk` と `--left-chunks` でも指定できます。新しい構成は、普通は新しいクラスではなく、`model.py` の設定項目とプリセットとして加えてください。
+
+## 4. st96la_c の作り方
+
+4 段階で、どの段階も前の段階の重みから始めます（`--init` は重みだけを引き継ぎ、最適化器は新しく作ります）。合計で約 22.5 万ステップです。
+
+```bash
+export JTDX_ALLCALL7=$HOME/src/WSJT-X/ALLCALL7.TXT
+W1AW="--eval-w1aw data/w1aw/eval.npz"
+
+# 1. ゼロからの基本の蒸留（15 万ステップ、約 4.8 時間）
+python -m deepcw_distill.train --preset st96 --out runs/st96 --alpha 0.5 --kd-delay 4 $W1AW
+
+# 2. 雑音の基準の揺らし、短めの語間、連結プロサイン、カットナンバー（4 万）
+AUG="--farnsworth 0.05 1.8 --norm-causal 0.3 --norm-jitter-p 0.5 --norm-jitter 1.0 --teacher-amp --compile $W1AW"
+python -m deepcw_distill.train --preset st96 --out runs/st96n --init runs/st96/best.pt \
+  --alpha 0.5 --kd-delay 4 --lr 5e-4 --steps 40000 $AUG
+
+# 3. 1 チャンクの先読み + プロサイントークン（2 万。1 万ステップ時点を採用）
+python -m deepcw_distill.train --preset st96la --prosign-tokens --out runs/ab_st96la --init runs/st96n/best.pt \
+  --alpha 0.5 --kd-delay 4 --lr 3e-4 --warmup 500 --steps 20000 --seed 11 --keep-every 5000 $AUG
+
+# 4. スキマーのチャネル（AFC + FIR）とパイルアップの場面（2.5 万）
+python -m deepcw_distill.train --preset st96la --prosign-tokens --out runs/st96la_c --init runs/ab_st96la/step10000.pt \
+  --alpha 0.5 --kd-delay 4 --lr 3e-4 --steps 25000 --pileup-frac 0.15 --channel-synth 0.5 --channel-err 22 \
+  --ctc-gate 0.3 --ctc-gate-scope pileup --eval-pileup 48 --seed 13 $AUG
+```
+
+各段階を入れた理由と、試して採らなかった案は [results.md](results.md)（準備中。今は [notes.md](notes.md) と `docs/training_plan.md`）にあります。
+
+## 5. 学習データ
+
+| 種類 | フラグ | 中身 |
+|---|---|---|
+| 合成 CW | 常に | 12〜40 wpm、長点比 2.6〜3.6、手送りのばらつき、立ち上がり 2〜8 ms、ピッチ 450〜1150 Hz とドリフト、QSB、インパルス雑音（QRN）、6 dB 以上弱い混信局 1 局（QRM）、信号なしのクリップ（3%）。SNR は −18〜−6 dB が 60%、−6〜+10 dB が 30%、+10〜+40 dB が 8%、雑音なしが 2%。本文はコールサイン、運用の語、数字、ランダムな文字列 |
+| パイルアップの場面 | `--pileup-frac P` | CQ のあとの呼び出しと交信のやり取り。局ごとにピッチ、タイミング、速度、キーイング、レベル、フェージング（Watterson）が違い、目的局 1 局にだけ正解ラベルが付きます。教師には同じ雑音の中の**目的局だけ**を聞かせる（特権情報による蒸留）ので、生徒は目的局を聞き分けることを覚えます |
+| ゼロビートのパイルアップ | `--zerobeat-frac P`（パイルアップの場面に対する割合） | ほとんどの局が DX の周波数で呼びます。ほかの局が目的局と 10 Hz・3 dB 以内で重なるクリップ（`pileup.MASK_HZ`、`MASK_DB`）には印を付けます。耳でもモデルでも区別できないためです。`--zb-no-kd` では、そのクリップで KL の項を使いません |
+| スキマーのチャネル | `--channel-synth P` | 普通のクリップの割合 P を、アプリのチャネルに通します。800 Hz へ移し、40〜100 Hz の FIR を通し、同調のずれは `--channel-err` に従います |
+| 長いクリップ | `--long-frac P --long-dur S` | 送信の間に雑音だけの区間を挟んだ S 秒のクリップ |
+| 実際の録音 | `--real-dir DIR --real-frac P` | ラベルのない `.wav`。KL の項だけで学習します |
+
+スペクトログラムの正規化は、生徒の側だけ揺らします（`--norm-causal`、`--norm-jitter-p`、`--norm-jitter`）。雑音の基準が 1 つに決まっていることに頼らないようにするためです。リアルタイムのデコードでは過去 6 秒から雑音を推定しますが、学習の既定ではクリップ全体から推定します。
+
+## 6. フラグ
+
+すべてのフラグは `python -m deepcw_distill.train --help` で見られます。主なものは次のとおりです。
+
+**モデル**
+
+| フラグ | 既定 | 意味 |
+|---|---|---|
+| `--preset` | `s128x6` | 3 節 |
+| `--prosign-tokens` | なし | BK、KN、AR、SK にそれぞれ 1 クラスを割り当てます（46 クラス）。書き出しのときに 42 クラスへ戻します |
+| `--chunk`、`--left-chunks` | プリセットの値 | ストリーミングのチャンク（30 ms のフレーム数）と、見る過去のチャンク数 |
+| `--attn-left`、`--attn-right` | なし | 全区間の生徒の局所アテンション（学習時のマスクだけで、キャッシュを使う推論はありません） |
+
+**最適化**
+
+| フラグ | 既定 | 意味 |
+|---|---|---|
+| `--steps`、`--batch` | 150000、64 | |
+| `--lr`、`--warmup`、`--weight-decay` | 1.5e-3、3000、0.01 | 線形のウォームアップのあと、`--lr` の 5% までコサインで下げます。学習済みの重みから続けるときは 3e-4〜5e-4 |
+| `--alpha`、`--tau` | 0.3、2 | CTC の重みと KL の温度（ストリーミングのモデルはすべて 0.5） |
+| `--kd-delay` | 0 | 生徒が教師より遅れてよいフレーム数（ストリーミングでは 4） |
+| `--blank-weight` | 1.0 | 教師がほぼ確実に空白記号（blank）とするフレームの KL を軽くします |
+| `--kd-max-snr` | なし | この SNR を超えるクリップでは CTC だけで学習します |
+| `--ctc-gate G`、`--ctc-gate-scope` | なし、`pileup` | 目的局だけを聞いた教師の文字誤り率が G（0.3 = 30%）を超えるクリップでは、CTC の項を使いません。そこではラベルが読めないので、推測させる代わりに、KL の項で「自信がない」ことを教えます |
+| `--init` / `--resume` | | 重みから始めて最適化器は新しく作る / `last.pt` から学習を続ける |
+| `--amp`、`--teacher-amp`、`--compile` | bf16、なし、なし | 生徒・教師の混合精度、`torch.compile` |
+| `--ema` | 0.999 | 重みの EMA（評価と書き出しに使うのはこちら） |
+| `--workers` | 8 | データを作るプロセスの数。it/s が CPU で頭打ちなら増やします |
+| `--seed` | 0 | |
+
+**評価とチェックポイント**
+
+| フラグ | 既定 | 意味 |
+|---|---|---|
+| `--eval-every`、`--eval-clips`、`--eval-snrs` | 2000、64、`99,30,10,-10,-12,-14,-15,-16` | 合成の評価（99 は雑音なし） |
+| `--eval-strong-clips` | 300 | 強い信号の評価セットの大きさ |
+| `--eval-w1aw`、`--eval-w1aw-snrs`、`--eval-w1aw-clips`、`--eval-w1aw-min-wpm` | なし、`99,-10,-13`、256、12 | W1AW の実際の送信のセット（7.2 節） |
+| `--eval-pileup N` | 0 | 場面の種類ごとに N 個のパイルアップの場面を、目的局のコールで採点します |
+| `--select` | `strong` | `best.pt` を強い信号の評価で選びます。全体の CER は、ほぼ同点のときの判定にだけ使います |
+| `--keep-every` | 10000 | N ステップごとに `stepN.pt` を残します |
+
+## 7. モデルの評価
+
+### 7.1 学習中
+
+評価のたびに `log.jsonl` に 1 行加わります。
+
+| 項目 | 中身 |
+|---|---|
+| `student_cer` | 固定の合成評価セットでの、SNR ごとの文字誤り率（%） |
+| `strong_cer`、`prosign_cer`、`fast_cer` | 強い信号の評価セット：+20 dB（300 クリップ）、連結プロサイン、雑音なしの 35〜40 wpm。**0 でなければなりません** |
+| `*_teacher_cer` | 同じセットでの教師の値 |
+| `w1aw_cer` | W1AW の実際の送信。雑音なしと、雑音を加えたもの |
+| `pileup` | 場面の種類ごとの、目的局のコールを正しく読めた割合（`call`）、誤ったコール、CER |
+
+### 7.2 W1AW の評価セット
+
+ARRL の W1AW コード練習のアーカイブから、10〜40 wpm の実際の機械送信の符号を、11.5 秒以下の区間と本文の組に切り出したものです。音声の権利は ARRL にあるので、`data/`（git の対象外）に置き、配布しないでください。
+
+```bash
+python -m deepcw_distill.w1aw fetch --out data/w1aw/raw --per-speed 2
+python -m deepcw_distill.w1aw build --raw data/w1aw/raw --out data/w1aw/eval.npz --device cuda
+```
+
+### 7.3 学習のあと：ONNX と場面ごとの評価
+
+```bash
+python -m deepcw_distill.export runs/X/best.pt --out export/X.onnx      # st* のプリセットでは export/X_stream.onnx も書き出す
+python -m deepcw_distill.evaluate third_party/deepcw-engine/model.onnx export/X.onnx --w1aw data/w1aw/eval.npz
+python scripts/eval_pileup.py --clips 96 --model third_party/deepcw-engine/model.onnx --model export/X.onnx
+python scripts/stream_decode.py export/X_stream.onnx --synthetic 80 --snr -12     # ストリーミングの経路全体
+```
+
+### 7.4 最後の判断：アプリのデモでの 1 時間あたりの交信数
+
+クリップごとの誤り率では見えないことがあります。初期化の振る舞い、語の切れ目のタイミング、ピッカーが確信度をどう使うかは、アプリ全体を動かして初めて分かります。`distillcw-cli --demo` は、デコーダーがコピーした文字だけで 10 分間の仮想パイルアップを運用します。次のスクリプトは、それを多くのシードで並列に動かし、結果を保存しておきます。
+
+```bash
+cd apps/distillcw && cargo build --release -p distillcw-cli && cd ../..
+M=$PWD/export/X_stream.onnx
+python scripts/distillcw_demo_matrix.py --callers 10 3 --seeds 30 \
+  --set base="--reliable-first --no-twice" --set new="--reliable-first --no-twice --model $M"
+python scripts/distillcw_demo_matrix.py --callers 3 --seeds 60 \
+  --set Sbase="--reliable-first --no-twice --few" --set Snew="--reliable-first --no-twice --few --model $M"
+```
+
+出力には、1 時間あたりの交信数（QSO/h）、誤ったコールで記録した交信（busted）、訂正の回数、AGN? の回数が出ます。Single モードは、30 シードの組ごとに ±5 QSO/h ほどばらつくので、60 シードを使ってください。モデルを採用するのは、強い信号の CER が 0 のまま、誤ったコールの記録がなく、QSO/h が上がるときです。`--oracle` を付けると上限（完全なデコーダー）が分かります。
+
+## 8. アプリへの組み込み
+
+```bash
+cp export/X_stream.onnx      apps/distillcw/models/model_stream.onnx
+cp export/X_stream.onnx.json apps/distillcw/models/model_stream.onnx.json
+python scripts/check_streaming.py --checkpoint runs/X/best.pt           # チャンク推論 == 全系列推論（約 1e-6、argmax 100%）
+.venv-gui/bin/python scripts/make_distillcw_golden.py                  # Python の参照実装から Rust のテストデータを作る
+cd apps/distillcw && cargo test --release -p distillcw-core
+```
+
+画面付きのアプリは、ビルドのときにモデルを組み込みます。`.venv-gui` は torch を入れない小さな環境です（numpy、onnxruntime、soundfile）。
+
+## 9. はまりどころ
+
+- **強い信号の誤りの床。** −15 dB で良くなる一方で、強い信号に 0.1〜0.4% の誤り（多くは送信の最初で 2 語がつながる誤り）が出ることがあります。平均の CER ではなく、必ず `strong_cer` と W1AW の雑音なしを見てください。
+- **雑音で因果的なモデルが止まる。** 雑音だけが数秒続くとデコードしなくなります。全区間の推論でも同じです。クリップごとの評価では見えず、アプリの初期化で対処しています（[model.md](model.md) の 4 節）。雑音の区間を挟む長いクリップで学習しても（`--long-frac`）なくならず、パイルアップでの強い信号が悪くなりました。
+- **ROCm での `--compile`** は、`st120la` で損失が有限でなくなりました。付けずに学習してください。
+- **ファーンズワース方式の間隔**は、文字間と語間の区別をあいまいにします。20% の割合で最大 2.5 倍にしたときは語がつながるようになったので、今は 5% で最大 1.8 倍にしています。
+- **生徒に聞こえる重なりが、教師には聞こえない。** パイルアップの場面では、教師は目的局だけを聞きます。2 局が原理的に区別できないところでは、教師の出力を真似させることは不可能を求めることになります。`--zb-no-kd` と 10 Hz・3 dB の印はそのためのものです。
+- **学習の速さ**は、CPU でのデータ生成で決まることがよくあります。it/s を見て、`--workers` を増やしてください。
+
+## 10. 新しいモデルを提案するとき
+
+次の 4 つの数字をそろえてください。強い信号の CER（0 であること）、W1AW の雑音なしと −10 dB、合成の −12 / −15 dB の CER、デモの QSO/h（Pileup の 10 局と 3 局は 30 シード、Single は 60 シード）です。QSO/h は、同じ実行ファイルで動かした st96la_c と比べます。結果と、これまでに試したことの経緯は [results.md](results.md) にまとめます。

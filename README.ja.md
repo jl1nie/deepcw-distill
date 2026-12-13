@@ -22,7 +22,7 @@
 |---|---|
 | アプリで受信機の CW をデコードする | [docs/ja/app.md](docs/ja/app.md) |
 | 自分のプログラムでモデルを使う | [docs/ja/model.md](docs/ja/model.md) |
-| モデルをさらに学習させる、新しく学習する | [docs/ja/training.md](docs/ja/training.md)（準備中） |
+| モデルをさらに学習させる、新しく学習する | [docs/ja/training.md](docs/ja/training.md) |
 
 ## ダウンロード
 

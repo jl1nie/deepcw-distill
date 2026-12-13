@@ -31,7 +31,7 @@ in [docs/ja/notes.md](docs/ja/notes.md)).
 |---|---|
 | Decode CW from your receiver with the app | [docs/en/app.md](docs/en/app.md) |
 | Use the model in your own program | [docs/en/model.md](docs/en/model.md) |
-| Train the model further, or train a new one | [docs/en/training.md](docs/en/training.md) (in preparation) |
+| Train the model further, or train a new one | [docs/en/training.md](docs/en/training.md) |
 
 ## Downloads
 

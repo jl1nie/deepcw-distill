@@ -1,0 +1,264 @@
+# Training the model
+
+[日本語](../ja/training.md)
+
+This guide is for people who want to train the model further, train a variant, or
+reproduce st96la_c. It covers the setup, how the distillation works, the recipe that
+produced st96la_c, every training flag, how a model is judged, and how a new one gets into
+the app.
+
+The rule that decides every change in this project: **strong signals must stay error-free.**
+On the air a strong signal read wrong costs a QSO or logs a wrong call, while a weak signal
+is already hard by ear. A model is adopted only if its strong-signal character error rate
+stays 0 and the app works more QSOs an hour with it (section 7).
+
+## 1. Setup
+
+You need a GPU with PyTorch. The models here were trained on an AMD Radeon RX 7900 XTX
+with ROCm; an NVIDIA GPU with CUDA works the same way (PyTorch calls both `cuda`).
+
+```bash
+python -m venv .venv && source .venv/bin/activate
+pip install torch --index-url https://download.pytorch.org/whl/rocmX.Y   # or the CUDA build; see pytorch.org
+pip install -r requirements.txt
+bash scripts/setup.sh                 # clones e04/deepcw-engine (the teacher) into third_party/
+python scripts/verify_teacher.py      # the teacher in PyTorch == ONNX Runtime, at every SNR
+```
+
+`verify_teacher.py` should report 100% argmax agreement and a maximum difference of about
+1e-4 to 1e-3. A smoke run on the CPU checks the whole loop in a few minutes:
+
+```bash
+python -m deepcw_distill.train --preset st96 --device cpu --steps 30 --workers 0 --eval-every 30 --eval-clips 4 --out runs/smoke
+```
+
+Optional data:
+
+- `JTDX_ALLCALL7=/path/to/ALLCALL7.TXT`: real callsigns for the pileup scenes (90% of
+  calls). It comes with JTDX.
+- The W1AW evaluation set (real code practice transmissions from ARRL, section 7.2).
+
+## 2. How it works
+
+**Teacher.** DeepCW's `model.onnx` (Conformer-CTC, 3.6 M parameters, sees the whole 12 s
+window in both directions). `teacher.py` loads its ONNX weights into the same PyTorch
+class as the students and runs it on the GPU, reproducing its int8 front end.
+
+**Loss**, per output frame:
+
+```
+L = α · CTC(student, label) + (1 − α) · τ² · KL(teacher_τ ‖ student_τ)
+```
+
+Students keep the teacher's output stride (one frame per 30 ms), so frames align one to one.
+A causal student emits later than the bidirectional teacher; `--kd-delay D` compares student
+frame *t* with teacher frame *t* − *D* (4 for streaming students). Used: α = 0.5, τ = 2.
+
+**Data.** Every clip is synthesised on the fly by CPU workers (no clip is seen twice);
+the spectrogram is computed on the GPU, bit-identical to DeepCW's preprocessing. A batch is
+64 clips of one length, 4, 8 or 12 s.
+
+**Evaluation and checkpoints.** Every `--eval-every` steps the EMA weights are evaluated
+(section 7.1) and written to `runs/<out>/log.jsonl`. `best.pt` holds the EMA weights that
+did best on the strong-signal sets (`--select strong`); `last.pt` holds the full training
+state for `--resume`; `--keep-every N` keeps `stepN.pt` snapshots.
+
+**Streaming students** (`st*` presets) are causal: causal front-end convolutions with
+BatchNorm, RoPE positions, chunk attention (a 16-frame chunk sees itself and the 10 chunks
+before it, 4.8 s), causal depthwise convolutions. With `la` (look-ahead), only the top layer
+also sees the next chunk. Every computation can therefore run chunk by chunk with explicit
+state, which `streaming.py` exports as a fixed-shape ONNX.
+
+## 3. Presets
+
+| Preset | Width | Layers | Heads | Streaming | Parameters | Notes |
+|---|---|---|---|---|---|---|
+| `teacher` | 192 | 6 | 6 | no | 3,614,346 | DeepCW itself |
+| `s128x6`, `s128x4`, `s96x6`, `s64x6` | 128–64 | 6 / 4 | 4 | no | 1.63 M – 0.42 M | whole-window students |
+| `svd16` … `svd64` | 192 | 6 | 6 | no | 0.72 M – 1.99 M | the teacher with every projection factorised at rank R by truncated SVD |
+| `st128`, `st96` | 128 / 96 | 6 | 4 | yes | 1.62 M / 0.92 M | chunk 0.48 s, 4.8 s of past |
+| **`st96la`** | 96 | 6 | 4 | yes, 1 chunk look-ahead | 0.92 M | **st96la_c is this preset** |
+| `st120la` | 120 | 4 | 4 | yes, 1 chunk look-ahead | 0.96 M | streaming state 17% smaller (for small devices); in trial |
+
+Width and layers can also be set with `--d-model`, `--layers`, `--heads`; chunking with
+`--chunk` and `--left-chunks`. A new variant should normally be a new config field and
+preset in `model.py`, not a new class.
+
+## 4. The recipe for st96la_c
+
+Four stages, each starting from the previous weights (`--init` copies the weights and starts
+a fresh optimiser): about 225,000 steps in all.
+
+```bash
+export JTDX_ALLCALL7=$HOME/src/WSJT-X/ALLCALL7.TXT
+W1AW="--eval-w1aw data/w1aw/eval.npz"
+
+# 1. Base distillation from scratch (150k steps, about 4.8 h)
+python -m deepcw_distill.train --preset st96 --out runs/st96 --alpha 0.5 --kd-delay 4 $W1AW
+
+# 2. Noise-reference jitter, shorter word gaps, run-together prosigns, cut numbers (40k)
+AUG="--farnsworth 0.05 1.8 --norm-causal 0.3 --norm-jitter-p 0.5 --norm-jitter 1.0 --teacher-amp --compile $W1AW"
+python -m deepcw_distill.train --preset st96 --out runs/st96n --init runs/st96/best.pt \
+  --alpha 0.5 --kd-delay 4 --lr 5e-4 --steps 40000 $AUG
+
+# 3. One chunk of look-ahead + prosign tokens (20k; the 10k snapshot was kept)
+python -m deepcw_distill.train --preset st96la --prosign-tokens --out runs/ab_st96la --init runs/st96n/best.pt \
+  --alpha 0.5 --kd-delay 4 --lr 3e-4 --warmup 500 --steps 20000 --seed 11 --keep-every 5000 $AUG
+
+# 4. The skimmer's channel (AFC + FIR) and pileup scenes (25k)
+python -m deepcw_distill.train --preset st96la --prosign-tokens --out runs/st96la_c --init runs/ab_st96la/step10000.pt \
+  --alpha 0.5 --kd-delay 4 --lr 3e-4 --steps 25000 --pileup-frac 0.15 --channel-synth 0.5 --channel-err 22 \
+  --ctc-gate 0.3 --ctc-gate-scope pileup --eval-pileup 48 --seed 13 $AUG
+```
+
+Why each stage exists, and what was tried and dropped, is in [results.md](results.md) (in
+preparation; for now [docs/ja/notes.md](../ja/notes.md) and `docs/training_plan.md`).
+
+## 5. Training data
+
+| Kind | Flag | What it is |
+|---|---|---|
+| Synthetic CW | always | 12–40 wpm, dah ratio 2.6–3.6, hand-sent jitter, rise 2–8 ms, pitch 450–1150 Hz with drift, QSB, impulse noise (QRN), one weaker interfering station (QRM, at least 6 dB down), empty clips (3%). SNR: −18 to −6 dB 60%, −6 to +10 dB 30%, +10 to +40 dB 8%, noise-free 2%. Text: callsigns, operating words, numbers, random strings |
+| Pileup scenes | `--pileup-frac P` | Calls after a CQ and exchanges, several stations with their own pitch, timing, speed, keying, level and fading (Watterson), one wanted station labelled. The teacher hears **only the wanted station** in the same noise (privileged distillation), so the student learns to pick it out |
+| Zero-beat pileups | `--zerobeat-frac P` (share of pileup scenes) | Most callers at the DX's frequency. Where another caller overlaps the wanted one within 10 Hz and 3 dB (`pileup.MASK_HZ`, `MASK_DB`), the clip is marked: no one can separate them, by ear or by model. `--zb-no-kd` drops the KL term on such clips |
+| Skimmer channel | `--channel-synth P` | A share P of ordinary clips passed through the app's channel: shifted to 800 Hz, 40–100 Hz FIR, tuning error from `--channel-err` |
+| Long clips | `--long-frac P --long-dur S` | Clips of S seconds with stretches of noise between transmissions |
+| Real recordings | `--real-dir DIR --real-frac P` | Unlabelled `.wav` files: KL only |
+
+The spectrogram normalisation is perturbed for the student only (`--norm-causal`,
+`--norm-jitter-p`, `--norm-jitter`) so that it does not depend on one exact noise
+reference: live decoding estimates the noise from the past 6 s, training by default from
+the whole clip.
+
+## 6. Flags
+
+`python -m deepcw_distill.train --help` lists them all. The ones that matter:
+
+**Model**
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--preset` | `s128x6` | Section 3 |
+| `--prosign-tokens` | off | BK, KN, AR, SK as one class each (46 classes); folded back to 42 at export |
+| `--chunk`, `--left-chunks` | from preset | Streaming chunk (frames of 30 ms) and past chunks attended |
+| `--attn-left`, `--attn-right` | none | Local attention for whole-window students (a training mask only; no cached inference) |
+
+**Optimisation**
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--steps`, `--batch` | 150000, 64 | |
+| `--lr`, `--warmup`, `--weight-decay` | 1.5e-3, 3000, 0.01 | Linear warm-up, then cosine decay to 5% of `--lr`. Use 3e-4 to 5e-4 when continuing from trained weights |
+| `--alpha`, `--tau` | 0.3, 2 | CTC weight and KL temperature (0.5 used for all streaming models) |
+| `--kd-delay` | 0 | Teacher frames the student may lag (4 for streaming) |
+| `--blank-weight` | 1.0 | Lower the KL weight of frames the teacher is sure are blank |
+| `--kd-max-snr` | none | Above this SNR, CTC only |
+| `--ctc-gate G`, `--ctc-gate-scope` | none, `pileup` | Drop the CTC term on clips where the teacher, hearing the wanted station alone, copies the label with a character error rate above G (0.3 = 30%): the label is not readable there, and the KL term teaches "unsure" instead of a guess |
+| `--init` / `--resume` | | Start from weights with a fresh optimiser / continue a run from `last.pt` |
+| `--amp`, `--teacher-amp`, `--compile` | bf16, off, off | Mixed precision for student / teacher; `torch.compile` |
+| `--ema` | 0.999 | EMA of the weights (what is evaluated and exported) |
+| `--workers` | 8 | Data-generation processes; raise it if it/s is CPU-bound |
+| `--seed` | 0 | |
+
+**Evaluation and checkpoints**
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--eval-every`, `--eval-clips`, `--eval-snrs` | 2000, 64, `99,30,10,-10,-12,-14,-15,-16` | Synthetic evaluation (99 = noise-free) |
+| `--eval-strong-clips` | 300 | Size of the strong-signal sets |
+| `--eval-w1aw`, `--eval-w1aw-snrs`, `--eval-w1aw-clips`, `--eval-w1aw-min-wpm` | none, `99,-10,-13`, 256, 12 | W1AW real-code set (section 7.2) |
+| `--eval-pileup N` | 0 | N pileup scenes per kind, scored by the wanted station's call |
+| `--select` | `strong` | Choose `best.pt` by the strong-signal sets; the overall CER only breaks near-ties |
+| `--keep-every` | 10000 | Keep a `stepN.pt` every N steps |
+
+## 7. Judging a model
+
+### 7.1 During training
+
+Each evaluation adds a line to `log.jsonl`:
+
+| Field | What it is |
+|---|---|
+| `student_cer` | Character error rate (%) per SNR on the fixed synthetic set |
+| `strong_cer`, `prosign_cer`, `fast_cer` | The strong-signal sets: +20 dB (300 clips), run-together prosigns, 35–40 wpm noise-free. **Must be 0** |
+| `*_teacher_cer` | The teacher on the same sets |
+| `w1aw_cer` | Real code from W1AW, noise-free and with added noise |
+| `pileup` | Per scene kind: share of wanted calls read right (`call`), wrong calls, CER |
+
+### 7.2 The W1AW set
+
+Real machine-sent code at 10–40 wpm from ARRL's W1AW code practice archive, cut into
+segments of up to 11.5 s with their text. The audio belongs to ARRL: keep it in `data/`
+(ignored by git) and do not redistribute it.
+
+```bash
+python -m deepcw_distill.w1aw fetch --out data/w1aw/raw --per-speed 2
+python -m deepcw_distill.w1aw build --raw data/w1aw/raw --out data/w1aw/eval.npz --device cuda
+```
+
+### 7.3 After training: ONNX and scenes
+
+```bash
+python -m deepcw_distill.export runs/X/best.pt --out export/X.onnx      # also writes export/X_stream.onnx for st* presets
+python -m deepcw_distill.evaluate third_party/deepcw-engine/model.onnx export/X.onnx --w1aw data/w1aw/eval.npz
+python scripts/eval_pileup.py --clips 96 --model third_party/deepcw-engine/model.onnx --model export/X.onnx
+python scripts/stream_decode.py export/X_stream.onnx --synthetic 80 --snr -12     # the streaming path end to end
+```
+
+### 7.4 The decision: QSOs an hour in the app's demo
+
+Per-clip error rates do not show everything: reset behaviour, word timing and how the
+picker uses confidence only show up when the whole app runs. `distillcw-cli --demo` runs a
+10-minute simulated pileup worked from the decoder's copy alone; the matrix script runs it
+over many seeds in parallel and caches results:
+
+```bash
+cd apps/distillcw && cargo build --release -p distillcw-cli && cd ../..
+M=$PWD/export/X_stream.onnx
+python scripts/distillcw_demo_matrix.py --callers 10 3 --seeds 30 \
+  --set base="--reliable-first --no-twice" --set new="--reliable-first --no-twice --model $M"
+python scripts/distillcw_demo_matrix.py --callers 3 --seeds 60 \
+  --set Sbase="--reliable-first --no-twice --few" --set Snew="--reliable-first --no-twice --few --model $M"
+```
+
+The lines report QSO/h, busted QSOs (logged with a wrong call), corrections and AGN?s.
+Single mode varies by about ±5 QSO/h between sets of 30 seeds: use 60. A model is adopted
+when strong-signal CER stays 0, no QSO is busted, and QSO/h rises. `--oracle` gives the
+ceiling (a perfect decoder).
+
+## 8. Into the app
+
+```bash
+cp export/X_stream.onnx      apps/distillcw/models/model_stream.onnx
+cp export/X_stream.onnx.json apps/distillcw/models/model_stream.onnx.json
+python scripts/check_streaming.py --checkpoint runs/X/best.pt           # chunked == full sequence (~1e-6, 100% argmax)
+.venv-gui/bin/python scripts/make_distillcw_golden.py                  # Rust test data from the Python reference
+cd apps/distillcw && cargo test --release -p distillcw-core
+```
+
+The GUI embeds the model at build time. `.venv-gui` is a small torch-free environment
+(numpy, onnxruntime, soundfile).
+
+## 9. Pitfalls
+
+- **The strong-signal floor.** A model can improve at −15 dB while picking up a 0.1–0.4%
+  error rate on strong signals (typically two words run together at the start of a
+  transmission). Always look at `strong_cer` and W1AW noise-free, not at the mean CER.
+- **Noise stops a causal model.** After a few seconds of noise alone it stops decoding,
+  in whole-window inference too. Per-clip evaluations cannot see this; the app's reset
+  handles it ([model.md](model.md), section 4). Training on long clips with noise gaps
+  (`--long-frac`) did not remove it and hurt strong signals in pileups.
+- **`--compile` on ROCm** gave non-finite losses for `st120la`; train it without.
+- **Farnsworth spacing** blurs character and word gaps. A 20% share up to 2.5× made the
+  model run words together; 5% up to 1.8× is used now.
+- **The teacher does not hear overlaps the student hears.** In pileup scenes the teacher
+  gets the wanted station alone. Where two stations cannot be separated even in principle,
+  that target asks the impossible; `--zb-no-kd` and the 10 Hz / 3 dB mask address it.
+- **Throughput** is often bound by CPU data generation: watch it/s and raise `--workers`.
+
+## 10. Proposing a new model
+
+Bring the four numbers: strong-signal CER (must be 0), W1AW noise-free and −10 dB, the
+synthetic −12 / −15 dB CER, and the demo QSO/h (Pileup 10 and 3 callers at 30 seeds, Single
+at 60) against st96la_c run with the same binary. Results and the history of what was
+tried are collected in [results.md](results.md).
