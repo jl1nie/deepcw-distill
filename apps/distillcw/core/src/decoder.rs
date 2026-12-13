@@ -81,9 +81,17 @@ impl Model {
     /// A model held in memory (e.g. built into the program with include_bytes!).
     pub fn from_memory(onnx: &[u8], meta_json: &[u8]) -> Result<Arc<Self>, Error> {
         let meta: Meta = serde_json::from_slice(meta_json)?;
-        let env = ort::init().with_name("deepcw").build()?;
+        // one ONNX Runtime environment per process, shared by every model loaded
+        static ENV: std::sync::OnceLock<ort::environment::Environment> = std::sync::OnceLock::new();
+        let env = match ENV.get() {
+            Some(e) => e,
+            None => {
+                let e = ort::init().with_name("deepcw").build()?;
+                ENV.get_or_init(|| e)
+            }
+        };
         // builder errors carry the (non-Send) builder: pass them on as text
-        let session = Session::builder(&env)?
+        let session = Session::builder(env)?
             .with_intra_threads(1)
             .map_err(|e| -> Error { e.to_string().into() })?
             .commit_from_memory(onnx)?;

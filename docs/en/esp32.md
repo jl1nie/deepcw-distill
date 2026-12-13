@@ -1,0 +1,153 @@
+# CW decoder on the M5Stack CoreS3: design
+
+[日本語](../ja/esp32.md)
+
+Status: stage 0 done (December 2026): `distillcw-tiny` matches ONNX Runtime on the host (section 7).
+
+A stand-alone CW decoder on an M5Stack CoreS3 that copies the one station tuned on an
+IC-705 and shows the text on the CoreS3's screen. Two uses:
+
+1. **Demo**: decodes audio clips built into the firmware, playing them on the speaker at
+   the same time, so anyone can see and hear what it does without a radio.
+2. **On the air**: takes the IC-705's receive audio over Wi-Fi (the radio's network remote)
+   or over USB, and decodes the station in the passband.
+
+Everything here (engine, IC-705 client, app) is written for this repository under the MIT
+license. The IC-705 network code and board code in the author's mfsk-core project are used
+only as a reference to confirm the protocol and the board's behaviour.
+
+## 1. Scope
+
+- **One station.** The receiver's filter selects the station; the CoreS3 locks onto the
+  strongest keyed signal in the passband and follows it. No skimmer: every channel needs
+  its own model state, and the state is the scarce resource here.
+- **Receive only.** No keying, no PTT. CI-V is read only, to show the frequency and mode.
+- **Model: st120la** (4 layers of width 120, one chunk of look-ahead). Its streaming state
+  is 17% smaller than st96la_c's, and it is at least as accurate (see
+  [results.md](results.md)).
+
+## 2. Hardware and budget
+
+| | M5Stack CoreS3 |
+|---|---|
+| SoC | ESP32-S3, two Xtensa LX7 cores at 240 MHz, single-precision FPU, PIE SIMD (no NPU) |
+| Memory | 512 KB internal SRAM, 8 MB PSRAM, 16 MB flash |
+| I/O | 320×240 touch screen, speaker, Wi-Fi, USB-C (host or device) |
+
+| What the decoder needs | Amount | Where |
+|---|---|---|
+| Weights, st120la, float32 | 0.96 M × 4 B = 3.8 MB (int8: 1.0 MB) | flash, read in place |
+| Streaming state | 164,839 floats = 660 KB (K/V in fp16: about 360 KB) | PSRAM |
+| Noise history (6 s × 65 bins) | 26,000 floats = 104 KB | PSRAM |
+| Scratch for one chunk | about 100 KB | internal SRAM |
+| Compute | about 38 M multiply-adds per second of audio | one core |
+
+At an assumed 0.3–0.5 multiply-adds per cycle in float32, one 0.48 s chunk takes 0.15–0.25 s
+on one core: real time with room to spare. If it does not, the weights go to int8 with PIE
+kernels (several times faster), which stage 2 is for. Weights are read once per chunk:
+every matrix multiplies all 16 frames of the chunk in one pass, so a weight row is fetched
+from flash once and used 16 times.
+
+The 32 KB data cache is shared by both cores (measured in mfsk-core: two working sets in
+PSRAM that exceed it slow each other down many times). The model runs on one core; audio,
+network and screen on the other.
+
+## 3. Architecture
+
+```
+ source                    front end (3200 Hz)                         engine
+┌───────────────┐   ┌──────────┐   ┌─────────────┐   ┌──────────┐   ┌──────────────┐   ┌──────────┐
+│ baked clip    │──▶│ resample │──▶│ lock + AFC  │──▶│ channel  │──▶│ spectrogram, │──▶│ st120la  │
+│ IC-705 Wi-Fi  │   │ to 3200  │   │ (strongest  │   │ to 800 Hz│   │ noise (6 s)  │   │ 1 chunk  │
+│ IC-705 USB    │   └──────────┘   │  signal)    │   │ 50 Hz FIR│   └──────────────┘   │ = 0.48 s │
+└───────────────┘                  └─────────────┘   └──────────┘                      └────┬─────┘
+                                                                                           ▼
+                         screen ◀── text + confidence ◀── greedy CTC, prosign fold, reset after 4 s
+```
+
+The front end and the decoding logic are those of DistillCW's Rust core (`distillcw-core`):
+the same resampler, channel filter, spectrogram, noise estimate, greedy CTC, confidence and
+reset, so the CoreS3 copies what the desktop app copies. Single mode on the desktop is the
+model for the lock: lock onto the strongest keyed signal, follow it, let go after 5 s
+without it; a touch on the waterfall pins a frequency.
+
+### Crates (all MIT)
+
+| Crate | Path | Target | What it holds |
+|---|---|---|---|
+| `distillcw-tiny` | `embedded/tiny` | `no_std` + `alloc`, host and ESP32 | The model (weights loaded from a blob, chunk inference with state), spectrogram and noise, greedy CTC with prosign fold and reset; later the resampler, channel filter and lock |
+| `distillcw-icom` | `embedded/icom` | `std` (host and esp-idf) | IC-705 network remote client: login, audio stream, pings, CI-V read |
+| `distillcw-cores3` | `embedded/cores3` | `xtensa-esp32s3-espidf` | The app: sources (baked, Wi-Fi, USB audio), tasks, screen, touch, speaker, settings |
+
+`distillcw-tiny` and `distillcw-icom` build and test on the host. The app crate needs the
+ESP toolchain and is kept out of the host workspace.
+
+### The model blob
+
+`scripts/export_tiny.py` writes a checkpoint as one file (`.dcwt`): a header with the
+configuration (width, layers, heads, chunk, past chunks, kernel, front-end channels,
+classes, look-ahead), then named float32 tensors, each 4-byte aligned. Batch norms are
+folded into the convolution before them at export, so the engine has no batch norm. The
+firmware embeds the blob and reads the tensors in place.
+
+### The engine (per 0.48 s chunk)
+
+1. Front end: three causal 3×3 convolutions (time stride 2, then 1; frequency stride 2),
+   each fed the last 2 input frames of the previous chunk, ReLU; 48 × 9 → 120 linear,
+   LayerNorm.
+2. Three lower Conformer layers: half FFN, attention over the cached 160 frames and the
+   chunk (RoPE, 4 heads of 30), causal depthwise convolution (kernel 15, cache of 14),
+   half FFN, LayerNorm.
+3. The top layer with look-ahead: finishes the *previous* chunk, which may attend to the
+   new one; its input is kept as state (`pend`).
+4. Output LayerNorm, classifier (46 classes), log-softmax, prosign fold to 42 classes
+   (carries one frame of state).
+
+This mirrors `deepcw_distill/streaming.py` operation for operation, so the reference for
+every number is the exported ONNX.
+
+## 4. Audio sources
+
+| Source | Format | Notes |
+|---|---|---|
+| Baked clips | 3200 Hz, 16-bit, in flash (384 KB a minute) | Synthetic only (this repository's generators); W1AW recordings belong to ARRL and are not embedded |
+| IC-705 over Wi-Fi | 8 kHz, 16-bit mono, 20 ms UDP packets | The radio's network remote (control port 50001; audio and CI-V ports from its status). Our own pings every 500 ms are required, or the radio stops the audio after about 90 s. Lost packets are filled with silence. One client at a time: not with wfview or RS-BA1 |
+| IC-705 over USB | USB Audio Class, 48 kHz 16-bit | The CoreS3 is the USB host; it decides host or device at boot from VBUS |
+
+The radio's account and the Wi-Fi network are set from the CoreS3 (a settings page served
+over Wi-Fi, stored in NVS), never compiled in.
+
+## 5. Screen
+
+- Top: a waterfall of the passband with the locked frequency.
+- Middle: the decoded text, large; characters below 60% confidence faint.
+- Bottom: source, frequency and mode (CI-V), SNR, time per chunk, free memory.
+- Touch: pin a frequency on the waterfall; in the demo, next clip.
+
+## 6. Stages
+
+| Stage | Work | Done when |
+|---|---|---|
+| 0 | `distillcw-tiny` on the host: blob export, inference, spectrogram, CTC, reset | Log-probs match ONNX Runtime closely and the text matches exactly on synthetic clips |
+| 1 | CoreS3 bring-up: decode a baked clip, text on the screen | Same text as the host; a 0.48 s chunk in at most 0.25 s |
+| 2 | Only if needed: int8 weights, fp16 K/V, PIE kernels | As stage 1 |
+| 3 | The demo: waterfall, text, speaker, touch | |
+| 4 | IC-705 over Wi-Fi and USB, lock and AFC, CI-V display | 30 minutes of reception without a break |
+| 5 | On the air | |
+
+## 7. Verification
+
+- Stage 0: for the same audio, `distillcw-tiny` and `distillcw-core` (ONNX Runtime) give
+  the same text, and log-probs within 1e-3. Tests run with `cargo test` on the host
+  (`cd embedded && cargo test`; the model pairs are made by `deepcw_distill.export` and
+  `scripts/export_tiny.py` into `export/`).
+
+  Measured (2026-12-13): on four clips (strong, −8 dB, a 9 s noise gap that triggers
+  resets, a pileup through the channel filter) both st96la_c and st120la give the same text
+  and the same resets; the largest log-prob difference is 3.4e-5. On the host's CPU the
+  plain-Rust engine needs 13 ms per second of audio against ONNX Runtime's 3 ms; it also
+  builds for a bare-metal target (`riscv32imafc-unknown-none-elf`).
+- Stage 1 on: the firmware logs its text and per-chunk time over serial for the baked
+  clips; the host test knows the expected text.
+- Stage 4: the IC-705 client is tested on the host against a simulated radio, then against
+  the IC-705.

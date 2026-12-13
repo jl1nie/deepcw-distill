@@ -1,0 +1,14 @@
+[package]
+name = "distillcw-tiny"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "no_std streaming CW decoder for small devices: the DistillCW model (a .dcwt blob) run chunk by chunk, with the spectrogram, noise estimate, greedy CTC and reset of distillcw-core."
+
+[dependencies]
+libm = "0.2"
+
+[dev-dependencies]
+distillcw-core = { path = "../../apps/distillcw/core" }

@@ -1,0 +1,17 @@
+# Host-buildable crates of the ESP32 decoder (docs/en/esp32.md). The CoreS3 app (cores3/)
+# needs the ESP toolchain and is not a member.
+[workspace]
+resolver = "3"
+members = ["tiny"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.92"
+license = "MIT"
+
+[profile.release]
+opt-level = 3
+
+[profile.test]
+opt-level = 3
