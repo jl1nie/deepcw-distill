@@ -2,7 +2,8 @@
 
 [日本語](../ja/esp32.md)
 
-Status: stage 0 done (December 2026): `distillcw-tiny` matches ONNX Runtime on the host (section 7).
+Status (December 2026): stages 0–2 done. On the CoreS3, st120la decodes the built-in clips
+with the host's text in a median 244 ms per 0.48 s chunk (section 7). Next: stage 3, the demo.
 
 A stand-alone CW decoder on an M5Stack CoreS3 that copies the one station tuned on an
 IC-705 and shows the text on the CoreS3's screen. Two uses:
@@ -130,8 +131,8 @@ over Wi-Fi, stored in NVS), never compiled in.
 |---|---|---|
 | 0 | `distillcw-tiny` on the host: blob export, inference, spectrogram, CTC, reset | Log-probs match ONNX Runtime closely and the text matches exactly on synthetic clips |
 | 1 | CoreS3 bring-up: decode a baked clip, text on the screen | Same text as the host; a 0.48 s chunk in at most 0.25 s |
-| 2 | Only if needed: int8 weights, fp16 K/V, PIE kernels | As stage 1 |
-| 3 | The demo: waterfall, text, speaker, touch | |
+| 2 | Only if needed: int8 weights, fp16 K/V, PIE kernels | As stage 1 (done within stage 1: int8 weights and K/V, esp-dsp SIMD) |
+| 3 | The demo: waterfall, text, speaker, touch (and the stage 1 text on the screen) | |
 | 4 | IC-705 over Wi-Fi and USB, lock and AFC, CI-V display | 30 minutes of reception without a break |
 | 5 | On the air | |
 
@@ -149,5 +150,25 @@ over Wi-Fi, stored in NVS), never compiled in.
   builds for a bare-metal target (`riscv32imafc-unknown-none-elf`).
 - Stage 1 on: the firmware logs its text and per-chunk time over serial for the baked
   clips; the host test knows the expected text.
+
+  Measured (2026-12-13, st120la final, `embedded/cores3`): the three clips give the host's
+  text. A chunk takes a median 244 ms (90%: 245 ms; a rare 290 ms); a reset replays two
+  chunks, about 685 ms, which a 1 s audio buffer absorbs. 0.52 s of work per second of
+  audio. What got it there, from 4.4 s per second of plain float32 Rust:
+  - int8 linear layers (weights per row, inputs per frame) with esp-dsp's SIMD dot product
+    (91 cycles for 128 values; float32 runs about 4 cycles a value on this core);
+  - int8 attention with int8 K/V caches: keys are cached already rotated by their absolute
+    position (scores depend only on relative position), so nothing is re-rotated per chunk;
+    the caches drop from 643 KB to 219 KB of state;
+  - both cores: linear layers split by output rows, attention by heads, through a
+    polled hand-over (0.3 µs; a FreeRTOS channel cost 92 µs a call, ~185 calls a chunk);
+  - single-precision exp (libm's works in double, done in software here), an FFT for the
+    spectrogram, a radix select for the noise quantile;
+  - memory placement: weights (985 KB int8) and state in PSRAM, scratch buffers up to
+    64 KB in internal SRAM (a higher limit pushed other buffers out and was slower).
+
+  `tiny/tests/int8.rs` (`DISTILLCW_TINY_SWEEP=1`) checks int8 against float32 over 196
+  synthetic clips: no added errors from +30 to 0 dB, the same error rates at −10 and
+  −12 dB.
 - Stage 4: the IC-705 client is tested on the host against a simulated radio, then against
   the IC-705.

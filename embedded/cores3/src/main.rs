@@ -36,25 +36,38 @@ fn set_internal_limit(limit: usize) {
 }
 
 /// The second core: a worker pinned to core 1 runs `job(1)` while the caller runs `job(0)`.
+/// The hand-over is a few atomics, polled: a channel costs ~90 us a call, and a decoder
+/// step makes ~200 calls. If the worker has not taken `job(1)` by the time the caller is
+/// done with `job(0)`, the caller runs it too. An idle worker sleeps one tick at a time.
 mod core1 {
-    use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
-    use std::sync::{Mutex, OnceLock};
+    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::*};
+    use std::sync::OnceLock;
+    use std::thread::Thread;
 
     use esp_idf_svc::hal::cpu::Core;
     use esp_idf_svc::hal::task::thread::ThreadSpawnConfiguration;
 
     type Job = &'static (dyn Fn(usize) + Sync);
 
-    struct Link {
-        go: SyncSender<Job>,
-        done: Receiver<()>,
+    const IDLE: u32 = 0;
+    const POSTED: u32 = 1;
+    const TAKEN: u32 = 2;
+    const DONE: u32 = 3;
+
+    static STATE: AtomicU32 = AtomicU32::new(IDLE);
+    /// the job's fat pointer, in two words
+    static JOB: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
+    /// the worker is parked (idle for a while); par2 unparks it
+    static SLEEPING: AtomicBool = AtomicBool::new(false);
+    static WORKER: OnceLock<Thread> = OnceLock::new();
+
+    fn load_job() -> Job {
+        let w = [JOB[0].load(Acquire), JOB[1].load(Acquire)];
+        // SAFETY: written by par2 from a live `&dyn Fn(usize) + Sync` before POSTED
+        unsafe { core::mem::transmute::<[usize; 2], Job>(w) }
     }
 
-    static LINK: OnceLock<Mutex<Link>> = OnceLock::new();
-
     pub fn start() {
-        let (go, go_rx) = sync_channel::<Job>(1);
-        let (done_tx, done) = sync_channel::<()>(1);
         ThreadSpawnConfiguration {
             name: Some(c"dcw-core1"),
             stack_size: 16 * 1024,
@@ -64,24 +77,59 @@ mod core1 {
         }
         .set()
         .expect("thread config");
-        std::thread::spawn(move || {
-            while let Ok(job) = go_rx.recv() {
-                job(1);
-                done_tx.send(()).unwrap();
+        let h = std::thread::spawn(|| {
+            let mut idle = 0u32;
+            loop {
+                if STATE.load(Acquire) == POSTED && STATE.compare_exchange(POSTED, TAKEN, AcqRel, Acquire).is_ok() {
+                    load_job()(1);
+                    STATE.store(DONE, Release);
+                    idle = 0;
+                } else {
+                    idle += 1;
+                    if idle > 200_000 {
+                        // nothing for ~50 ms (between chunks): park until par2 wakes us
+                        SLEEPING.store(true, SeqCst);
+                        if STATE.load(SeqCst) != POSTED {
+                            std::thread::park_timeout(std::time::Duration::from_millis(100));
+                        }
+                        SLEEPING.store(false, SeqCst);
+                        idle = 0;
+                    } else {
+                        // ~0.25 us between polls, so the polling does not crowd core 0's
+                        // memory accesses
+                        for _ in 0..16 {
+                            core::hint::spin_loop();
+                        }
+                    }
+                }
             }
         });
+        WORKER.set(h.thread().clone()).ok();
         ThreadSpawnConfiguration::default().set().expect("thread config");
-        LINK.set(Mutex::new(Link { go, done })).ok().expect("core1 started twice");
     }
 
-    /// A [`distillcw_tiny::Par2`].
+    /// A [`distillcw_tiny::Par2`]; called from one thread only.
     pub fn par2(job: &(dyn Fn(usize) + Sync)) {
-        let link = LINK.get().expect("core1::start").lock().unwrap();
-        // SAFETY: the worker is done with the job before this function returns
-        let job: Job = unsafe { core::mem::transmute::<&(dyn Fn(usize) + Sync), Job>(job) };
-        link.go.send(job).unwrap();
+        // SAFETY: the job is done (by the worker or here) before this function returns
+        let w = unsafe { core::mem::transmute::<&(dyn Fn(usize) + Sync), [usize; 2]>(job) };
+        JOB[0].store(w[0], Release);
+        JOB[1].store(w[1], Release);
+        STATE.store(POSTED, SeqCst);
+        if SLEEPING.load(SeqCst) {
+            if let Some(w) = WORKER.get() {
+                w.unpark();
+            }
+        }
         job(0);
-        link.done.recv().unwrap();
+        if STATE.compare_exchange(POSTED, IDLE, AcqRel, Acquire).is_ok() {
+            // the worker never took it
+            job(1);
+            return;
+        }
+        while STATE.load(Acquire) != DONE {
+            core::hint::spin_loop();
+        }
+        STATE.store(IDLE, Release);
     }
 }
 
@@ -143,6 +191,15 @@ fn main() {
     distillcw_tiny::set_dot(dsp_dot);
     core1::start();
     distillcw_tiny::set_par2(core1::par2);
+    {
+        // the cost of one hand-over to core 1 and back
+        let n = 2000;
+        let t = Instant::now();
+        for _ in 0..n {
+            core1::par2(&|_k| {});
+        }
+        log::info!("[bench] par2 with empty jobs: {:.1} us a call", t.elapsed().as_secs_f64() * 1e6 / n as f64);
+    }
     distillcw_tiny::set_dot_i8(dsp_dot_i8);
     // the float32 weights stay in flash (norms, depthwise convs); the int8 copies go to PSRAM
     let blob = Blob::parse(&BLOB.0).expect("model blob");
@@ -186,6 +243,7 @@ fn main() {
         let secs = audio.len() as f64 / 3200.0 + 1.5;
         let t0 = Instant::now();
         let mut worst = 0.0f64;
+        let mut times: Vec<(f64, usize)> = Vec::new();
         let mut steps = 0;
         let silence = vec![0.0f32; 4800];
         for blk in audio.chunks(320).chain(silence.chunks(320)) {
@@ -194,6 +252,7 @@ fn main() {
             d.push(blk);
             let dt = t.elapsed().as_secs_f64();
             if d.frames_out != before || dt > 0.05 {
+                times.push((dt, steps));
                 steps += 1;
                 worst = worst.max(dt);
             }
@@ -214,6 +273,15 @@ fn main() {
             d.resets
         );
         log::info!("[text] {name}: {:?}", d.result());
+        let mut v: Vec<f64> = times.iter().map(|t| t.0).collect();
+        v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let at = |q: f64| 1000.0 * v[((v.len() - 1) as f64 * q) as usize];
+        let top: Vec<String> = {
+            let mut t = times.clone();
+            t.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap());
+            t.iter().take(4).map(|(dt, i)| format!("#{i} {:.0} ms", dt * 1000.0)).collect()
+        };
+        log::info!("[steps] {name}: median {:.0} ms, 90% {:.0} ms, max {:.0} ms; slowest {:?}", at(0.5), at(0.9), at(1.0), top);
     }
     heap("end");
     log::info!("done");

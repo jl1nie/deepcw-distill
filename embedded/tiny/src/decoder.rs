@@ -44,7 +44,10 @@ pub struct Decoder<'a> {
     state: State,
     frames: Frames,
     raw: Vec<[f32; BINS]>,
-    hist: VecDeque<[f32; BINS]>,
+    /// the last NOISE_FRAMES frames as f32 bit patterns, a ring (allocated at the first step)
+    hist: Vec<u32>,
+    hpos: usize,
+    hlen: usize,
     recent: VecDeque<Vec<[f32; BINS]>>,
     prev: i32,
     skip: usize,
@@ -57,7 +60,6 @@ pub struct Decoder<'a> {
     pub resets: usize,
     /// every output row (42 log-probs) emitted, for tests; off unless set to `Some`
     pub record_logp: Option<Vec<f32>>,
-    scratch: Vec<f32>,
     out: Vec<f32>,
 }
 
@@ -67,7 +69,9 @@ impl<'a> Decoder<'a> {
             state: model.new_state(),
             frames: Frames::new(),
             raw: Vec::with_capacity(model.input_frames()),
-            hist: VecDeque::with_capacity(NOISE_FRAMES + model.input_frames()),
+            hist: Vec::new(),
+            hpos: 0,
+            hlen: 0,
             recent: VecDeque::with_capacity(REPLAY_CHUNKS + 1),
             prev: -1,
             skip: model.cfg.lookahead_chunks,
@@ -78,7 +82,6 @@ impl<'a> Decoder<'a> {
             frames_out: 0,
             resets: 0,
             record_logp: None,
-            scratch: Vec::with_capacity(NOISE_FRAMES * BINS),
             out: vec![0.0; model.cfg.chunk * N42],
             model,
         }
@@ -110,9 +113,15 @@ impl<'a> Decoder<'a> {
 
     fn step(&mut self) {
         let raw = core::mem::take(&mut self.raw);
-        self.hist.extend(raw.iter().copied());
-        while self.hist.len() > NOISE_FRAMES {
-            self.hist.pop_front();
+        if self.hist.is_empty() {
+            self.hist = vec![0; NOISE_FRAMES * BINS];
+        }
+        for r in raw.iter() {
+            for (h, v) in self.hist[self.hpos * BINS..(self.hpos + 1) * BINS].iter_mut().zip(r) {
+                *h = v.to_bits();
+            }
+            self.hpos = (self.hpos + 1) % NOISE_FRAMES;
+            self.hlen = (self.hlen + 1).min(NOISE_FRAMES);
         }
         self.run(&raw);
         self.recent.push_back(raw);
@@ -126,27 +135,44 @@ impl<'a> Decoder<'a> {
     }
 
     fn noise(&mut self) -> f32 {
-        self.scratch.clear();
-        for r in &self.hist {
-            self.scratch.extend_from_slice(r);
+        // magnitudes are >= 0, so their bit patterns sort as the values do: the 90% point
+        // by a radix select on the bits (no copy, no sort), the same element as sorting
+        let vals = &self.hist[..self.hlen * BINS];
+        let n = vals.len();
+        let mut k = (0.9 * (n - 1) as f64) as usize;
+        let max = f32::from_bits(vals.iter().copied().max().unwrap_or(0));
+        let (mut prefix, mut mask) = (0u32, 0u32);
+        let mut counts = [0u32; 2048];
+        for (shift, nb) in [(21u32, 11u32), (10, 11), (0, 10)] {
+            let m = (1u32 << nb) - 1;
+            counts[..=m as usize].fill(0);
+            for &v in vals {
+                if v & mask == prefix {
+                    counts[((v >> shift) & m) as usize] += 1;
+                }
+            }
+            for (b, &c) in counts[..=m as usize].iter().enumerate() {
+                if k < c as usize {
+                    prefix |= (b as u32) << shift;
+                    mask |= m << shift;
+                    break;
+                }
+                k -= c as usize;
+            }
         }
-        let n = self.scratch.len();
-        let i = (0.9 * (n - 1) as f64) as usize;
-        // magnitudes are >= 0: their bit patterns sort as the values do
-        let bits: &mut [u32] = bytemuck_u32(&mut self.scratch);
-        let max = f32::from_bits(bits.iter().copied().max().unwrap_or(0));
-        let (_, q, _) = bits.select_nth_unstable(i);
-        let q = f32::from_bits(*q);
-        let a = q / RAYLEIGH;
+        let a = f32::from_bits(prefix) / RAYLEIGH;
         let b = if a > max * 1e-3 { a } else { max * 1e-3 };
         if b > 1e-5 { b } else { 1e-5 }
     }
 
     fn run(&mut self, raw: &[[f32; BINS]]) {
+        let tn = crate::prof::now();
         let noise = self.noise();
         let spec: Vec<f32> = raw.iter().flat_map(|r| r.iter().map(move |v| log1pf(v / noise))).collect();
+        crate::prof::add(crate::prof::Part::Noise, tn);
         let mut out = core::mem::take(&mut self.out);
         self.model.step(&spec, &mut self.state, &mut out);
+        let te = crate::prof::now();
         if self.skip > 0 {
             self.skip -= 1;
         } else {
@@ -155,6 +181,7 @@ impl<'a> Decoder<'a> {
             self.idle_frames = if emitted { 0 } else { self.idle_frames + rows };
         }
         self.out = out;
+        crate::prof::add(crate::prof::Part::Emit, te);
     }
 
     /// Greedy CTC over one step's rows; true if a character other than the space came out.
@@ -211,8 +238,3 @@ impl<'a> Decoder<'a> {
     }
 }
 
-/// The f32s as their bit patterns.
-fn bytemuck_u32(v: &mut [f32]) -> &mut [u32] {
-    // SAFETY: f32 and u32 have the same size and alignment
-    unsafe { core::slice::from_raw_parts_mut(v.as_mut_ptr() as *mut u32, v.len()) }
-}

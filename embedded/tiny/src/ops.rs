@@ -149,8 +149,10 @@ impl QLin {
         self.w.len() * 16 + self.s.len() * 4
     }
 
-    /// As [`linear`]; each input row is quantized with its own scale.
-    pub fn run(&self, b: &[f32], x: &[f32], rows: usize, din: usize, dout: usize, y: &mut [f32]) {
+    /// As [`linear`]; each input row is quantized with its own scale. With `act_silu`, the
+    /// outputs go through SiLU (in the same two jobs).
+    #[allow(clippy::too_many_arguments)]
+    pub fn run(&self, b: &[f32], x: &[f32], rows: usize, din: usize, dout: usize, y: &mut [f32], act_silu: bool) {
         let dp = self.dp;
         let tq = crate::prof::now();
         let mut xa = alloc::vec![A16q([0; 16]); rows * dp / 16 + 1];
@@ -186,6 +188,7 @@ impl QLin {
                 let so = self.s[o];
                 for t in 0..rows {
                     let v = b[o] + so * sx[t] * f(wr, &xq[t * dp..(t + 1) * dp]) as f32;
+                    let v = if act_silu { silu(v) } else { v };
                     // SAFETY: t·dout + o < rows·dout <= y.len(); the halves write disjoint o
                     unsafe { *yp.get().add(t * dout + o) = v };
                 }

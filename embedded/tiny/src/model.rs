@@ -30,10 +30,22 @@ struct Lin<'a> {
 
 impl Lin<'_> {
     fn run(&self, x: &[f32], rows: usize, y: &mut [f32]) {
+        self.run_act(x, rows, y, false);
+    }
+
+    /// With `act_silu`, the outputs go through SiLU.
+    fn run_act(&self, x: &[f32], rows: usize, y: &mut [f32], act_silu: bool) {
         let t0 = prof::now();
         match &self.q {
-            Some(q) => q.run(self.b, x, rows, self.din, self.dout, y),
-            None => linear(self.w, self.b, x, rows, self.din, self.dout, y),
+            Some(q) => q.run(self.b, x, rows, self.din, self.dout, y, act_silu),
+            None => {
+                linear(self.w, self.b, x, rows, self.din, self.dout, y);
+                if act_silu {
+                    for v in y[..rows * self.dout].iter_mut() {
+                        *v = silu(*v);
+                    }
+                }
+            }
         }
         prof::add(Part::Linear, t0);
     }
@@ -483,10 +495,7 @@ impl<'a> Model<'a> {
         let mut y = vec![0.0f32; rows * d];
         layer_norm_to(x, &mut y, rows, d, f.norm.g, f.norm.b);
         let mut m = vec![0.0f32; rows * f.l1.dout];
-        f.l1.run(&y, rows, &mut m);
-        for v in m.iter_mut() {
-            *v = silu(*v);
-        }
+        f.l1.run_act(&y, rows, &mut m, true);
         f.l2.run(&m, rows, &mut y);
         for (xv, yv) in x.iter_mut().zip(&y) {
             *xv += 0.5 * yv;
