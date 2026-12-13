@@ -1016,6 +1016,8 @@ pub struct PickView {
     /// another; the demo replaces it with the station the operator is working.
     pub picked: Option<PickAdvice>,
     pub words: Vec<PickWord>,
+    /// how sure every character of a call must be for the picker to answer it
+    pub theta: f32,
 }
 
 /// How the picker treats a crowded call: another signal copied within `hz` of it while it
@@ -1182,7 +1184,7 @@ impl Picker {
             };
             PickAdvice { text: k.text, f: k.f, ch: k.ch, partial }
         });
-        PickView { from: self.from, over, active: self.last_char >= self.from - 0.2, advice, picked: self.held.clone(), words }
+        PickView { from: self.from, over, active: self.last_char >= self.from - 0.2, advice, picked: self.held.clone(), words, theta: self.theta }
     }
 
     /// Words that have ended.

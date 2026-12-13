@@ -1,0 +1,183 @@
+# DistillCW: user guide
+
+[日本語](../ja/app.md)
+
+DistillCW decodes CW from your receiver's audio. In **Skimmer** mode it decodes every signal
+in the passband at once, each on its own channel; in **Single** mode it follows one station.
+A **picker** suggests whom to work in a pileup. The app only listens: it does not key your
+transmitter or control the radio.
+
+## 1. Install
+
+Download from the
+[release page](https://github.com/jl1nie/deepcw-distill/releases/tag/distillcw-v0.1.0).
+
+| System | File | Notes |
+|---|---|---|
+| Windows 10/11 (64-bit) | `DistillCW.exe` | Runs as it is; nothing to install |
+| | `DistillCW_<version>_x64-setup.exe` | Installer (Start menu entry, uninstaller) |
+| macOS on Apple Silicon | `DistillCW_<version>_aarch64.dmg` | Intel Macs are not supported |
+| Linux | — | Build from source (section 10) |
+
+The model is built into the program; there is nothing else to download.
+
+**macOS**: the app is not notarized. After copying it to Applications, clear the quarantine
+flag once in Terminal:
+
+```bash
+xattr -dr com.apple.quarantine /Applications/DistillCW.app
+```
+
+The first time you use a sound card, macOS asks for microphone permission; allow it, or
+the app hears nothing (System Settings → Privacy & Security → Microphone).
+
+## 2. Connect your receiver
+
+DistillCW listens to a sound input: the USB audio of a modern transceiver, or a sound card
+fed from the receiver's audio output.
+
+- **Mode and filter**: CW (or USB) with the CW filter you would use by ear. A 500 Hz filter
+  suits a pileup; a wider one (up to about 2.4 kHz) lets the skimmer see more of the band.
+- **Pitch**: the app hears 300–1200 Hz by default and up to 1550 Hz at most (⚙ → Band). Set
+  the receiver's CW pitch inside that range, e.g. 600–800 Hz.
+- **Level**: keep the audio well below clipping and keep AGC on. The decoder adapts to the
+  noise level by itself; there is no level control in the app.
+- Any sample rate works; the app converts the audio to 3200 Hz.
+
+## 3. Quick start
+
+1. Choose the input at the top left: **Sound card** (pick the device in the list next to
+   it), **WAV** (Open… a recording), or **Demo** (section 6).
+2. Press **▶ Start**.
+3. Choose **Skimmer** or **Single** at the top right.
+4. Watch the waterfall; the decoded text appears in the Channel and Log panels.
+
+WAV files and the demo can play faster (the speed buttons); you hear them only at 1×.
+
+## 4. The two modes
+
+### Skimmer
+
+The app opens a channel on every keyed signal it finds in the band, keeps each one tuned
+(AFC) and decodes them all in parallel. A channel closes after 20 s without its signal. Use
+it to watch a pileup or a busy band.
+
+### Single
+
+The app listens to the whole band, locks onto the first station to appear (the strongest,
+if several start together), follows it, and decodes only that one through a 50 Hz filter.
+After 5 s of silence it lets go and waits for the next station. **Click the waterfall** to
+pin one frequency instead.
+
+## 5. The screen
+
+- **Waterfall** (top): the last 30 s of the band, with the band edges and a marker for each
+  channel. Click a marker to show that channel; drag the bottom edge to resize.
+- **Channel**: the selected channel's decoder input and all its text. When the picker has
+  picked a station, its call is shown large above. × closes the channel.
+- **Pick**: the picker's advice and this round's calls (next section).
+- **Log** (bottom): one row per frequency. Each transmission is appended to the right, so a
+  QSO reads from left to right. A new row starts after a 15 s gap; rows not heard for a
+  minute are hidden (tick **Old** to show them). Calls are highlighted. **Characters the
+  decoder was less than 60% sure of are faint with a dotted underline**; hover over them to
+  see how sure it was.
+
+### The picker (Pick panel)
+
+A *round* is one group of callers: with a sound card or a WAV file it starts at the first
+character after 1.6 s with nothing on the band. The panel lists the calls and fragments of
+the round in the order they came in, with the time since the round began, the frequency,
+the level and how sure the decoder was of the call's least certain character.
+
+The advice at the top is one of:
+
+| Advice | Meaning |
+|---|---|
+| a call, e.g. `JA1ABC` | Work this station |
+| a fragment, e.g. `JA3?` | Nothing complete came through; send the fragment as a partial call |
+| `AGN?` | The callers stopped and nothing could be read |
+
+How it chooses:
+
+- A call is answered only when every character is sure enough: 70% in Skimmer mode, 50% in
+  Single mode. A call below that is shown in colour in the Pick panel. A wrong pick costs one
+  correction (the station sends its call back), about as long as the AGN? it saves.
+- Among the calls that qualify, the earliest **sure, clear and unambiguous** call wins: one
+  copied at 97% or more, with no other signal within 60 Hz at the time, and no similar
+  reading beside it (one to two characters off). Failing that, the earliest unambiguous call;
+  failing that, the earliest call.
+- A station 15 dB or more above the others is picked first.
+- A station gains nothing by calling twice: being copied twice does not move it up.
+
+The picker only advises. Whom you work is up to you.
+
+## 6. The demo
+
+The demo is a simulated DX pileup that the app works by itself, from nothing but what the
+decoder copies. Your call is XX9DX. Use it to see how the skimmer and the picker behave, or
+to practise reading a pileup.
+
+- **Pileup**: 60 stations are waiting at the start, 6 more arrive each minute, and up to 10
+  call at once; worked with the skimmer. Most callers are at your frequency (zero beat,
+  ±30 Hz); the rest spread over ±650 Hz around 850 Hz.
+- **Single**: a few callers (2 a minute) within ±250 Hz of 700 Hz, worked with the single
+  decoder.
+
+The QSO goes CQ → a caller's call → `CALL 5NN` → its report (`5NN TU`, `R 5NN`, …) →
+`TU` (your call every 3–5 QSOs). If you send a call 1–2 characters off, that station sends
+its call back until you get it right, then answers `TU` alone; you close with `TU XX9DX`.
+
+The Operator panel shows what you sent, the QSOs an hour so far, the log and who is really
+on the air. In the Pick panel each copy is marked right (✓) or wrong (✗, with the true
+call), and callers that were not copied are listed as missed. In ⚙ you can set the arrival
+rate, your sending speed and the seed (the same seed gives the same pileup).
+
+Callsigns come from JTDX's `ALLCALL7.TXT` if the app finds it (90% of them); set the
+`JTDX_ALLCALL7` environment variable to its path if it is somewhere unusual. Otherwise the
+calls are made up. The demo's operator never looks calls up in that list.
+
+## 7. Settings (⚙)
+
+Changes apply at the next Start.
+
+| Setting | Default | What it does |
+|---|---|---|
+| Channel filter | 50 Hz | Width of each channel's filter. 25 Hz rejects close neighbours better; 100 Hz tolerates drift |
+| Reset after silence | on | A channel's decoder starts afresh after 4 s with no character (the model can otherwise stop decoding after a long stretch of noise). Leave it on |
+| Audio output | system default | Where WAV and demo audio is played |
+| Band | 300–1200 Hz | The pitch range the skimmer searches (up to 1550 Hz) |
+| Detection threshold | 6 dB | How far over the noise a signal must be to get a channel |
+| Channels at most | 12 | The most channels open at once |
+| Demo: arrivals, our speed, seed | 6/min, 30 wpm, 0 | See section 6 |
+
+## 8. Troubleshooting
+
+| Symptom | What to check |
+|---|---|
+| Nothing on the waterfall | The input device; on macOS, microphone permission (section 1); the receiver's audio level |
+| Signals on the waterfall but no channels | The pitch is inside the Band; lower the detection threshold |
+| Text appears late | Normal: the decoder looks up to about 1 s ahead, and a word is shown when it ends |
+| Characters missing at the start of a station | The channel opens when the signal is detected and catches up on the last 3 s; very short transmissions may still lose a character |
+| A neighbour's characters mixed in | Use the 25 Hz channel filter, or Single mode with the waterfall pinned |
+| High CPU use | Lower Channels at most; each channel needs about 1.6 ms of CPU per second of audio |
+
+## 9. Limits
+
+- CW only. The model knows the letters, digits, `, . / ?` and the space; prosigns are shown
+  as their letters (`BK`, `KN`, `AR`, `SK`).
+- Pitches above 1550 Hz cannot be decoded (the model works at 3200 Hz).
+- Two stations at the same pitch (within about 10 Hz) and the same strength cannot be told
+  apart, as by ear.
+- The app does not transmit and does not control the radio.
+
+## 10. Build from source
+
+```bash
+cd apps/distillcw
+cargo run --release -p distillcw-cli -- recording.wav       # command line: decode a WAV per station
+cd gui && npm install && npx tauri build                    # the app (Windows: NSIS installer, macOS: dmg)
+npx tauri build --no-bundle                                 # Linux: just the program, target/release/distillcw
+```
+
+You need Rust and Node.js; on Linux also the WebKitGTK and ALSA development packages that
+Tauri asks for. The model in `apps/distillcw/models/` is built into the binary.

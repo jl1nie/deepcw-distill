@@ -52,6 +52,8 @@ export interface PickDto {
   /** the station picked up, kept through its QSO */
   picked: { text: string; f: number; ch: number | null; partial: boolean } | null;
   words: PickWord[];
+  /** how sure every character of a call must be for the picker to answer it */
+  theta: number;
   /** demo only: per word, copied right / the caller it was; callers not copied */
   truth: { ok: boolean[]; call: (string | null)[]; missed: OnAir[] } | null;
 }

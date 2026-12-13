@@ -8,7 +8,6 @@
     p: PickDto | null; now: number; working?: [string, number] | null; onfocus: (ch: number) => void;
   } = $props();
 
-  const THETA = 0.9; // the picker answers a call only when every character is this sure
   const age = $derived(p ? Math.max(0, now - p.from) : 0);
   const advice = $derived.by(() => {
     if (!p) return null;
@@ -48,7 +47,7 @@
             <td class="call mono">{w.text}{#if !w.call}?{/if}{#if w.n > 1}<span class="muted small"> ×{w.n}</span>{/if}</td>
             <td class="num mono muted">{w.f.toFixed(0)}</td>
             <td class="num mono muted">{w.level.toFixed(0)}<span class="small"> dB</span></td>
-            <td class="num mono" class:low={w.conf < THETA} title="The least sure character">{Math.round(w.conf * 100)}%</td>
+            <td class="num mono" class:low={w.conf < (p?.theta ?? 0.9)} title="The least sure character">{Math.round(w.conf * 100)}%</td>
             {#if p?.truth}
               <td class="truth mono">
                 {#if ok}<span class="ok">✓</span>{#if !w.call && right}<span class="muted small"> {right}</span>{/if}
