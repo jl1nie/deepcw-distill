@@ -1,0 +1,38 @@
+//! Decode one station in a WAV file with the streaming model (the minimal example of
+//! docs/en/model.md):
+//!
+//!     cargo run --release -p distillcw-core --example decode_wav -- models/model_stream.onnx recording.wav
+
+use distillcw_core::{
+    decoder::{Model, StreamingDecoder},
+    resample::Resampler,
+    wav::WavReader,
+};
+
+fn main() -> Result<(), distillcw_core::decoder::Error> {
+    let args: Vec<String> = std::env::args().collect();
+    let (model_path, wav_path) = (&args[1], &args[2]);
+
+    let model = Model::load(model_path)?; // reads model_path + ".json" too
+    let mut dec = StreamingDecoder::new(model, Some(4.0)); // reset after 4 s with no character
+    dec.events = Some(vec![]); // record each character's time and probability
+
+    let mut wav = WavReader::open(wav_path)?;
+    let mut rs = Resampler::new(wav.sample_rate as f64); // to 3200 Hz
+    loop {
+        let block = wav.read(0.1)?;
+        if block.is_empty() {
+            break;
+        }
+        print!("{}", dec.push(&rs.process(&block))?);
+    }
+    print!("{}", dec.flush()?);
+    println!("\n\n{}", dec.result());
+
+    for e in dec.events.take().unwrap_or_default() {
+        if e.ch != " " {
+            println!("{:>7.2} s  {}  p = {:.2}", e.frame as f64 * 0.03, e.ch, e.prob);
+        }
+    }
+    Ok(())
+}
