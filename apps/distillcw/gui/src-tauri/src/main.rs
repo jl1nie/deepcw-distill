@@ -363,6 +363,8 @@ impl Input {
                 } else {
                     DemoRun { d: Box::new(Demo::new(*seed, "XX9DX", *wpm, *rate, 60, 10, calls, Pitch::pileup())), few: false }
                 };
+                let mut d = d;
+                d.d.op.picker.crowd = picker_rule();
                 Input::Demo { d, speed: *speed, calls_from }
             }
         })
@@ -435,6 +437,7 @@ fn worker(app: &AppHandle, mut e: Engine, input: Input, rx: mpsc::Receiver<Cmd>,
     // operator has its own picker, which knows when we sent)
     let mut ears = Listener::default();
     let mut picker = Picker::new("", Rounds::Gap(1.6));
+    picker.crowd = picker_rule();
     // monitor: a WAV file is heard at 1x (a sound card is already heard by its owner)
     // the demo is heard too: the band plus our own sidetone
     let mut out = if wav.is_some() || demo.is_some() { player::Player::open(output) } else { None };
@@ -608,7 +611,21 @@ fn emit(
     (t, cpu)
 }
 
+/// The picker as measured best (2026-12-13): the earliest of the sure, clear and unambiguous
+/// calls; a call copied twice gets no credit (calling twice is bad manners).
+fn picker_rule() -> distillcw_core::demo::Crowd {
+    let mut c = distillcw_core::demo::Crowd::off();
+    c.reliable_first = true;
+    c.twice_ok = false;
+    c
+}
+
 fn main() {
+    // a word ends once its channel's carrier is off (DISTILLCW_QUIET=0 turns it off)
+    if std::env::var_os("DISTILLCW_QUIET").is_none() {
+        // SAFETY: before any other thread starts
+        unsafe { std::env::set_var("DISTILLCW_QUIET", "1") };
+    }
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(AppState::default())

@@ -63,7 +63,8 @@ class CWBatches(IterableDataset):
     def __init__(self, batch_size: int, durations: list[float], seed: int = 0,
                  real_dir: str | None = None, real_frac: float = 0.0, empty_prob: float = 0.03,
                  pileup_frac: float = 0.0, channel_bp: float = 0.8, channel_err: float = 22.0,
-                 channel_synth: float = 0.0, long_frac: float = 0.0, long_dur: float = 36.0):
+                 channel_synth: float = 0.0, long_frac: float = 0.0, long_dur: float = 36.0,
+                 zerobeat_frac: float = 0.0):
         self.batch_size = batch_size
         self.durations = durations
         self.seed = seed
@@ -73,6 +74,7 @@ class CWBatches(IterableDataset):
         # Fraction of operating-scene clips (pileup.py). They carry a separate teacher input
         # (the wanted station alone), so batches then also hold "teacher_audio".
         self.pileup_frac = pileup_frac
+        self.zerobeat_frac = zerobeat_frac   # of those, DX pileups at zero beat (pileup._make_zerobeat)
         self.channel_err = channel_err   # Hz, tuning error range of the skimmer channel view
         self.channel_bp = channel_bp     # pileup clips: skimmer channel view, else a 500 Hz rig filter
         self.channel_synth = channel_synth   # ordinary clips: share seen through a skimmer channel
@@ -111,7 +113,8 @@ class CWBatches(IterableDataset):
                     skips.append([])
                     continue
                 elif self.pileup_frac and r.random() < self.pileup_frac:
-                    c = pileup.make_scene(r, duration=dur)
+                    zb = self.zerobeat_frac and r.random() < self.zerobeat_frac
+                    c = pileup.make_scene(r, duration=dur, scene="zerobeat" if zb else None)
                     a, ta = c.audio[:n], c.teacher_audio[:n]
                     f0 = next((s.f0 for s in c.stations if s.target), 700.0)
                     if r.random() < self.channel_bp:

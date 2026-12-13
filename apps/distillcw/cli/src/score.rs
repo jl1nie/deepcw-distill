@@ -127,6 +127,22 @@ pub fn report(copied: &[Token], truth: &[Sent], my: &str) {
         }
         d.sort_by(f64::total_cmp);
         let q = |p: f64| d[((d.len() - 1) as f64 * p) as usize];
+        // copied start - true start, for a transmission's first word
+        let mut st: Vec<f64> = vec![];
+        for k in copied.iter().filter(|k| k.ch.is_some()) {
+            let best = truth
+                .iter()
+                .filter(|x| (x.f - k.f).abs() <= 30.0 && x.words.first().is_some_and(|(w, _)| *w == k.text))
+                .map(|x| k.start() - x.t0)
+                .filter(|v| v.abs() <= 8.0)
+                .min_by(|a, b| a.abs().total_cmp(&b.abs()));
+            st.extend(best);
+        }
+        st.sort_by(f64::total_cmp);
+        if !st.is_empty() {
+            let q = |p: f64| st[((st.len() - 1) as f64 * p) as usize];
+            println!("lag (copied start (est.) - true start) of {} first words: min {:.2} p10 {:.2} median {:.2} p90 {:.2} max {:.2}", st.len(), st[0], q(0.1), q(0.5), q(0.9), st[st.len() - 1]);
+        }
         println!("lag (copied end - true end) of {} exact words: min {:.2} p10 {:.2} median {:.2} p90 {:.2} max {:.2}", d.len(), d[0], q(0.1), q(0.5), q(0.9), d[d.len() - 1]);
     }
     println!("{}", all.line("all words"));

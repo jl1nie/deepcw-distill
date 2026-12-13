@@ -66,6 +66,37 @@ impl Channel {
         self.t0 + frame as f64 * 0.03 - self.st.delay
     }
 
+    /// The carrier has stayed off from `t_from` to the latest step, for at least `need` s:
+    /// every 0.1 s step wholly after `t_from` below the midpoint (in dB) between the noise
+    /// floor and the peak just before. False when the signal is not clearly above the floor
+    /// (another station on the channel, or too weak to tell).
+    pub fn quiet_since(&self, t_from: f64, need: f64, min_snr_db: f64, frac: f64) -> bool {
+        let Some(&(t_last, _)) = self.nb_hist.back() else { return false };
+        if t_last - t_from < need {
+            return false;
+        }
+        let db = |p: f64| 10.0 * (p + 1e-12).log10();
+        let mut recent: Vec<f64> = self.nb_hist.iter().filter(|(t, _)| *t >= t_last - 10.0).map(|x| x.1).collect();
+        recent.sort_by(f64::total_cmp);
+        let floor = db(recent[recent.len() / 5]);
+        let peak = db(self.nb_hist.iter().filter(|(t, _)| *t >= t_from - 1.0 && *t <= t_from + 0.1).map(|x| x.1).fold(0.0, f64::max));
+        if peak - floor < min_snr_db {
+            return false;
+        }
+        let thr = floor + frac * (peak - floor);
+        self.nb_hist.iter().filter(|(t, _)| t - 0.1 >= t_from).all(|x| db(x.1) < thr)
+    }
+
+    /// A carrier at least `db_over` dB over the noise floor came on after `t_from`.
+    pub fn on_after(&self, t_from: f64, db_over: f64) -> bool {
+        let Some(&(t_last, _)) = self.nb_hist.back() else { return false };
+        let db = |p: f64| 10.0 * (p + 1e-12).log10();
+        let mut recent: Vec<f64> = self.nb_hist.iter().filter(|(t, _)| *t >= t_last - 10.0).map(|x| x.1).collect();
+        recent.sort_by(f64::total_cmp);
+        let floor = db(recent[recent.len() / 5]);
+        self.nb_hist.iter().filter(|(t, _)| t - 0.1 >= t_from).any(|x| db(x.1) >= floor + db_over)
+    }
+
     /// Strongest carrier level between t0 and t1, dB.
     pub fn level_between(&self, t0: f64, t1: f64) -> f64 {
         let m = self.nb_hist.iter().filter(|(t, _)| *t >= t0 - 0.1 && *t <= t1 + 0.1).map(|x| x.1).fold(0.0, f64::max);

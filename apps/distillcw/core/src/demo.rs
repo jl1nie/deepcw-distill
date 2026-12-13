@@ -596,6 +596,11 @@ impl World {
         self.txs.iter().any(|x| !x.who.is_empty() && x.t0 <= t && t < x.t1 && x.snr >= -12.0)
     }
 
+    /// Someone audible is sending within `hz` of `f`.
+    fn active_near(&self, t: f64, f: f64, hz: f64) -> bool {
+        self.txs.iter().any(|x| !x.who.is_empty() && x.t0 <= t && t < x.t1 && x.snr >= -12.0 && (x.f - f).abs() <= hz)
+    }
+
     /// Stations transmitting at t.
     pub fn on_air(&self, t: f64) -> Vec<&Tx> {
         self.txs.iter().filter(|x| !x.who.is_empty() && x.t0 <= t && t < x.t1).collect()
@@ -764,6 +769,9 @@ pub struct Token {
     pub level: f64,
     /// the engine channel that decoded it (None: the oracle's perfect copy)
     pub ch: Option<u64>,
+    /// closed for lack of characters while its channel's carrier was still on: the decoder may
+    /// have lost the rest of the word (a weak station's call cut short)
+    pub open: bool,
 }
 
 #[derive(Default)]
@@ -774,16 +782,68 @@ struct Assembler {
 
 /// A word ends after this much decoded audio with no character (as qsosim): shorter cuts the
 /// last letter off slow callers (B at 15 wpm follows the previous letter by ~1 s).
-const WORD_GAP: f64 = 1.5;
+const WORD_GAP_DEFAULT: f64 = 1.5;
+
+/// Silence on a channel after which the word being copied is taken as ended (experiment:
+/// DISTILLCW_WORD_GAP overrides it).
+fn env_flag(name: &str) -> bool {
+    std::env::var_os(name).is_some_and(|v| v != "0")
+}
+
+/// Experiment: a word also ends once its channel's carrier has been off for 5 dits (0.3 s at
+/// least), so the last word of an over need not wait `word_gap()` (DISTILLCW_QUIET=1).
+fn quiet_end() -> bool {
+    static G: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *G.get_or_init(|| env_flag("DISTILLCW_QUIET"))
+}
+
+/// Dit length from a word's characters, each dated at its end.
+fn env_f(name: &str, default: f64) -> f64 {
+    std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
+}
+
+fn dit_of(cur: &[(String, f64, f32)]) -> Option<f64> {
+    if cur.len() < 2 {
+        return None;
+    }
+    let rest: f64 = cur[1..].iter().flat_map(|x| x.0.chars()).map(|c| 3.0 + char_units(c)).sum();
+    (rest > 0.0).then(|| (cur[cur.len() - 1].1 - cur[0].1) / rest)
+}
+
+fn word_gap() -> f64 {
+    static G: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *G.get_or_init(|| std::env::var("DISTILLCW_WORD_GAP").ok().and_then(|v| v.parse().ok()).unwrap_or(WORD_GAP_DEFAULT))
+}
 
 /// Words from every channel's character stream: a word ends at a decoded space or after
 /// WORD_GAP of decoded audio with nothing more; its confidence is its least sure character.
+/// Length of a character in dits, the gap after it not included.
+fn char_units(c: char) -> f64 {
+    MORSE.iter().find(|(m, _)| *m == c).map_or(0.0, |(_, code)| code.chars().map(|x| if x == '-' { 4.0 } else { 2.0 }).sum::<f64>() - 1.0)
+}
+
+impl Token {
+    /// When the word began. The decoder dates a character at its end, so `t_first` is the end
+    /// of the first character (0.6 s late on median, 1.2 s p90): take that character off, at
+    /// the speed the rest of the word was sent.
+    pub fn start(&self) -> f64 {
+        let cs: Vec<char> = self.text.chars().collect();
+        if cs.len() < 2 {
+            return self.t_first;
+        }
+        // dits from the end of the first character to the end of the last
+        let rest: f64 = cs[1..].iter().map(|&c| 3.0 + char_units(c)).sum();
+        let dit = (self.t_end - self.t_first) / rest.max(1.0);
+        self.t_first - char_units(cs[0]) * dit
+    }
+}
+
 fn collect_tokens(e: &mut Engine, asm: &mut HashMap<u64, Assembler>, chars: &mut Vec<f64>) -> Vec<Token> {
     let mut out = vec![];
     for ch in e.channels.iter_mut() {
         let ev = ch.dec.events.as_mut().map(std::mem::take).unwrap_or_default();
         let a = asm.entry(ch.id).or_default();
-        let flush = |a: &mut Assembler, out: &mut Vec<Token>| {
+        let flush = |a: &mut Assembler, out: &mut Vec<Token>, open: bool| {
             if a.cur.is_empty() {
                 return;
             }
@@ -791,12 +851,12 @@ fn collect_tokens(e: &mut Engine, asm: &mut HashMap<u64, Assembler>, chars: &mut
             let (t0, t1) = (a.cur[0].1, a.cur[a.cur.len() - 1].1);
             let conf = a.cur.iter().map(|x| x.2).fold(1.0, f32::min);
             a.cur.clear();
-            out.push(Token { text: strip_de(&text, ""), t_first: t0, t_end: t1, conf, f: ch.f, level: ch.level_between(t0, t1), ch: Some(ch.id) });
+            out.push(Token { text: strip_de(&text, ""), t_first: t0, t_end: t1, conf, f: ch.f, level: ch.level_between(t0, t1), ch: Some(ch.id), open });
         };
         for c in ev {
             let t = ch.frame_time(c.frame);
             if c.ch == " " {
-                flush(a, &mut out);
+                flush(a, &mut out, false);
             } else {
                 a.cur.push((c.ch, t, c.prob));
                 a.last_t = t;
@@ -804,8 +864,15 @@ fn collect_tokens(e: &mut Engine, asm: &mut HashMap<u64, Assembler>, chars: &mut
             }
         }
         let horizon = ch.frame_time(ch.dec.frames_out);
-        if !a.cur.is_empty() && horizon - a.last_t > WORD_GAP {
-            flush(a, &mut out);
+        let quiet = quiet_end() && !a.cur.is_empty() && {
+            let dit = dit_of(&a.cur).unwrap_or(0.06).clamp(0.03, 0.12);
+            let need = (env_f("DISTILLCW_QUIET_DITS", 5.0) * dit).max(env_f("DISTILLCW_QUIET_MIN", 0.3));
+            horizon - a.last_t >= need && ch.quiet_since(a.last_t, need, env_f("DISTILLCW_QUIET_SNR", 8.0), env_f("DISTILLCW_QUIET_FRAC", 0.5))
+        };
+        if !a.cur.is_empty() && (horizon - a.last_t > word_gap() || quiet) {
+            // no more characters, but the carrier is still on: the rest may be lost
+            let open = !quiet && ch.on_after(a.last_t + 0.2, 8.0);
+            flush(a, &mut out, open);
         }
     }
     asm.retain(|id, _| e.channels.iter().any(|c| c.id == *id));
@@ -853,7 +920,7 @@ fn pending_tokens(e: &Engine, asm: &HashMap<u64, Assembler>) -> Vec<Token> {
             let text: String = a.cur.iter().map(|x| x.0.as_str()).collect();
             let (t0, t1) = (a.cur[0].1, a.cur[a.cur.len() - 1].1);
             let conf = a.cur.iter().map(|x| x.2).fold(1.0, f32::min);
-            Some(Token { text: strip_de(&text, ""), t_first: t0, t_end: t1, conf, f: ch.f, level: ch.level_between(t0, t1), ch: Some(ch.id) })
+            Some(Token { text: strip_de(&text, ""), t_first: t0, t_end: t1, conf, f: ch.f, level: ch.level_between(t0, t1), ch: Some(ch.id), open: false })
         })
         .collect()
 }
@@ -941,11 +1008,21 @@ pub struct Crowd {
     pub twice: bool,
     /// take a clear call before a crowded one (after an S9+ station)
     pub prefer_clear: bool,
+    /// take the call least likely to need a correction: the earliest of the sure, clear and
+    /// unambiguous ones, else of the unambiguous ones (after an S9+ station). Copied twice is
+    /// no merit: calling twice is bad manners, like a late call (user, 2026-12-13).
+    pub reliable_first: bool,
+    /// a call copied the same twice may be answered though less sure than theta
+    pub twice_ok: bool,
+    /// the surest call first, how early it came only breaks ties (user, 2026-12-13)
+    pub conf_first: bool,
+    /// a call begun this long after the round began is a late call: never taken
+    pub late_after: Option<f64>,
 }
 
 impl Crowd {
     pub fn off() -> Self {
-        Self { hz: 0.0, conf: 0.9, twice: true, prefer_clear: false }
+        Self { hz: 0.0, conf: 0.9, twice: true, prefer_clear: false, reliable_first: false, twice_ok: true, conf_first: false, late_after: None }
     }
 }
 
@@ -964,7 +1041,7 @@ pub enum Advice {
 /// first, else the earliest caller. No list of known calls (the demo's callers come from it).
 pub struct Picker {
     my: String,
-    theta: f32,
+    pub theta: f32,
     strong_db: f64,
     pub rounds: Rounds,
     /// when the current round began
@@ -1103,11 +1180,31 @@ impl Picker {
                 if self.crowded(k) {
                     k.conf >= self.crowd.conf || (self.crowd.twice && *n >= 2)
                 } else {
-                    k.conf >= self.theta || *n >= 2
+                    k.conf >= self.theta || (self.crowd.twice_ok && *n >= 2)
                 }
             })
             .map(|(k, _)| k.clone())
             .collect()
+    }
+
+    /// Another call-like copy close to this one (a character missing, extra or 1-2 off) came
+    /// from the same station's pitch this round: which reading is right is not clear.
+    fn ambiguous(&self, k: &Token) -> bool {
+        self.heard(true).into_iter().any(|j| {
+            j.text != k.text
+                && j.text.len() >= 3
+                && (j.f - k.f).abs() <= 30.0
+                && j.text.chars().any(|c| c.is_ascii_digit())
+                && (j.text.contains(&k.text) || k.text.contains(&j.text) || edit_distance(&j.text, &k.text) <= 2)
+        })
+    }
+
+    fn crowded_at(&self, k: &Token, hz: f64) -> bool {
+        let other = |j: &Token| match (j.ch, k.ch) {
+            (Some(a), Some(b)) => a != b,
+            _ => (j.f - k.f).abs() > 5.0,
+        };
+        self.heard(true).into_iter().any(|j| other(j) && (j.f - k.f).abs() < hz && j.t_first <= k.t_end && j.t_end >= k.t_first)
     }
 
     /// Another signal was copied within `crowd.hz` of this word while it was sent.
@@ -1125,10 +1222,48 @@ impl Picker {
     }
 
     fn choose(&self, calls: &[Token]) -> Option<Token> {
+        let kept: Vec<Token>;
+        let calls = match self.crowd.late_after {
+            Some(l) => {
+                kept = calls.iter().filter(|k| k.start() - self.from <= l).cloned().collect();
+                if std::env::var_os("DISTILLCW_LATE").is_some() {
+                    for k in calls {
+                        eprintln!("LATE? {:.2} {} {:.2} {}", k.start() - self.from, k.text, k.conf, k.start() - self.from > l);
+                    }
+                }
+                &kept[..]
+            }
+            None => calls,
+        };
+        if self.crowd.conf_first {
+            // surest; then one with no similar copy beside it, then clear, then earliest
+            return calls
+                .iter()
+                .max_by(|a, b| {
+                    a.conf
+                        .total_cmp(&b.conf)
+                        .then((!self.ambiguous(a)).cmp(&!self.ambiguous(b)))
+                        .then((!self.crowded_at(a, 60.0)).cmp(&!self.crowded_at(b, 60.0)))
+                        .then(b.t_first.total_cmp(&a.t_first))
+                })
+                .cloned();
+        }
         let mut lv: Vec<f64> = calls.iter().map(|k| k.level).collect();
         lv.sort_by(|a, b| b.total_cmp(a));
         if lv.len() > 1 && lv[0] - lv[1] >= self.strong_db {
             return calls.iter().max_by(|a, b| a.level.total_cmp(&b.level)).cloned();
+        }
+        if self.crowd.reliable_first {
+            let earliest = |v: Vec<&Token>| v.into_iter().min_by(|a, b| a.t_first.total_cmp(&b.t_first).then(b.conf.total_cmp(&a.conf))).cloned();
+            let plain: Vec<&Token> = calls.iter().filter(|k| !self.ambiguous(k)).collect();
+            let sure: Vec<&Token> = plain.iter().copied().filter(|k| !self.crowded_at(k, 60.0) && k.conf >= 0.97).collect();
+            return if !sure.is_empty() {
+                earliest(sure)
+            } else if !plain.is_empty() {
+                earliest(plain)
+            } else {
+                earliest(calls.iter().collect())
+            };
         }
         let clear: Vec<&Token> = calls.iter().filter(|k| !self.crowded(k)).collect();
         let pool: Vec<&Token> = if self.crowd.prefer_clear && !clear.is_empty() { clear } else { calls.iter().collect() };
@@ -1160,6 +1295,28 @@ pub struct Stats {
     pub agn: usize,
     pub partials: usize,
     pub cq: usize,
+    /// picks whose call was wrong (the station had to correct us)
+    pub wrong_picks: usize,
+    /// corrections sent although the call we had sent was right (a reply misread)
+    pub needless: usize,
+    /// corrected QSOs closed at once with "<call> TU <MY>"
+    pub shortcuts: usize,
+}
+
+/// A correction we sent, for analysis.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct Correction {
+    pub t: f64,
+    pub from: String,
+    pub to: String,
+    /// the call we had sent was right
+    pub needless: bool,
+    /// sent because something call-like came with the report (not a call 1-2 off)
+    pub unread: bool,
+    /// truth: the station answering
+    pub who: Option<String>,
+    /// what we heard near its pitch
+    pub heard: String,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -1213,12 +1370,19 @@ pub struct Operator {
     answer_kind: Answer,
     pub sends: Vec<Sent>,
     pub log: Vec<Qso>,
+    pub corrections: Vec<Correction>,
+    /// where the time goes: kind of our over -> (count, seconds from its start to our next over)
+    pub time_by: std::collections::BTreeMap<&'static str, (usize, f64)>,
+    last_over: Option<(&'static str, f64)>,
     since_id: usize,
     id_every: usize,
     /// words on screen not yet ended; read once the caller has stopped (by ear)
     pending: Vec<Token>,
     /// who to pick up: the operator answers what it advises
     pub picker: Picker,
+    /// the station sent its call back with the report and we copied it this sure: log it and
+    /// close with "<call> TU <MY>" at once (None: always send "<call> 5NN" again for its TU)
+    pub shortcut: Option<f32>,
 }
 
 impl Operator {
@@ -1227,7 +1391,7 @@ impl Operator {
             my: my.into(),
             keying: Keying::exact(wpm),
             react: 0.3,
-            latency: 1.0,
+            latency: std::env::var("DISTILLCW_LATENCY").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0),
             stats: Stats::default(),
             state: State::Idle,
             tokens: vec![],
@@ -1244,15 +1408,35 @@ impl Operator {
             answer_kind: Answer::None,
             sends: vec![],
             log: vec![],
+            corrections: vec![],
+            time_by: Default::default(),
+            last_over: None,
             since_id: 0,
             id_every: 4,
             pending: vec![],
             picker: Picker::new(my, Rounds::Tx),
+            shortcut: None,
         }
     }
 
     fn send(&mut self, w: &mut World, text: &str, t: f64) -> f64 {
         let t0 = t + self.react;
+        let kind = if text == "AGN?" {
+            "agn"
+        } else if text.ends_with('?') {
+            "partial"
+        } else if text.contains("5NN") {
+            if self.corrected > 0 { "correct" } else if self.retries > 0 { "repeat" } else { "answer" }
+        } else if text.starts_with("CQ") {
+            "cq"
+        } else {
+            "tu"
+        };
+        if let Some((k, t_prev)) = self.last_over.replace((kind, t0)) {
+            let e = self.time_by.entry(k).or_default();
+            e.0 += 1;
+            e.1 += t0 - t_prev;
+        }
         self.tx_end = w.transmit_own(text, t0, &self.keying);
         self.picker.tx_end(self.tx_end);
         self.sends.push(Sent { t: t0, t1: self.tx_end, text: text.into() });
@@ -1279,7 +1463,13 @@ impl Operator {
             self.tokens.extend(fresh);
             self.last_arrival = t;
         }
-        if w.active(t) {
+        // the over we wait for: in a QSO, the station worked (others calling on do not hold
+        // it up; DISTILLCW_LOCKOVER=1), else anyone
+        let act = match (self.state, self.lock_f) {
+            (State::Exchange, Some(f)) if env_flag("DISTILLCW_LOCKOVER") => w.active_near(t, f, 30.0),
+            _ => w.active(t),
+        };
+        if act {
             self.last_act = t;
         }
         match self.state {
@@ -1329,6 +1519,8 @@ impl Operator {
         // a call fully copied is answered at once (the decoder has already shown the whole word);
         // otherwise wait for the burst to end before a partial call or AGN?
         let call = match &advice {
+            // copied short while the station may still be sending: wait for the burst to end
+            Some(Advice::Call(k)) if k.open && !over && env_flag("DISTILLCW_WAIT_OPEN") => None,
             Some(Advice::Call(k)) => Some(k.clone()),
             _ => None,
         };
@@ -1343,6 +1535,28 @@ impl Operator {
             self.corrected = 0;
             let end = self.send(w, &format!("{} 5NN", pick.text), t);
             (self.answer_kind, self.answering) = w.answer(&pick.text, end);
+            if self.answer_kind == Answer::Correct {
+                self.stats.wrong_picks += 1;
+                if env_flag("DISTILLCW_PICKTRACE") {
+                    let who = self.answering.clone().unwrap_or_default();
+                    let txs: Vec<String> = w
+                        .txs
+                        .iter()
+                        .filter(|x| x.who == who && x.t1 >= listen_from - 15.0)
+                        .map(|x| format!("{:?} {:.2}-{:.2} snr {:.0}", x.text, x.t0 - listen_from, x.t1 - listen_from, x.snr))
+                        .collect();
+                    let near: Vec<String> = w
+                        .txs
+                        .iter()
+                        .filter(|x| !x.who.is_empty() && x.who != who && (x.f - pick.f).abs() <= 60.0 && x.t1 >= listen_from - 0.5 && x.t0 <= t)
+                        .map(|x| format!("{} {:.0}Hz", x.who, x.f - pick.f))
+                        .collect();
+                    eprintln!(
+                        "WRONGPICK {:.1} picked {} ({:.0}%) {:.2}-{:.2} | {} txs [{}] | near [{}]",
+                        t, pick.text, pick.conf * 100.0, pick.start() - listen_from, pick.t_end - listen_from, who, txs.join("; "), near.join(", ")
+                    );
+                }
+            }
             self.state = State::Exchange;
             return;
         }
@@ -1366,41 +1580,116 @@ impl Operator {
         let over = self.burst_over(t);
         let heard: Vec<&Token> =
             self.heard_words(over == Some(true)).into_iter().filter(|k| self.lock_f.is_none_or(|f| (k.f - f).abs() <= 75.0)).collect();
-        // a call 1-2 characters off what we sent is the station sending its call back (it may
-        // also send the right one to confirm); others are tail-enders
-        let near: Vec<&&Token> = heard
+        // our call copied back as sent: it confirms it (a garbled copy of it beside does not
+        // count against that)
+        // ... unless a call 1-2 off it was copied as often and at least as surely ("VK7LE"
+        // three times at 100% beside one "VK7L" at 71%)
+        let near_all: Vec<&&Token> = heard
             .iter()
             .filter(|k| is_call(&k.text, &self.my) && k.text != self.sent && edit_distance(&k.text, &self.sent) <= 2)
             .collect();
-        // the best reading of it: copied most often, then the surest
-        let corr: Option<String> = near
+        let best = |v: &Vec<&&Token>, f: &dyn Fn(&Token) -> bool| -> (usize, f32) {
+            let m: Vec<&&&Token> = v.iter().filter(|k| f(k)).collect();
+            (m.len(), m.iter().map(|k| k.conf).fold(0.0, f32::max))
+        };
+        let all_heard: Vec<&Token> = heard.to_vec();
+        let ex: Vec<&&Token> = all_heard.iter().filter(|k| k.text == self.sent).collect();
+        let (n_ex, c_ex) = best(&ex, &|_| true);
+        let near_best = near_all.iter().map(|k| {
+            let same: Vec<&&&Token> = near_all.iter().filter(|j| j.text == k.text).collect();
+            (same.len(), same.iter().map(|j| j.conf).fold(0.0, f32::max))
+        }).max_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
+        // our call inside a longer copy ("AVK7WWNN" beside "VK7W" when VK7WW sent its call
+        // back): it may be its call with a character more, so ours is not confirmed
+        let extended = heard.iter().any(|k| k.text != self.sent && k.text.contains(self.sent.as_str()) && self.lock_f.is_none_or(|f| (k.f - f).abs() <= 30.0));
+        let exact = !extended && n_ex > 0 && near_best.is_none_or(|(n, c)| n_ex > n || (n_ex == n && c_ex >= c));
+        // a call 1-2 characters off what we sent, copied at least half sure, is the station
+        // sending its call back; others are tail-enders
+        let near: Vec<&&Token> = heard
             .iter()
-            .max_by(|a, b| {
-                let n = |k: &&&Token| near.iter().filter(|j| j.text == k.text).count();
-                n(a).cmp(&n(b)).then(a.conf.total_cmp(&b.conf))
-            })
-            .map(|k| k.text.clone());
+            .filter(|k| is_call(&k.text, &self.my) && k.text != self.sent && k.conf >= 0.5 && edit_distance(&k.text, &self.sent) <= 2)
+            .collect();
+        // the best reading of it: copied most often, then the surest
+        let best: Option<&&Token> = if exact {
+            None
+        } else {
+            near.iter()
+                .max_by(|a, b| {
+                    let n = |k: &&&Token| near.iter().filter(|j| j.text == k.text).count();
+                    n(a).cmp(&n(b)).then(a.conf.total_cmp(&b.conf))
+                })
+                .copied()
+        };
+        let corr: Option<String> = best.map(|k| k.text.clone());
+        let corr_conf = best.map_or(0.0, |k| k.conf);
         // the QSO needs the report ("R" or "TU" alone come before "5NN" in "R 5NN", "TU 5NN";
         // closing on them cuts the caller off), or "TU" alone once it had to correct us
-        let got_exch = heard.iter().any(|k| REPORT.contains(&k.text.as_str()) || (self.corrected > 0 && k.text == "TU"));
-        // something call-like came back with the report, too far off to read as its call
-        // ("JI4LT 5NN" copied "2I4LT 5NN" after we sent JI4R): the station is correcting us
-        let report_end = heard.iter().filter(|k| REPORT.contains(&k.text.as_str())).map(|k| k.t_end).fold(f64::INFINITY, f64::min);
-        let unread = heard.iter().any(|k| {
+        // The report is a formality (user, 2026-12-13): a garbled one ("55ESES", "NN") from the
+        // station worked counts as well (DISTILLCW_LOOSE_REPORT=1)
+        let garbled_report = |w: &str| w.chars().all(|c| "5NESIHT9U".contains(c));
+        let loose = env_flag("DISTILLCW_LOOSE_REPORT");
+        let lock_f = self.lock_f;
+        let is_report = |k: &Token| {
             let w = k.text.as_str();
-            k.text != self.sent
-                && w.len() >= 3
-                && w.chars().any(|c| c.is_ascii_digit())
-                && w.chars().any(|c| c.is_ascii_alphabetic())
-                && !REPORT.contains(&w)
-                && k.t_first <= report_end + 0.3
-        });
-        let corr = corr.or_else(|| (got_exch && unread).then(|| self.sent.clone()));
+            REPORT.contains(&w)
+                || (loose
+                    && lock_f.is_none_or(|f| (k.f - f).abs() <= 30.0)
+                    && w.len() >= 2
+                    && garbled_report(w)
+                    && w.chars().any(|c| "5N9".contains(c)))
+        };
+        let got_exch = heard.iter().any(|k| is_report(k) || (self.corrected > 0 && k.text == "TU"));
+        // a call-like word near ours came back with the report but could not be read (unsure,
+        // or 3 off: "JI4LT 5NN" copied "2I4LT 5NN" after we sent JI4R): send ours again to
+        // hear it once more. A garbled "5NN" ("55ESES") is too far off ours to count.
+        let report_end = heard.iter().filter(|k| is_report(k)).map(|k| k.t_end).fold(f64::INFINITY, f64::min);
+        // Also a fragment before the report that is no garbled "5NN" ("ZL 5DI 5NN" after we sent
+        // ZL6D: ZL6DI was sending its call back).
+        let report_start = heard.iter().filter(|k| is_report(k)).map(|k| k.start()).fold(f64::INFINITY, f64::min);
+        let unread = extended || !exact
+            && heard.iter().any(|k| {
+                let w = k.text.as_str();
+                let on_station = self.lock_f.is_none_or(|f| (k.f - f).abs() <= 30.0);
+                let call_like = w.chars().any(|c| c.is_ascii_digit())
+                    && w.chars().any(|c| c.is_ascii_alphabetic())
+                    && edit_distance(w, &self.sent) <= 3
+                    && k.t_first <= report_end + 0.3;
+                let fragment = w.len() >= 2 && !garbled_report(w) && k.t_end <= report_start + 0.2;
+                k.text != self.sent && !EXCH.contains(&w) && w != "DE" && on_station && (call_like || fragment)
+            });
+        let by_unread = corr.is_none() && got_exch && unread;
+        let heard_t = heard.iter().map(|k| format!("{}({:.0}% {:.0}Hz {:.2}-{:.2})", k.text, k.conf * 100.0, k.f, k.start(), k.t_end)).collect::<Vec<_>>().join(" ");
+        let heard_s = heard.iter().map(|k| format!("{}({:.0}%)", k.text, k.conf * 100.0)).collect::<Vec<_>>().join(" ");
+        let corr = corr.or_else(|| by_unread.then(|| self.sent.clone()));
         if over != Some(true) && !(got_exch && corr.is_none() && t - self.last_arrival >= 0.3) {
             if over.is_none() {
                 self.retry(w, t);
             }
             return;
+        }
+        if let (Some(c), Some(sure)) = (corr.as_ref(), self.shortcut) {
+            // it sent its call back with the report and we read it for sure: log it, close
+            // with "<call> TU <MY>" ("JL1NII 599" -> "JL1NIE 599" -> "JL1NIE TU XX9DX")
+            if !by_unread && got_exch && corr_conf >= sure {
+                self.stats.corrections += 1;
+                self.stats.shortcuts += 1;
+                let ok = self.answering.as_deref() == Some(c.as_str());
+                if let Some(a) = self.answering.clone() {
+                    w.mark_worked(&a);
+                }
+                if ok {
+                    self.stats.qsos += 1;
+                } else {
+                    self.stats.busts += 1;
+                }
+                self.log.push(Qso { t, call: c.clone(), ok, f: self.lock_f.unwrap_or(0.0), answered: self.answering.clone(), sent: self.sent.clone() });
+                self.since_id = 0;
+                let msg = format!("{c} TU {}", self.my);
+                let end = self.send(w, &msg, t);
+                w.call_round(end, None);
+                self.state = State::Calls;
+                return;
+            }
         }
         if let Some(c) = corr {
             // not logged yet: send the call as now copied, until it answers "TU"
@@ -1412,6 +1701,17 @@ impl Operator {
                 return;
             }
             self.stats.corrections += 1;
+            let needless = self.answer_kind == Answer::Ok && self.answering.as_deref() == Some(self.sent.as_str());
+            self.stats.needless += needless as usize;
+            self.corrections.push(Correction {
+                t,
+                from: self.sent.clone(),
+                to: c.clone(),
+                needless,
+                unread: by_unread,
+                who: self.answering.clone(),
+                heard: heard_s,
+            });
             self.corrected += 1;
             self.retries = 0;
             self.sent = c;
@@ -1429,6 +1729,9 @@ impl Operator {
                 self.stats.qsos += 1;
             } else {
                 self.stats.busts += 1;
+            }
+            if !ok && env_flag("DISTILLCW_BUSTTRACE") {
+                eprintln!("BUSTTRACE {t:.1} sent {} answering {:?} kind {:?} heard [{}]", self.sent, self.answering, self.answer_kind, heard_t);
             }
             self.log.push(Qso { t, call: self.sent.clone(), ok, f: self.lock_f.unwrap_or(0.0), answered: self.answering.clone(), sent: self.sent.clone() });
             // "TU"; our call every 3-5 QSOs, and after a correction ("TU <MY>": on to the next)
@@ -1501,7 +1804,7 @@ impl Demo {
         for tx in self.world.txs.iter_mut().filter(|x| !x.who.is_empty()) {
             let words: Vec<&str> = tx.text.split_whitespace().collect();
             while tx.seen < tx.word_ends.len() && tx.word_ends[tx.seen] + 0.3 <= t {
-                toks.push(Token { text: words[tx.seen].into(), t_first: tx.t0, t_end: tx.word_ends[tx.seen], conf: 1.0, f: tx.f, level: tx.snr, ch: None });
+                toks.push(Token { text: words[tx.seen].into(), t_first: tx.t0, t_end: tx.word_ends[tx.seen], conf: 1.0, f: tx.f, level: tx.snr, ch: None, open: false });
                 tx.seen += 1;
             }
         }
@@ -1550,7 +1853,7 @@ impl Demo {
 mod tests {
     #[test]
     fn runon_copy_is_read_into_words() {
-        let tok = |t: &str| super::Token { text: t.into(), t_first: 0.0, t_end: 1.0, conf: 1.0, f: 700.0, level: 0.0, ch: None };
+        let tok = |t: &str| super::Token { text: t.into(), t_first: 0.0, t_end: 1.0, conf: 1.0, f: 700.0, level: 0.0, ch: None, open: false };
         let read = |t: &str| super::split_runon(&tok(t), "XX9DX").into_iter().map(|k| k.text).collect::<Vec<_>>().join(" ");
         assert_eq!(read("5NNTU"), "5NN TU");
         assert_eq!(read("HL3ANF5NN"), "HL3ANF 5NN");

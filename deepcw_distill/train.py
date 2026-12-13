@@ -65,6 +65,9 @@ def parse_args():
     ap.add_argument("--pileup-frac", type=float, default=0.0,
                     help="fraction of operating-scene clips (pileups / QSOs, pileup.py); the teacher hears "
                          "the wanted station alone, the student the whole passband")
+    ap.add_argument("--zerobeat-frac", type=float, default=0.0,
+                    help="share of the operating-scene clips that are DX pileups at zero beat (most callers "
+                         "within ~30 Hz, comparable strengths; inseparable overlaps teach no guess)")
     ap.add_argument("--norm-causal", type=float, default=0.0,
                     help="share of clips whose student features use the streaming (past 6 s) noise reference")
     ap.add_argument("--norm-jitter-p", type=float, default=0.0,
@@ -323,7 +326,8 @@ def main():
     durations = [float(x) for x in a.durations.split(",")]
     loader = DataLoader(CWBatches(a.batch, durations, seed=a.seed + step, real_dir=a.real_dir, real_frac=a.real_frac,
                                   pileup_frac=a.pileup_frac, channel_bp=a.channel_bp, channel_synth=a.channel_synth,
-                                  channel_err=a.channel_err, long_frac=a.long_frac, long_dur=a.long_dur),
+                                  channel_err=a.channel_err, long_frac=a.long_frac, long_dur=a.long_dur,
+                                  zerobeat_frac=a.zerobeat_frac),
                         batch_size=None, num_workers=a.workers, pin_memory=device.type == "cuda",
                         persistent_workers=a.workers > 0, prefetch_factor=4 if a.workers > 0 else None)
     eval_set = fixed_eval_set(a.eval_clips, [float(s) for s in a.eval_snrs.split(",")])
@@ -350,7 +354,7 @@ def main():
         # the same scenes as a skimmer channel: 50 Hz filter, station at 800 Hz, exact tuning
         from .channel import channel_view
         from .synth import _normalise
-        for name in ["dense6", "dense10", "strong", "weak", "empty"]:
+        for name in ["dense6", "dense10", "strong", "weak", "empty", "zb3", "zb10"]:
             mix, alone, refs, clips = pileup_set[name]
             f = [next((s.f0 for s in c.stations if s.target), 700.0) for c in clips]
             view = lambda xs: np.stack([_normalise(channel_view(x, g, 50.0)) for x, g in zip(xs, f)])

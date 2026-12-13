@@ -133,8 +133,64 @@ def _interferer_f(r: np.random.Generator, f_target: float) -> tuple[float, bool]
     return float(f_target + 300), False
 
 
+def _make_zerobeat(r: np.random.Generator, duration: float, target_snr: float | None,
+                   n_callers: int | None) -> PileupClip:
+    """A DX pileup as the DistillCW demo draws it: 2-10 callers at once, most at zero beat
+    (within ~30 Hz of the DX's pitch, user 2026-12-13), the others anywhere in a 1300 Hz band,
+    all starting within a second or two at comparable strengths.
+
+    The student learns from what it can hear: when a station at the wanted one's pitch (< 40 Hz)
+    overlaps it in time at less than 6 dB under it, nobody can tell them apart, so the teacher
+    hears the whole mix as well (and --ctc-gate drops the label unless the teacher still copies
+    it). It is never taught to guess one of two equal signals."""
+    n = int(duration * FS)
+    f_t = float(r.uniform(600, 800))
+    base = float(r.uniform(-6, 20)) if target_snr is None else target_snr
+    k = int(r.integers(2, 11)) if n_callers is None else n_callers
+    # the wanted station is the one the DX can pick out: often a few dB over the rest
+    t_snr = base + float(r.uniform(-3, 12))
+    t_start = float(r.uniform(0.2, 1.5))
+    stations = [Station(_call_text(r, callsign(r)), f_t, t_start, _wpm(r), t_snr, _chan(r), target=True)]
+    for _ in range(k - 1):
+        if r.random() < 0.7:
+            f = f_t + float(np.clip(r.normal(0, 30), -60, 60))
+        else:
+            f = f_t + float(r.choice([-1, 1])) * float(r.uniform(60, 650))
+        f = float(np.clip(f, 150, 1500))
+        start = float(np.clip(t_start + r.uniform(-1.0, 1.5), 0.0, duration - 1.0))
+        stations.append(Station(_call_text(r, callsign(r)), f, start, _wpm(r), base + float(r.uniform(-6, 6)), _chan(r)))
+
+    noise = r.standard_normal(n).astype(np.float32)
+    mix = noise.copy()
+    tgt = noise.copy()
+    label = ""
+    spans = []
+    for st in stations:
+        sig, txt = _render(r, st, n, fit=st.target)
+        mix += sig
+        nz = np.nonzero(sig)[0]
+        spans.append((nz[0], nz[-1]) if len(nz) else (0, -1))
+        if st.target:
+            tgt += sig
+            label = txt
+            st.text = txt
+    (a0, a1), tl = spans[0], stations[0].snr_db
+    masked = any(abs(st.f0 - f_t) < 40 and st.snr_db > tl - 6 and b0 <= a1 and b1 >= a0
+                 for st, (b0, b1) in zip(stations[1:], spans[1:]))
+    if masked:
+        tgt = mix.copy()
+    knee = float(r.uniform(3.0, 8.0))
+    att, dec = float(r.uniform(1.0, 4.0)), float(r.uniform(50.0, 300.0))
+    mix = channel.fast_agc(mix, r, knee, att, dec)
+    tgt = channel.fast_agc(tgt, r, knee, att, dec)
+    skip = [sp for st in stations if st.target for sp in st.kd_skip]
+    return PileupClip(synth._normalise(mix), synth._normalise(tgt), label, t_snr, "zerobeat", stations, skip)
+
+
 def make_scene(r: np.random.Generator, duration: float = 12.0, scene: str | None = None,
                target_snr: float | None = None, n_callers: int | None = None) -> PileupClip:
+    if scene == "zerobeat":
+        return _make_zerobeat(r, duration, target_snr, n_callers)
     n = int(duration * FS)
     scene = scene or str(r.choice(list(SCENES), p=list(SCENES.values())))
     f_t = float(r.uniform(600, 800))
@@ -222,6 +278,8 @@ def fixed_pileup_set(n: int = 48, seed: int = 4321, duration: float = 11.5) -> d
         "strong": dict(scene="strong", n_callers=5),
         "weak": dict(scene="weak", n_callers=3, target_snr=-10.0),
         "empty": dict(scene="empty", n_callers=4, target_snr=5.0),
+        "zb3": dict(scene="zerobeat", n_callers=3, target_snr=5.0),
+        "zb10": dict(scene="zerobeat", n_callers=10, target_snr=5.0),
     }
     out = {}
     for j, (name, kw) in enumerate(specs.items()):

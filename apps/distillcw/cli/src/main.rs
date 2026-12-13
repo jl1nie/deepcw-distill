@@ -41,6 +41,8 @@ fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let mut seed = 0u64;
     let mut score = false;
     let mut crowd = distillcw_core::demo::Crowd::off();
+    let mut shortcut: Option<f32> = None;
+    let mut theta: Option<f32> = None;
     let mut legacy_pitch = false;
     let (mut span, mut on_frac, mut callers): (Option<f64>, Option<f64>, Option<usize>) = (None, None, None);
     // detector / channel settings (default: the engine's)
@@ -58,6 +60,12 @@ fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             "--crowd-conf" => crowd.conf = args.next().ok_or("--crowd-conf needs 0..1")?.parse()?,
             "--crowd-once" => crowd.twice = false,
             "--prefer-clear" => crowd.prefer_clear = true,
+            "--reliable-first" => crowd.reliable_first = true,
+            "--no-twice" => crowd.twice_ok = false,
+            "--conf-first" => crowd.conf_first = true,
+            "--no-late" => crowd.late_after = Some(2.0),
+            "--theta" => theta = Some(args.next().ok_or("--theta needs 0..1")?.parse()?),
+            "--shortcut" => shortcut = Some(args.next().ok_or("--shortcut needs 0..1")?.parse()?),
             "--pitch" => legacy_pitch = args.next().ok_or("--pitch needs real or legacy")? == "legacy",
             "--span" => span = Some(args.next().ok_or("--span needs Hz")?.parse()?),
             "--on-frac" => on_frac = Some(args.next().ok_or("--on-frac needs 0..1")?.parse()?),
@@ -71,7 +79,7 @@ fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             "--wpm" => wpm = args.next().ok_or("--wpm needs a speed")?.parse::<f64>()?,
             "--demo" => demo = Some(args.next().ok_or("--demo needs minutes")?.parse::<f64>()?),
             "-h" | "--help" => {
-                println!("usage: distillcw-cli FILE.wav [--model M_stream.onnx] [--single HZ] [--no-reset]\n       distillcw-cli --demo MINUTES [--few] [--oracle] [--wpm N] [--calls ALLCALL7.TXT] [--rounds tx|gap[:S]] [--seed N]\n       [--score] [--pitch real|legacy] [--span HZ] [--on-frac F] [--callers N]\n       [--crowd HZ] [--crowd-conf C] [--crowd-once] [--prefer-clear]\n       [--thresh DB] [--max-ch N] [--bw HZ] [--close-after S]   (--score: the copy against the truth)\n       (a simulated pileup worked from the skimmer's copy; --few: a few callers, worked in single mode;\n        --rounds: where the picker starts a round of calls: our transmission's end (tx, default) or\n        the first character after S seconds with none on the band (gap, 1.6 s), as a receive-only decoder)");
+                println!("usage: distillcw-cli FILE.wav [--model M_stream.onnx] [--single HZ] [--no-reset]\n       distillcw-cli --demo MINUTES [--few] [--oracle] [--wpm N] [--calls ALLCALL7.TXT] [--rounds tx|gap[:S]] [--seed N]\n       [--score] [--pitch real|legacy] [--span HZ] [--on-frac F] [--callers N]\n       [--crowd HZ] [--crowd-conf C] [--crowd-once] [--prefer-clear] [--reliable-first] [--no-twice] [--conf-first] [--no-late] [--shortcut CONF]\n       [--thresh DB] [--max-ch N] [--bw HZ] [--close-after S]   (--score: the copy against the truth)\n       (a simulated pileup worked from the skimmer's copy; --few: a few callers, worked in single mode;\n        --rounds: where the picker starts a round of calls: our transmission's end (tx, default) or\n        the first character after S seconds with none on the band (gap, 1.6 s), as a receive-only decoder)");
                 return Ok(());
             }
             _ => wav = Some(a),
@@ -93,7 +101,7 @@ fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             None => vec![],
         };
         eprintln!("callsigns: {}", path.as_ref().map(|p| format!("{} from {}", calls.len(), p.display())).unwrap_or("made up".into()));
-        return run_demo(&model, minutes, reset, oracle, wpm, calls, snp, rounds, seed, score, tune, (legacy_pitch, span, on_frac, callers), crowd);
+        return run_demo(&model, minutes, reset, oracle, wpm, calls, snp, rounds, seed, score, tune, (legacy_pitch, span, on_frac, callers), crowd, shortcut, theta);
     }
     let wav = wav.ok_or("no input file (distillcw-cli --help)")?;
     let mut src = WavReader::open(&wav)?;
@@ -127,7 +135,7 @@ fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     Ok(())
 }
 
-fn run_demo(model: &str, minutes: f64, reset: Option<f64>, oracle: bool, wpm: f64, calls: Vec<String>, few: bool, rounds: distillcw_core::demo::Rounds, seed: u64, score: bool, tune: Config, pitch: (bool, Option<f64>, Option<f64>, Option<usize>), crowd: distillcw_core::demo::Crowd) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+fn run_demo(model: &str, minutes: f64, reset: Option<f64>, oracle: bool, wpm: f64, calls: Vec<String>, few: bool, rounds: distillcw_core::demo::Rounds, seed: u64, score: bool, tune: Config, pitch: (bool, Option<f64>, Option<f64>, Option<usize>), crowd: distillcw_core::demo::Crowd, shortcut: Option<f32>, theta: Option<f32>) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     use distillcw_core::demo::Demo;
     use distillcw_core::demo::Pitch;
     let mut p = if pitch.0 { Pitch::legacy() } else if few { Pitch::single() } else { Pitch::pileup() };
@@ -141,6 +149,10 @@ fn run_demo(model: &str, minutes: f64, reset: Option<f64>, oracle: bool, wpm: f6
     let mut d = if few { Demo::new(seed, "XX9DX", wpm, 2.0, 4, max, calls, p) } else { Demo::new(seed, "XX9DX", wpm, 6.0, 60, max, calls, p) };
     d.set_rounds(rounds);
     d.op.picker.crowd = crowd;
+    d.op.shortcut = shortcut;
+    if let Some(th) = theta {
+        d.op.picker.theta = th;
+    }
     if score {
         d.copied = Some(vec![]);
     }
@@ -188,6 +200,25 @@ fn run_demo(model: &str, minutes: f64, reset: Option<f64>, oracle: bool, wpm: f6
     }
     if let Some(c) = &d.copied {
         score::report(c, &truth, "XX9DX");
+    }
+    if std::env::var_os("DISTILLCW_TIME").is_some() {
+        for (k, (n, secs)) in &d.op.time_by {
+            println!("TIME {k} {n} {secs:.1}");
+        }
+    }
+    if std::env::var_os("DISTILLCW_CORR").is_some() {
+        for c in &d.op.corrections {
+            println!(
+                "CORR {} {:<9} -> {:<9} {}{} who {:<9} heard [{}]",
+                mmss(c.t),
+                c.from,
+                c.to,
+                if c.needless { "NEEDLESS " } else { "" },
+                if c.unread { "unread " } else { "" },
+                c.who.as_deref().unwrap_or("-"),
+                c.heard
+            );
+        }
     }
     for q in d.op.log.iter().filter(|q| !q.ok) {
         println!("BUST {} logged {:<10} sent {:<10} answered by {:<10} at {:.0} Hz", mmss(q.t), q.call, q.sent, q.answered.as_deref().unwrap_or("-"), q.f);
