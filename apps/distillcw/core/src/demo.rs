@@ -319,6 +319,8 @@ pub struct Caller {
     phase: f64,
     leave: f64,
     worked: bool,
+    /// we sent its call wrong this QSO: it answers the right call with "TU" alone
+    correcting: bool,
 }
 
 /// A transmission on the air (`who` empty: us).
@@ -399,7 +401,7 @@ impl World {
             let fd = r.uniform(0.05f64.ln(), 1.0f64.ln()).exp();
             Some(Fading::new(r, fd))
         };
-        Caller { call, f, snr, kp, fade, phase: 2.0 * PI * r.random(), leave: t + r.uniform(900.0, 3600.0), worked: false }
+        Caller { call, f, snr, kp, fade, phase: 2.0 * PI * r.random(), leave: t + r.uniform(900.0, 3600.0), worked: false, correcting: false }
     }
 
     pub fn update_pool(&mut self, t: f64) {
@@ -516,13 +518,24 @@ impl World {
     }
 
     /// We sent "<sent> 5NN". Returns what happened and who answered.
+    /// We sent "<sent> 5NN". The station whose call it is sends its report ("TU" alone when
+    /// it had to correct us), now and then with its call to confirm. A station whose call it
+    /// nearly is (1-2 characters off) sends its call back, with or without "DE" and the
+    /// report, as often as it takes (user, 2026-12-13).
     fn answer(&mut self, sent: &str, t_end: f64) -> (Answer, Option<String>) {
         self.update_pool(t_end);
         let delay = self.r.uniform(0.3, 1.0);
-        let replies = ["TU 5NN", "5NN TU", "R 5NN", "5NN", "R TU 5NN", "TU 5NN TU"];
-        let reply = replies[self.r.below(replies.len())];
         if let Some(ci) = self.pool.iter().position(|c| c.call == sent) {
-            self.transmit(ci, reply, t_end + delay);
+            let call = self.pool[ci].call.clone();
+            let reply = if std::mem::take(&mut self.pool[ci].correcting) {
+                "TU".to_string()
+            } else if self.r.random() < 0.15 {
+                if self.r.random() < 0.5 { format!("R {call} 5NN") } else { format!("{call} 5NN TU") }
+            } else {
+                let replies = ["TU 5NN", "5NN TU", "R 5NN", "5NN", "R TU 5NN", "TU 5NN TU"];
+                replies[self.r.below(replies.len())].to_string()
+            };
+            self.transmit(ci, &reply, t_end + delay);
             if self.pool.len() > 1 && self.r.random() < 0.3 {
                 // a tail-ender
                 let i = loop {
@@ -542,14 +555,20 @@ impl World {
             .pool
             .iter()
             .enumerate()
-            .filter(|(_, c)| recent.contains(c.call.as_str()))
+            .filter(|(_, c)| c.correcting || recent.contains(c.call.as_str()))
             .map(|(i, c)| (edit_distance(&c.call, sent), i))
             .min();
         if let Some((d, ci)) = near {
             if d <= 2 {
-                // our call for it was 1-2 characters off: "DE <its call> 599"
+                // our call for it was 1-2 characters off: it sends its call back
                 let call = self.pool[ci].call.clone();
-                self.transmit(ci, &format!("DE {call} 599"), t_end + delay);
+                self.pool[ci].correcting = true;
+                let u = self.r.random();
+                let mut text = if u < 0.5 { call.clone() } else if u < 0.8 { format!("{call} {call}") } else { format!("DE {call}") };
+                if self.r.random() < 0.5 {
+                    text.push_str(" 5NN");
+                }
+                self.transmit(ci, &text, t_end + delay);
                 return (Answer::Correct, Some(call));
             }
         }
@@ -1173,7 +1192,6 @@ pub enum State {
 pub struct Operator {
     pub my: String,
     pub keying: Keying,
-    theta: f32,
     react: f64,
     pub latency: f64,
     pub stats: Stats,
@@ -1188,6 +1206,8 @@ pub struct Operator {
     /// the engine channel of the station we answer (what the GUI focuses)
     pub lock_ch: Option<u64>,
     retries: usize,
+    /// corrected calls sent this QSO
+    corrected: usize,
     answering: Option<String>,
 
     answer_kind: Answer,
@@ -1206,7 +1226,6 @@ impl Operator {
         Self {
             my: my.into(),
             keying: Keying::exact(wpm),
-            theta: 0.9,
             react: 0.3,
             latency: 1.0,
             stats: Stats::default(),
@@ -1220,6 +1239,7 @@ impl Operator {
             lock_f: None,
             lock_ch: None,
             retries: 0,
+            corrected: 0,
             answering: None,
             answer_kind: Answer::None,
             sends: vec![],
@@ -1320,6 +1340,7 @@ impl Operator {
             self.lock_f = Some(pick.f);
             self.lock_ch = pick.ch;
             self.retries = 0;
+            self.corrected = 0;
             let end = self.send(w, &format!("{} 5NN", pick.text), t);
             (self.answer_kind, self.answering) = w.answer(&pick.text, end);
             self.state = State::Exchange;
@@ -1345,42 +1366,58 @@ impl Operator {
         let over = self.burst_over(t);
         let heard: Vec<&Token> =
             self.heard_words(over == Some(true)).into_iter().filter(|k| self.lock_f.is_none_or(|f| (k.f - f).abs() <= 75.0)).collect();
-        // the caller sends its call again (twice) when ours for it was 1-2 characters off
+        // a call 1-2 characters off what we sent is the station sending its call back (it may
+        // also send the right one to confirm); others are tail-enders
         let near: Vec<&&Token> = heard
             .iter()
             .filter(|k| is_call(&k.text, &self.my) && k.text != self.sent && edit_distance(&k.text, &self.sent) <= 2)
             .collect();
+        // the best reading of it: copied most often, then the surest
         let corr: Option<String> = near
             .iter()
-            .find(|k| k.conf >= self.theta || near.iter().filter(|j| j.text == k.text).count() >= 2)
+            .max_by(|a, b| {
+                let n = |k: &&&Token| near.iter().filter(|j| j.text == k.text).count();
+                n(a).cmp(&n(b)).then(a.conf.total_cmp(&b.conf))
+            })
             .map(|k| k.text.clone());
-        // the QSO needs the report: "R" or "TU" alone is not it (they come before "5NN" in
-        // "R 5NN", "TU 5NN"; closing on them cuts the caller off before the report)
-        let got_exch = heard.iter().any(|k| REPORT.contains(&k.text.as_str()));
-        if over != Some(true) && !(got_exch && t - self.last_arrival >= 0.3) {
+        // the QSO needs the report ("R" or "TU" alone come before "5NN" in "R 5NN", "TU 5NN";
+        // closing on them cuts the caller off), or "TU" alone once it had to correct us
+        let got_exch = heard.iter().any(|k| REPORT.contains(&k.text.as_str()) || (self.corrected > 0 && k.text == "TU"));
+        // something call-like came back with the report, too far off to read as its call
+        // ("JI4LT 5NN" copied "2I4LT 5NN" after we sent JI4R): the station is correcting us
+        let report_end = heard.iter().filter(|k| REPORT.contains(&k.text.as_str())).map(|k| k.t_end).fold(f64::INFINITY, f64::min);
+        let unread = heard.iter().any(|k| {
+            let w = k.text.as_str();
+            k.text != self.sent
+                && w.len() >= 3
+                && w.chars().any(|c| c.is_ascii_digit())
+                && w.chars().any(|c| c.is_ascii_alphabetic())
+                && !REPORT.contains(&w)
+                && k.t_first <= report_end + 0.3
+        });
+        let corr = corr.or_else(|| (got_exch && unread).then(|| self.sent.clone()));
+        if over != Some(true) && !(got_exch && corr.is_none() && t - self.last_arrival >= 0.3) {
             if over.is_none() {
                 self.retry(w, t);
             }
             return;
         }
         if let Some(c) = corr {
-            // it gave its call right ("DE JH1MXV 599"): log that and close with
-            // "JH1MXV TU DE <MY>"
+            // not logged yet: send the call as now copied, until it answers "TU"
+            if self.corrected >= 3 {
+                self.stats.agn += 1;
+                let end = self.send(w, "AGN?", t);
+                w.call_round(end, None);
+                self.state = State::Calls;
+                return;
+            }
             self.stats.corrections += 1;
-            let ok = self.answering.as_deref() == Some(c.as_str());
-            if let Some(a) = self.answering.clone() {
-                w.mark_worked(&a);
-            }
-            if ok {
-                self.stats.qsos += 1;
-            } else {
-                self.stats.busts += 1;
-            }
-            self.log.push(Qso { t, call: c.clone(), ok, f: self.lock_f.unwrap_or(0.0), answered: self.answering.clone(), sent: self.sent.clone() });
-            self.since_id = 0;
-            let end = self.send(w, &format!("{c} TU DE {}", self.my), t);
-            w.call_round(end, None);
-            self.state = State::Calls;
+            self.corrected += 1;
+            self.retries = 0;
+            self.sent = c;
+            let msg = format!("{} 5NN", self.sent);
+            let end = self.send(w, &msg, t);
+            (self.answer_kind, self.answering) = w.answer(&self.sent.clone(), end);
             return;
         }
         if got_exch {
@@ -1394,8 +1431,9 @@ impl Operator {
                 self.stats.busts += 1;
             }
             self.log.push(Qso { t, call: self.sent.clone(), ok, f: self.lock_f.unwrap_or(0.0), answered: self.answering.clone(), sent: self.sent.clone() });
+            // "TU"; our call every 3-5 QSOs, and after a correction ("TU <MY>": on to the next)
             self.since_id += 1;
-            let msg = if self.since_id >= self.id_every {
+            let msg = if self.corrected > 0 || self.since_id >= self.id_every {
                 self.since_id = 0;
                 self.id_every = 3 + (t * 7.0) as usize % 3; // 3-5, varied without another RNG
                 format!("TU {}", self.my)

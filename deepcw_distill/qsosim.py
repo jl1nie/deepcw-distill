@@ -50,6 +50,7 @@ DT = 0.1                      # simulation step, s
 RESET_AFTER: float | None = 4.0   # streaming decoders: reset after this long with no character
 STEP = int(DT * FS)
 EXCH = {"5NN", "599", "TU", "R", "QSL", "73", "RR"}
+REPORT = {"5NN", "599"}   # the part of the exchange a QSO needs
 # a complete call: 1-3 character prefix with a letter, area digit, 1-4 letter suffix, optional /x.
 # A copy missing its prefix ("2XZ") is a fragment, not a call.
 CALL_RE = re.compile(r"^(?=[A-Z0-9]{0,2}[A-Z])[A-Z0-9]{1,3}\d[A-Z]{1,4}(/[A-Z0-9]{1,3})?$")
@@ -87,6 +88,7 @@ class Caller:
     gain: np.ndarray | None = None   # complex, 50 Hz, from `arrive`
     phase: float = 0.0
     worked: bool = False
+    correcting: bool = False         # we sent its call wrong: it answers the right one with "TU"
 
 
 @dataclass
@@ -230,25 +232,36 @@ class World:
             self.last_cycle.append((t_end + delay, c.call))
 
     def answer(self, sent: str, t_end: float) -> tuple[str, Caller | None]:
-        """We sent '<sent> 5NN'. Returns (what happened, station that answered)."""
+        """We sent '<sent> 5NN'. Returns (what happened, station that answered). The station
+        whose call it is sends its report ("TU" alone when it had to correct us), now and then
+        with its call to confirm. A station whose call it nearly is (1-2 characters off) sends
+        its call back, with or without "DE" and the report, as often as it takes (user,
+        2026-12-13)."""
         r = self.r
         self.update_pool(t_end)
         exact = [c for c in self.pool if c.call == sent]
         delay = float(r.uniform(0.3, 1.0))
-        reply = str(r.choice(["TU 5NN", "5NN TU", "R 5NN", "5NN", "R TU 5NN", "TU 5NN TU"]))
         if exact:
             c = exact[0]
+            if c.correcting:
+                c.correcting, reply = False, "TU"
+            elif r.random() < 0.15:
+                reply = f"R {c.call} 5NN" if r.random() < 0.5 else f"{c.call} 5NN TU"
+            else:
+                reply = str(r.choice(["TU 5NN", "5NN TU", "R 5NN", "5NN", "R TU 5NN", "TU 5NN TU"]))
             self.transmit(c, reply, t_end + delay)
             self._tailenders(t_end, c)
             return "ok", c
         recent = {call for _, call in self.last_cycle}
-        near = sorted((edit_distance(c.call, sent), c.call, c) for c in self.pool if c.call in recent)
+        near = sorted((edit_distance(c.call, sent), c.call, c) for c in self.pool if c.correcting or c.call in recent)
         if near and near[0][0] <= 2:
             c = near[0][2]
-            if r.random() < 0.2:      # answers anyway: a busted QSO if we log it
-                self.transmit(c, reply, t_end + delay)
-                return "bust", c
-            self.transmit(c, f"{c.call} {c.call}", t_end + delay)   # resends its call
+            c.correcting = True
+            u = r.random()
+            text = c.call if u < 0.5 else f"{c.call} {c.call}" if u < 0.8 else f"DE {c.call}"
+            if r.random() < 0.5:
+                text += " 5NN"
+            self.transmit(c, text, t_end + delay)   # sends its call back
             return "correct", c
         # nobody: a few callers go again
         for _ in range(int(r.integers(1, 4))):
@@ -672,6 +685,7 @@ class Operator:
         self.sent = ""
         self.lock_f: float | None = None
         self.retries = 0
+        self.corrected = 0                  # corrected calls sent this QSO
         self.fails = 0
         self.answering: Caller | None = None
         self.answer_kind = ""
@@ -759,6 +773,7 @@ class Operator:
             self.sent = pick.text
             self.lock_f = pick.f
             self.retries = 0
+            self.corrected = 0
             end = self.send(f"{pick.text} 5NN", t)
             self.answer_kind, self.answering = self.w.answer(pick.text, end)
             self.state = "exchange"
@@ -804,19 +819,40 @@ class Operator:
         over = self._burst_over(t)
         heard = self._heard(over is True)
         words = [k.text for k in heard]
-        # a call close to what we sent is the station correcting us; others are tail-enders
-        corr = [k for k in heard if is_call(k.text, self.my) and k.text != self.sent
-                and edit_distance(k.text, self.sent) <= 2 and (not self.selective or k.conf >= self.theta)]
-        # a human reading a garbled transcript still spots "5NN" inside a run of characters
-        got_exch = any(w in EXCH for w in words) or (
+        # a call 1-2 characters off what we sent is the station sending its call back (it may
+        # also send the right one to confirm); others are tail-enders. Take the best reading:
+        # copied most often, then the surest.
+        near = [k for k in heard if is_call(k.text, self.my) and k.text != self.sent
+                and edit_distance(k.text, self.sent) <= 2]
+        corr = max(near, key=lambda k: (sum(j.text == k.text for j in near), k.conf)).text if near else None
+        # the QSO needs the report, or "TU" alone once it had to correct us; a human reading a
+        # garbled transcript still spots "5NN" inside a run of characters
+        got_exch = any(w in REPORT or (self.corrected and w == "TU") for w in words) or (
             not self.selective and any(("5NN" in w or "599" in w) for w in words))
-        if not over and not (got_exch and t - self.last_arrival >= 0.3):
+        # something call-like came back with the report, too far off to read as its call
+        # ("JI4LT 5NN" copied "2I4LT 5NN" after we sent JI4R): it is correcting us
+        rep_end = min((k.t_end for k in heard if k.text in REPORT), default=float("inf"))
+        unread = any(k.text != self.sent and len(k.text) >= 3 and any(c.isdigit() for c in k.text)
+                     and any(c.isalpha() for c in k.text) and k.text not in REPORT
+                     and k.t_first <= rep_end + 0.3 for k in heard)
+        if corr is None and got_exch and unread:
+            corr = self.sent
+        if not over and not (got_exch and corr is None and t - self.last_arrival >= 0.3):
             if over is None:                  # nobody answered within 2 s
                 self._retry(t)
             return
         if corr:
+            # not logged yet: send the call as now copied, until it answers "TU"
+            if self.corrected >= 3:
+                self.stats.agn += 1
+                end = self.send("AGN?", t)
+                self.w.call_round(end)
+                self.state = "calls"
+                return
             self.stats.corrections += 1
-            self.sent = corr[0].text
+            self.corrected += 1
+            self.retries = 0
+            self.sent = corr
             end = self.send(f"{self.sent} 5NN", t)
             self.answer_kind, self.answering = self.w.answer(self.sent, end)
             return
@@ -829,9 +865,9 @@ class Operator:
             else:
                 self.stats.busts += 1
             self.stats.log.append((round(t, 1), self.sent, ok))
-            # "TU"; our call every 3-5 QSOs
+            # "TU"; our call every 3-5 QSOs, and after a correction ("TU <MY>": on to the next)
             self.since_id += 1
-            if self.since_id >= self.id_every:
+            if self.corrected or self.since_id >= self.id_every:
                 self.since_id, self.id_every = 0, int(self.w.r.integers(3, 6))
                 end = self.send(f"TU {self.my}", t)
             else:
