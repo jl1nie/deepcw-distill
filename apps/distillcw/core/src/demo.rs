@@ -778,6 +778,8 @@ pub struct Token {
 struct Assembler {
     cur: Vec<(String, f64, f32)>,
     last_t: f64,
+    /// the last word given out, if it was no call (see DISTILLCW_JOIN)
+    prev: Option<Token>,
 }
 
 /// A word ends after this much decoded audio with no character (as qsosim): shorter cuts the
@@ -851,7 +853,22 @@ fn collect_tokens(e: &mut Engine, asm: &mut HashMap<u64, Assembler>, chars: &mut
             let (t0, t1) = (a.cur[0].1, a.cur[a.cur.len() - 1].1);
             let conf = a.cur.iter().map(|x| x.2).fold(1.0, f32::min);
             a.cur.clear();
-            out.push(Token { text: strip_de(&text, ""), t_first: t0, t_end: t1, conf, f: ch.f, level: ch.level_between(t0, t1), ch: Some(ch.id), open });
+            let k = Token { text: strip_de(&text, ""), t_first: t0, t_end: t1, conf, f: ch.f, level: ch.level_between(t0, t1), ch: Some(ch.id), open };
+            // a call the decoder split in two ("JN 0K", "EA 1WYU": a space put in a letter
+            // gap): two words, neither a call, that make one when joined (DISTILLCW_JOIN=1; no gain
+            // in the Single demo, 60 seeds, 2026-12-13)
+            let joined = a.prev.take().filter(|p| {
+                env_flag("DISTILLCW_JOIN")
+                    && !is_call(&k.text, "")
+                    && !EXCH.contains(&p.text.as_str())
+                    && k.t_first - p.t_end < 2.0
+                    && is_call(&format!("{}{}", p.text, k.text), "")
+            });
+            if let Some(p) = joined {
+                out.push(Token { text: format!("{}{}", p.text, k.text), t_first: p.t_first, conf: p.conf.min(k.conf), level: p.level.max(k.level), ..k.clone() });
+            }
+            a.prev = (!is_call(&k.text, "")).then(|| k.clone());
+            out.push(k);
         };
         for c in ev {
             let t = ch.frame_time(c.frame);
@@ -872,6 +889,11 @@ fn collect_tokens(e: &mut Engine, asm: &mut HashMap<u64, Assembler>, chars: &mut
         if !a.cur.is_empty() && (horizon - a.last_t > word_gap() || quiet) {
             // no more characters, but the carrier is still on: the rest may be lost
             let open = !quiet && ch.on_after(a.last_t + 0.2, 8.0);
+            if env_flag("DISTILLCW_FLUSHTRACE") {
+                let text: String = a.cur.iter().map(|x| x.0.as_str()).collect();
+                let now = ch.nb_hist.back().map_or(0.0, |x| x.0);
+                eprintln!("FLUSH {now:.2} {text} f {:.0} last_t {:.2} horizon {:.2} quiet {quiet} open {open}", ch.f, a.last_t, horizon);
+            }
             flush(a, &mut out, open);
         }
     }
@@ -1055,15 +1077,25 @@ pub struct Picker {
     /// the last call advised (see `PickView::picked`)
     held: Option<PickAdvice>,
     pub crowd: Crowd,
+    /// call-like words of the previous round (a station that called then and calls again)
+    prev: Vec<Token>,
 }
 
 impl Picker {
+    /// Confidence a call needs, as measured best (2026-12-13, 30-60 seeds): 0.7 in a pileup
+    /// worked by the skimmer, 0.5 with the single decoder (a wrong pick costs one correction,
+    /// about as long as the AGN? it saves; the call-back catches it).
+    pub const THETA_PILEUP: f32 = 0.7;
+    pub const THETA_SINGLE: f32 = 0.5;
+
     pub fn new(my: &str, rounds: Rounds) -> Self {
-        Self { my: my.into(), theta: 0.9, strong_db: 15.0, rounds, from: 0.0, n_rounds: 0, words: vec![], pending: vec![], last_char: -1e9, held: None, crowd: Crowd::off() }
+        Self { my: my.into(), theta: 0.9, strong_db: 15.0, rounds, from: 0.0, n_rounds: 0, words: vec![], pending: vec![], last_char: -1e9, held: None, crowd: Crowd::off(), prev: vec![] }
     }
 
     fn begin(&mut self, t: f64) {
         self.from = t;
+        let my = self.my.clone();
+        self.prev = self.words.iter().filter(|k| k.t_end < t - 0.2 && is_call(&k.text, &my)).cloned().collect();
         self.words.retain(|k| k.t_end >= t - 0.2);
         self.n_rounds += 1;
     }
@@ -1180,11 +1212,19 @@ impl Picker {
                 if self.crowded(k) {
                     k.conf >= self.crowd.conf || (self.crowd.twice && *n >= 2)
                 } else {
-                    k.conf >= self.theta || (self.crowd.twice_ok && *n >= 2)
+                    k.conf >= self.theta || (self.crowd.twice_ok && *n >= 2) || self.again(k)
                 }
             })
             .map(|(k, _)| k.clone())
             .collect()
+    }
+
+    /// DISTILLCW_XROUND=C: the same call was copied, at C or surer both times, from the same
+    /// pitch in the previous round too (it called, we sent AGN?, it called again): two
+    /// independent copies that agree.
+    fn again(&self, k: &Token) -> bool {
+        let c = env_f("DISTILLCW_XROUND", 2.0) as f32;
+        k.conf >= c && self.prev.iter().any(|j| j.text == k.text && j.conf >= c && (j.f - k.f).abs() <= 20.0)
     }
 
     /// Another call-like copy close to this one (a character missing, extra or 1-2 off) came
@@ -1516,6 +1556,14 @@ impl Operator {
         let advice = self.picker.advice(over).filter(|a| match a {
             Advice::Call(k) | Advice::Partial(k) => k.t_end >= listen_from - 0.2,
         });
+        // the call's last word was cut off while its carrier was still on (the decoder gave up
+        // on the rest: "JA9Q" of JA9QY): once the burst is over, ask for it as a partial call
+        let advice = match advice {
+            Some(Advice::Call(k)) if k.open && env_flag("DISTILLCW_OPEN_PARTIAL") => {
+                if over { Some(Advice::Partial(k)) } else { None }
+            }
+            a => a,
+        };
         // a call fully copied is answered at once (the decoder has already shown the whole word);
         // otherwise wait for the burst to end before a partial call or AGN?
         let call = match &advice {
@@ -1571,6 +1619,16 @@ impl Operator {
             w.call_round(end, Some(&frag));
         } else {
             self.stats.agn += 1;
+            if env_flag("DISTILLCW_AGNTRACE") {
+                let heard: Vec<String> = self.heard_words(over).iter().map(|k| format!("{}({:.0}%,{:.0}Hz)", k.text, k.conf * 100.0, k.f)).collect();
+                let truth: Vec<String> = w
+                    .txs
+                    .iter()
+                    .filter(|x| !x.who.is_empty() && x.t1 >= listen_from && x.t0 <= t)
+                    .map(|x| format!("{:?} {:.0}Hz snr {:.0} {:.1}-{:.1}", x.text, x.f, x.snr, x.t0 - listen_from, x.t1 - listen_from))
+                    .collect();
+                eprintln!("AGNTRACE {t:.1} heard [{}] | truth [{}]", heard.join(" "), truth.join("; "));
+            }
             let end = self.send(w, "AGN?", t);
             w.call_round(end, None);
         }
@@ -1638,7 +1696,15 @@ impl Operator {
                     && garbled_report(w)
                     && w.chars().any(|c| "5N9".contains(c)))
         };
-        let got_exch = heard.iter().any(|k| is_report(k) || (self.corrected > 0 && k.text == "TU"));
+        // once it had to correct us, a station sent its call right answers "TU" alone: a report
+        // then comes with its call sent back again, the call perhaps lost ("JK1JH 5NN" copied
+        // "H 5NN" after we sent JU1JH), so it confirms nothing (DISTILLCW_TU_AFTER_CORR=0: off)
+        let tu_only = self.corrected > 0 && std::env::var("DISTILLCW_TU_AFTER_CORR").map_or(true, |v| v != "0");
+        let got_exch = if tu_only {
+            heard.iter().any(|k| k.text == "TU") && !heard.iter().any(|k| is_report(k))
+        } else {
+            heard.iter().any(|k| is_report(k) || (self.corrected > 0 && k.text == "TU"))
+        };
         // a call-like word near ours came back with the report but could not be read (unsure,
         // or 3 off: "JI4LT 5NN" copied "2I4LT 5NN" after we sent JI4R): send ours again to
         // hear it once more. A garbled "5NN" ("55ESES") is too far off ours to count.
@@ -1758,6 +1824,16 @@ impl Operator {
             (self.answer_kind, self.answering) = w.answer(&self.sent.clone(), end);
         } else {
             self.stats.agn += 1;
+            if env_flag("DISTILLCW_AGNTRACE") {
+                let heard: Vec<String> = self.heard_words(true).iter().map(|k| format!("{}({:.0}%,{:.0}Hz)", k.text, k.conf * 100.0, k.f)).collect();
+                let truth: Vec<String> = w
+                    .txs
+                    .iter()
+                    .filter(|x| !x.who.is_empty() && x.t1 >= self.listen_from && x.t0 <= t)
+                    .map(|x| format!("{:?} {:.0}Hz snr {:.0} {:.1}-{:.1}", x.text, x.f, x.snr, x.t0 - self.listen_from, x.t1 - self.listen_from))
+                    .collect();
+                eprintln!("AGNRETRY {t:.1} sent {} heard [{}] | truth [{}]", self.sent, heard.join(" "), truth.join("; "));
+            }
             let end = self.send(w, "AGN?", t);
             w.call_round(end, None);
             self.state = State::Calls;
@@ -1801,10 +1877,26 @@ impl Demo {
         self.op.latency = 0.3;
         let t = self.t;
         let mut toks = vec![];
-        for tx in self.world.txs.iter_mut().filter(|x| !x.who.is_empty()) {
+        // DISTILLCW_ORACLE_MASK="HZ,DB": a word is lost when another station overlaps it in time
+        // within HZ of its pitch and no more than DB under it (no ear can tell them apart:
+        // not even by the beat note)
+        let mask: Option<(f64, f64)> = std::env::var("DISTILLCW_ORACLE_MASK").ok().and_then(|v| {
+            let (a, b) = v.split_once(',')?;
+            Some((a.trim().parse().ok()?, b.trim().parse().ok()?))
+        });
+        let others: Vec<(usize, f64, f64, f64, f64)> =
+            self.world.txs.iter().enumerate().filter(|(_, x)| !x.who.is_empty()).map(|(i, x)| (i, x.t0, x.t1, x.f, x.snr)).collect();
+        for (i, tx) in self.world.txs.iter_mut().enumerate().filter(|(_, x)| !x.who.is_empty()) {
             let words: Vec<&str> = tx.text.split_whitespace().collect();
             while tx.seen < tx.word_ends.len() && tx.word_ends[tx.seen] + 0.3 <= t {
-                toks.push(Token { text: words[tx.seen].into(), t_first: tx.t0, t_end: tx.word_ends[tx.seen], conf: 1.0, f: tx.f, level: tx.snr, ch: None, open: false });
+                let w0 = if tx.seen == 0 { tx.t0 } else { tx.word_ends[tx.seen - 1] };
+                let w1 = tx.word_ends[tx.seen];
+                let lost = mask.is_some_and(|(hz, db)| {
+                    others.iter().any(|&(j, a, b, f, snr)| j != i && a < w1 && b > w0 && (f - tx.f).abs() < hz && snr > tx.snr - db)
+                });
+                if !lost {
+                    toks.push(Token { text: words[tx.seen].into(), t_first: tx.t0, t_end: w1, conf: 1.0, f: tx.f, level: tx.snr, ch: None, open: false });
+                }
                 tx.seen += 1;
             }
         }

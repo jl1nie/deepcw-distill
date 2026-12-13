@@ -134,14 +134,20 @@ def _interferer_f(r: np.random.Generator, f_target: float) -> tuple[float, bool]
     return float(f_target + 300), False
 
 
+# Two stations nobody can tell apart, not even by their beat note (user 2026-12-13): under
+# 10 Hz apart (one beat is longer than a dit at 25 wpm) and the other no more than 3 dB weaker.
+MASK_HZ = 10.0
+MASK_DB = 3.0
+
+
 def _make_zerobeat(r: np.random.Generator, duration: float, target_snr: float | None,
                    n_callers: int | None) -> PileupClip:
     """A DX pileup as the DistillCW demo draws it: 2-10 callers at once, most at zero beat
     (within ~30 Hz of the DX's pitch, user 2026-12-13), the others anywhere in a 1300 Hz band,
     all starting within a second or two at comparable strengths.
 
-    The student learns from what it can hear: when a station at the wanted one's pitch (< 40 Hz)
-    overlaps it in time at less than 6 dB under it, nobody can tell them apart, so the teacher
+    The student learns from what it can hear: when a station at the wanted one's pitch (< MASK_HZ)
+    overlaps it in time at less than MASK_DB under it, nobody can tell them apart, so the teacher
     hears the whole mix as well (and --ctc-gate drops the label unless the teacher still copies
     it). It is never taught to guess one of two equal signals."""
     n = int(duration * FS)
@@ -176,7 +182,7 @@ def _make_zerobeat(r: np.random.Generator, duration: float, target_snr: float | 
             label = txt
             st.text = txt
     (a0, a1), tl = spans[0], stations[0].snr_db
-    masked = any(abs(st.f0 - f_t) < 40 and st.snr_db > tl - 6 and b0 <= a1 and b1 >= a0
+    masked = any(abs(st.f0 - f_t) < MASK_HZ and st.snr_db > tl - MASK_DB and b0 <= a1 and b1 >= a0
                  for st, (b0, b1) in zip(stations[1:], spans[1:]))
     if masked:
         tgt = mix.copy()

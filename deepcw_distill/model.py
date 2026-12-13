@@ -79,6 +79,9 @@ PRESETS: dict[str, dict] = {
     "st96": dict(d_model=96, num_layers=6, num_heads=4, frontend_channels=(16, 32, 48), conv_kernel=15,
                  causal=True, frontend_norm="batch", pos="rope", chunk=16, left_chunks=10),
     # st96 whose top layer also sees the next chunk: +0.48 s latency (about 1 s in all)
+    # wider and shallower: about the same weights, 17% less streaming state (ESP32's SRAM)
+    "st120la": dict(d_model=120, num_layers=4, num_heads=4, frontend_channels=(16, 32, 48), conv_kernel=15,
+                    causal=True, frontend_norm="batch", pos="rope", chunk=16, left_chunks=10, lookahead_chunks=1),
     "st96la": dict(d_model=96, num_layers=6, num_heads=4, frontend_channels=(16, 32, 48), conv_kernel=15,
                    causal=True, frontend_norm="batch", pos="rope", chunk=16, left_chunks=10, lookahead_chunks=1),
 }

@@ -365,6 +365,7 @@ impl Input {
                 };
                 let mut d = d;
                 d.d.op.picker.crowd = picker_rule();
+                d.d.op.picker.theta = if *few { Picker::THETA_SINGLE } else { Picker::THETA_PILEUP };
                 Input::Demo { d, speed: *speed, calls_from }
             }
         })
@@ -531,6 +532,7 @@ fn worker(app: &AppHandle, mut e: Engine, input: Input, rx: mpsc::Receiver<Cmd>,
         if let Some(d) = demo.as_mut() {
             d.listen(&mut e).map_err(|x| x.to_string())?;
         } else {
+            picker.theta = if e.mode == distillcw_core::engine::Mode::Single { Picker::THETA_SINGLE } else { Picker::THETA_PILEUP };
             picker.listen(ears.take(&mut e, ""));
         }
         if last_emit.elapsed() >= Duration::from_millis(100) {

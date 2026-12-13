@@ -53,6 +53,7 @@ def main() -> None:
     ap.add_argument("--set", action="append", required=True, help='NAME="cli options"')
     ap.add_argument("--callers", type=int, nargs="+", default=[10])
     ap.add_argument("--seeds", type=int, default=10)
+    ap.add_argument("--seed0", type=int, default=0, help="first seed")
     ap.add_argument("--minutes", type=float, default=10.0)
     ap.add_argument("--tag", default=None)
     ap.add_argument("--jobs", type=int, default=os.cpu_count() or 8)
@@ -64,7 +65,7 @@ def main() -> None:
     todo = []
     for name, opts in sets:
         for n in a.callers:
-            for sd in range(a.seeds):
+            for sd in range(a.seed0, a.seed0 + a.seeds):
                 args = ["--demo", str(a.minutes), "--seed", str(sd), "--callers", str(n), *shlex.split(opts)]
                 key = hashlib.sha256(" ".join(args).encode()).hexdigest()[:16]
                 todo.append((name, n, cache / f"{key}.txt", args))

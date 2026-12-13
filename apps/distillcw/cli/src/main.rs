@@ -150,6 +150,7 @@ fn run_demo(model: &str, minutes: f64, reset: Option<f64>, oracle: bool, wpm: f6
     d.set_rounds(rounds);
     d.op.picker.crowd = crowd;
     d.op.shortcut = shortcut;
+    d.op.picker.theta = if few { distillcw_core::demo::Picker::THETA_SINGLE } else { distillcw_core::demo::Picker::THETA_PILEUP };
     if let Some(th) = theta {
         d.op.picker.theta = th;
     }
