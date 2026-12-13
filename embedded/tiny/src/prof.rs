@@ -1,0 +1,67 @@
+//! Optional time per part of the work, for profiling on a device. Off (and free) until a
+//! clock is installed with [`set_clock`].
+
+use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering::Relaxed};
+
+/// The parts timed.
+#[derive(Clone, Copy)]
+pub enum Part {
+    /// spectrogram frames (the DFT)
+    Spec = 0,
+    /// front-end 3x3 patches
+    Patches,
+    /// every linear layer (front-end convs included)
+    Linear,
+    /// attention scores and sums, RoPE
+    Attend,
+    /// GLU and the depthwise conv
+    Depthwise,
+    /// layer norms
+    Norm,
+    /// a whole model step
+    Step,
+    /// inside attention, summed over both jobs: keys and values gathered (RoPE)
+    AttGather,
+    /// scores and softmax
+    AttScore,
+    /// weighted sums of values
+    AttSum,
+    /// inside int8 linear layers: inputs to int8
+    LinQuant,
+    /// int8 linear layers: the dot products (both jobs, wall time)
+    LinDot,
+}
+
+pub const NAMES: [&str; 12] = ["spectrogram", "front-end patches", "linear layers", "attention", "GLU + depthwise", "layer norms", "model step", "  attention: gather (both cores)", "  attention: scores (both cores)", "  attention: sums (both cores)", "  linear: inputs to int8", "  linear: dot products"];
+
+static CLOCK: AtomicUsize = AtomicUsize::new(0);
+// microseconds, wrapping after 71 minutes: take() them often
+static TOTAL: [AtomicU32; 12] = [const { AtomicU32::new(0) }; 12];
+
+/// A clock in microseconds.
+pub fn set_clock(f: fn() -> u64) {
+    CLOCK.store(f as usize, Relaxed);
+}
+
+#[inline]
+pub fn now() -> u64 {
+    let f = CLOCK.load(Relaxed);
+    if f == 0 {
+        return 0;
+    }
+    // SAFETY: only set_clock stores here, from a `fn() -> u64`
+    let f: fn() -> u64 = unsafe { core::mem::transmute(f) };
+    f()
+}
+
+#[inline]
+pub fn add(p: Part, since: u64) {
+    if CLOCK.load(Relaxed) != 0 {
+        TOTAL[p as usize].fetch_add((now() - since) as u32, Relaxed);
+    }
+}
+
+/// Microseconds spent in each part since the last call, in [`NAMES`] order; resets them.
+pub fn take() -> [u64; 12] {
+    core::array::from_fn(|i| TOTAL[i].swap(0, Relaxed) as u64)
+}

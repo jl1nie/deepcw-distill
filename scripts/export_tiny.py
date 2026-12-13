@@ -4,10 +4,11 @@ of the ESP32 decoder (docs/en/esp32.md).
     python scripts/export_tiny.py runs/st120la/best.pt --out export/st120la.dcwt
 
 Layout, all little-endian:
-    b"DCWT", u32 version (1), u32 count of config words, the config words (CONFIG below),
+    b"DCWT", u32 version (2), u32 count of config words, the config words (CONFIG below),
     u32 tensor count, then per tensor:
         u16 name length, name (ASCII), u8 ndim, u32 dims[ndim],
-        zero padding to a 4-byte offset, float32 data (row-major).
+        zero padding to a 16-byte offset, float32 data (row-major).
+The 16-byte alignment lets SIMD dot products (esp-dsp on the ESP32-S3) read rows in place.
 Batch norms are folded into the convolution before them; LayerNorm eps is 1e-5. The
 prosign fold (Fold42) is stored as two small tensors of class indices.
 """
@@ -88,7 +89,7 @@ def main():
         raise SystemExit("not a streaming student distillcw-tiny can run")
     vals = {k: getattr(cfg, k) for k in CONFIG[:10]}
     vals.update(fe0=cfg.frontend_channels[0], fe1=cfg.frontend_channels[1], fe2=cfg.frontend_channels[2])
-    buf = bytearray(b"DCWT") + struct.pack("<II", 1, len(CONFIG))
+    buf = bytearray(b"DCWT") + struct.pack("<II", 2, len(CONFIG))
     buf += struct.pack(f"<{len(CONFIG)}I", *[int(vals[k]) for k in CONFIG])
     ts = tensors(model)
     buf += struct.pack("<I", len(ts))
@@ -96,7 +97,7 @@ def main():
         nb = name.encode()
         buf += struct.pack("<H", len(nb)) + nb + struct.pack("<B", arr.ndim)
         buf += struct.pack(f"<{arr.ndim}I", *arr.shape)
-        buf += b"\0" * (-len(buf) % 4)
+        buf += b"\0" * (-len(buf) % 16)
         buf += arr.astype("<f4").tobytes()
     Path(a.out).write_bytes(bytes(buf))
     n = sum(arr.size for _, arr in ts)

@@ -10,7 +10,8 @@ use alloc::vec::Vec;
 use libm::{cosf, expf, logf, sinf, sqrtf};
 
 use crate::blob::{Blob, Config, Error};
-use crate::ops::{dot, layer_norm, layer_norm_to, linear, log_softmax, sigmoid, silu};
+use crate::ops::{as_f32, as_i8, as_i8_mut, dot, dot_i8_fn, exp, layer_norm, layer_norm_to, linear, log_softmax, par2, quantize_row, round_i8, absmax, sigmoid, silu, QLin, Shared, A16, A16q};
+use crate::prof::{self, Part};
 use crate::{BLANK, N42};
 
 struct Norm<'a> {
@@ -23,12 +24,37 @@ struct Lin<'a> {
     b: &'a [f32],
     din: usize,
     dout: usize,
+    /// int8 copy of `w`, once [`Model::quantize`] has run
+    q: Option<QLin>,
 }
 
 impl Lin<'_> {
     fn run(&self, x: &[f32], rows: usize, y: &mut [f32]) {
-        linear(self.w, self.b, x, rows, self.din, self.dout, y);
+        let t0 = prof::now();
+        match &self.q {
+            Some(q) => q.run(self.b, x, rows, self.din, self.dout, y),
+            None => linear(self.w, self.b, x, rows, self.din, self.dout, y),
+        }
+        prof::add(Part::Linear, t0);
     }
+
+    fn quantize(&mut self) -> usize {
+        let q = QLin::new(self.w, self.din, self.dout);
+        let n = q.bytes();
+        self.q = Some(q);
+        n
+    }
+}
+
+/// Which layers [`Model::quantize`] turns to int8.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Quant {
+    /// the encoder's linear layers (feed-forward, attention projections, pointwise convs)
+    Encoder,
+    /// those, the input projection and the front-end convs
+    AllButClassifier,
+    /// every linear layer and conv except the depthwise convs
+    All,
 }
 
 struct Ffn<'a> {
@@ -57,7 +83,8 @@ pub struct Model<'a> {
     chans: [usize; 4],
     /// frequency bins at each front-end input, and after the last: [65, 33, 17, 9]
     freqs: [usize; 4],
-    fe: [(&'a [f32], &'a [f32]); 3],
+    /// front-end convs as linear layers over 3x3 patches: din = cin·9 (ch, dt, df)
+    fe: [Lin<'a>; 3],
     in_proj: Lin<'a>,
     in_norm: Norm<'a>,
     layers: Vec<Layer<'a>>,
@@ -67,6 +94,26 @@ pub struct Model<'a> {
     /// RoPE angles for positions -L .. 2C-1: cos and sin, `half` each
     rope_cos: Vec<f32>,
     rope_sin: Vec<f32>,
+    /// the RoPE frequencies, `half` of them
+    rope_freq: Vec<f32>,
+    /// int8 attention with int8 caches ([`Model::quantize_attention`])
+    qattn: bool,
+}
+
+/// The int8 key/value caches of one layer (int8 attention): per head, keys [L][dk] rotated by
+/// their absolute position (dk = dh rounded up to 16), values transposed [dh][L]; one scale
+/// per cached row. Slots form the same ring as the float caches.
+pub struct QCache {
+    k: Vec<A16q>,
+    ks: Vec<f32>,
+    v: Vec<A16q>,
+    vs: Vec<f32>,
+}
+
+impl QCache {
+    fn bytes(&self) -> usize {
+        (self.k.len() + self.v.len()) * 16 + (self.ks.len() + self.vs.len()) * 4
+    }
 }
 
 /// Everything the model carries from one chunk to the next (see `state_shapes` in
@@ -76,17 +123,25 @@ pub struct State {
     k: Vec<Vec<f32>>,
     v: Vec<Vec<f32>>,
     cv: Vec<Vec<f32>>,
+    /// per layer: the ring slot of the oldest cached key (the caches are rings of L rows)
+    kpos: Vec<usize>,
     valid: Vec<f32>,
     pend: Vec<f32>,
     pvalid: f32,
     valid_top: Vec<f32>,
     ps: [f32; 4],
+    /// int8 caches, per layer (int8 attention only)
+    qc: Vec<QCache>,
+    /// steps since the state was cleared (absolute positions for the int8 caches' RoPE)
+    steps: i64,
 }
 
 impl State {
-    /// Number of `f32` values held (the memory budget of one decoder).
+    /// Memory held, in `f32` units (the memory budget of one decoder; int8 caches count a
+    /// quarter each).
     pub fn floats(&self) -> usize {
-        self.fe.iter().map(Vec::len).sum::<usize>()
+        self.qc.iter().map(QCache::bytes).sum::<usize>().div_ceil(4)
+            + self.fe.iter().map(Vec::len).sum::<usize>()
             + self.k.iter().chain(&self.v).chain(&self.cv).map(Vec::len).sum::<usize>()
             + self.valid.len()
             + self.pend.len()
@@ -99,11 +154,19 @@ impl State {
         for b in self.fe.iter_mut().chain(&mut self.k).chain(&mut self.v).chain(&mut self.cv) {
             b.fill(0.0);
         }
+        self.kpos.fill(0);
         self.valid.fill(0.0);
         self.pend.fill(0.0);
         self.pvalid = 0.0;
         self.valid_top.fill(0.0);
         self.ps = [0.0; 4];
+        for q in self.qc.iter_mut() {
+            q.k.fill(A16q([0; 16]));
+            q.v.fill(A16q([0; 16]));
+            q.ks.fill(0.0);
+            q.vs.fill(0.0);
+        }
+        self.steps = 0;
     }
 }
 
@@ -112,7 +175,7 @@ fn norm<'a>(b: &Blob<'a>, name: &str, d: usize) -> Result<Norm<'a>, Error> {
 }
 
 fn lin<'a>(b: &Blob<'a>, name: &str, din: usize, dout: usize) -> Result<Lin<'a>, Error> {
-    Ok(Lin { w: b.get(&alloc::format!("{name}.w"), din * dout)?, b: b.get(&alloc::format!("{name}.b"), dout)?, din, dout })
+    Ok(Lin { w: b.get(&alloc::format!("{name}.w"), din * dout)?, b: b.get(&alloc::format!("{name}.b"), dout)?, din, dout, q: None })
 }
 
 impl<'a> Model<'a> {
@@ -127,13 +190,11 @@ impl<'a> Model<'a> {
         for i in 0..3 {
             freqs[i + 1] = (freqs[i] - 1) / 2 + 1;
         }
-        let mut fe = [(&[][..], &[][..]); 3];
-        for (i, f) in fe.iter_mut().enumerate() {
-            *f = (
-                b.get(&alloc::format!("fe{i}.w"), chans[i + 1] * chans[i] * 9)?,
-                b.get(&alloc::format!("fe{i}.b"), chans[i + 1])?,
-            );
-        }
+        let fe = [
+            lin(b, "fe0", chans[0] * 9, chans[1])?,
+            lin(b, "fe1", chans[1] * 9, chans[2])?,
+            lin(b, "fe2", chans[2] * 9, chans[3])?,
+        ];
         let h = d * c.ffn_mult;
         let mut layers = Vec::with_capacity(c.num_layers);
         for j in 0..c.num_layers {
@@ -173,10 +234,10 @@ impl<'a> Model<'a> {
         let npos = l + 2 * c.chunk;
         let mut rope_cos = vec![0.0; npos * half];
         let mut rope_sin = vec![0.0; npos * half];
+        let rope_freq: Vec<f32> = (0..half).map(|i| expf(i as f32 * (-logf(10000.0) / half as f32))).collect();
         for p in 0..npos {
             let pos = p as f32 - l as f32;
-            for i in 0..half {
-                let freq = expf(i as f32 * (-logf(10000.0) / half as f32));
+            for (i, &freq) in rope_freq.iter().enumerate() {
                 let a = pos * freq;
                 rope_cos[p * half + i] = cosf(a);
                 rope_sin[p * half + i] = sinf(a);
@@ -195,7 +256,38 @@ impl<'a> Model<'a> {
             fold,
             rope_cos,
             rope_sin,
+            rope_freq,
+            qattn: false,
         })
+    }
+
+    /// Attention in int8, with int8 key/value caches (a quarter of the memory; keys are cached
+    /// rotated by absolute position, which leaves every score as it was). Needs L and the
+    /// chunk to be multiples of 16; returns whether it is on. Make states after this.
+    pub fn quantize_attention(&mut self) -> bool {
+        let c = self.cfg;
+        self.qattn = self.left().is_multiple_of(16) && c.chunk.is_multiple_of(16);
+        self.qattn
+    }
+
+    /// Turn the chosen layers to int8 (weights copied to the heap); returns the bytes held.
+    pub fn quantize(&mut self, which: Quant) -> usize {
+        let mut n = 0;
+        for l in self.layers.iter_mut() {
+            for lin in [&mut l.ffn1.l1, &mut l.ffn1.l2, &mut l.ffn2.l1, &mut l.ffn2.l2, &mut l.qkv, &mut l.attn_out, &mut l.pw_in, &mut l.pw_out] {
+                n += lin.quantize();
+            }
+        }
+        if which != Quant::Encoder {
+            n += self.in_proj.quantize();
+            for f in self.fe.iter_mut() {
+                n += f.quantize();
+            }
+        }
+        if which == Quant::All {
+            n += self.cls.quantize();
+        }
+        n
     }
 
     /// Spectrogram frames per step.
@@ -213,14 +305,30 @@ impl<'a> Model<'a> {
         let n = c.num_layers;
         State {
             fe: core::array::from_fn(|i| vec![0.0; self.chans[i] * 2 * self.freqs[i]]),
-            k: (0..n).map(|_| vec![0.0; l * hd]).collect(),
-            v: (0..n).map(|_| vec![0.0; l * hd]).collect(),
+            k: (0..n).map(|_| vec![0.0; if self.qattn { 0 } else { l * hd }]).collect(),
+            v: (0..n).map(|_| vec![0.0; if self.qattn { 0 } else { l * hd }]).collect(),
             cv: (0..n).map(|_| vec![0.0; d * (c.conv_kernel - 1)]).collect(),
+            kpos: vec![0; n],
             valid: vec![0.0; l],
             pend: vec![0.0; c.chunk * d],
             pvalid: 0.0,
             valid_top: vec![0.0; l],
             ps: [0.0; 4],
+            qc: if self.qattn {
+                let (nh, dh) = (c.num_heads, d / c.num_heads);
+                let dk = dh.next_multiple_of(16);
+                (0..n)
+                    .map(|_| QCache {
+                        k: vec![A16q([0; 16]); nh * l * dk / 16 + 1],
+                        ks: vec![0.0; nh * l],
+                        v: vec![A16q([0; 16]); nh * dh * l / 16 + 1],
+                        vs: vec![0.0; nh * l],
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            },
+            steps: 0,
         }
     }
 
@@ -231,6 +339,7 @@ impl<'a> Model<'a> {
         let (d, cn) = (c.d_model, c.chunk);
         assert_eq!(spec.len(), 2 * cn * c.freq_bins);
         assert_eq!(out.len(), cn * N42);
+        let t_step = prof::now();
 
         // --- front end: causal 3x3 convs, each fed the last 2 input frames of the last step
         let mut x: Vec<f32> = spec.to_vec(); // [cin][t][f]
@@ -246,26 +355,32 @@ impl<'a> Model<'a> {
             }
             let stride = if i == 0 { 2 } else { 1 };
             let tout = (rows - 3) / stride + 1;
-            let (w, b) = self.fe[i];
+            // 3x3 patches [q][ch·9 + dt·3 + df] of one output frame at a time, frequency padded
+            // by 1 with zeros, through the conv as a linear layer
+            let din = cin * 9;
+            let mut pat = vec![0.0f32; fo * din];
+            let mut z = vec![0.0f32; tout * fo * cout];
+            let fp = 2 * fo + 1;
+            let mut rp = vec![0.0f32; fp];
+            for t in 0..tout {
+                let tp = prof::now();
+                for ch in 0..cin {
+                    for dt in 0..3 {
+                        let tr = t * stride + dt;
+                        rp[1..1 + f].copy_from_slice(&xin[(ch * rows + tr) * f..(ch * rows + tr + 1) * f]);
+                        for q in 0..fo {
+                            let o = q * din + ch * 9 + dt * 3;
+                            pat[o..o + 3].copy_from_slice(&rp[2 * q..2 * q + 3]);
+                        }
+                    }
+                }
+                prof::add(Part::Patches, tp);
+                self.fe[i].run(&pat, fo, &mut z[t * fo * cout..(t + 1) * fo * cout]);
+            }
             let mut y = vec![0.0f32; cout * tout * fo];
             for o in 0..cout {
-                for t in 0..tout {
-                    for q in 0..fo {
-                        let mut s = b[o];
-                        for ch in 0..cin {
-                            let wk = &w[(o * cin + ch) * 9..(o * cin + ch) * 9 + 9];
-                            for dt in 0..3 {
-                                let r = &xin[(ch * rows + t * stride + dt) * f..(ch * rows + t * stride + dt + 1) * f];
-                                for df in 0..3 {
-                                    let fi = 2 * q + df;
-                                    if fi >= 1 && fi - 1 < f {
-                                        s += wk[dt * 3 + df] * r[fi - 1];
-                                    }
-                                }
-                            }
-                        }
-                        y[(o * tout + t) * fo + q] = s.max(0.0);
-                    }
+                for tq in 0..tout * fo {
+                    y[o * tout * fo + tq] = z[tq * cout + o].max(0.0);
                 }
             }
             x = y;
@@ -300,7 +415,11 @@ impl<'a> Model<'a> {
             layer_norm_to(&h, &mut y, cn, d, layer.attn_norm.g, layer.attn_norm.b);
             let mut qkv = vec![0.0f32; cn * 3 * d];
             layer.qkv.run(&y, cn, &mut qkv);
-            let a = self.attend(&qkv, cn, &[&qkv], &mut st.k[j], &mut st.v[j], &kv_valid, true);
+            let a = if self.qattn {
+                self.attend_q(&qkv, cn, &[&qkv], &mut st.qc[j], &mut st.kpos[j], &kv_valid, st.steps * cn as i64)
+            } else {
+                self.attend(&qkv, cn, &[&qkv], &mut st.k[j], &mut st.v[j], &mut st.kpos[j], &kv_valid, true)
+            };
             let mut o = vec![0.0f32; cn * d];
             layer.attn_out.run(&a, cn, &mut o);
             for (hv, ov) in h.iter_mut().zip(&o) {
@@ -328,9 +447,9 @@ impl<'a> Model<'a> {
                     let r = &lp[t * nc..(t + 1) * nc];
                     let mut cur = [0.0f32; N42];
                     for (k, v) in cur.iter_mut().enumerate() {
-                        *v = expf(r[k]);
+                        *v = exp(r[k]);
                     }
-                    let pp: [f32; 4] = core::array::from_fn(|k| expf(r[N42 + k]));
+                    let pp: [f32; 4] = core::array::from_fn(|k| exp(r[N42 + k]));
                     for k in 0..4 {
                         cur[first[k]] += pp[k];
                     }
@@ -354,6 +473,8 @@ impl<'a> Model<'a> {
         if c.lookahead_chunks == 1 {
             st.pvalid = 1.0;
         }
+        st.steps += 1;
+        prof::add(Part::Step, t_step);
     }
 
     /// x += 0.5 · FFN(x)
@@ -376,7 +497,7 @@ impl<'a> Model<'a> {
     /// cached keys followed by the keys of every block in `kv_new`. With `update`, the cache
     /// keeps the last L keys of (cache, first block of kv_new).
     #[allow(clippy::too_many_arguments)]
-    fn attend(&self, q_src: &[f32], rows: usize, kv_new: &[&[f32]], kc: &mut [f32], vc: &mut [f32], kv_valid: &[f32], update: bool) -> Vec<f32> {
+    fn attend(&self, q_src: &[f32], rows: usize, kv_new: &[&[f32]], kc: &mut [f32], vc: &mut [f32], kpos: &mut usize, kv_valid: &[f32], update: bool) -> Vec<f32> {
         let c = self.cfg;
         let (d, nh) = (c.d_model, c.num_heads);
         let dh = d / nh;
@@ -385,11 +506,16 @@ impl<'a> Model<'a> {
         let nk = l + kv_new.len() * rows;
         debug_assert_eq!(kv_valid.len(), nk);
         let scale = 1.0 / sqrtf(dh as f32);
+        let t0 = prof::now();
+        // per head: keys [nk][dp] and values transposed [dh][nkp], on 16-byte boundaries and
+        // padded with zeros, so the dot products run on whole aligned blocks of 4
+        let dp = dh.next_multiple_of(4);
+        let nkp = nk.next_multiple_of(4);
         let mut out = vec![0.0f32; rows * d];
-        let mut keys = vec![0.0f32; nk * dh];
-        let mut vals = vec![0.0f32; nk * dh];
-        let mut qr = vec![0.0f32; dh];
-        let mut sc = vec![0.0f32; nk];
+        let kp0 = *kpos;
+        let outp = Shared(out.as_mut_ptr());
+        let (kcp, vcp) = (Shared(kc.as_mut_ptr()), Shared(vc.as_mut_ptr()));
+        assert!(kc.len() >= nh * l * dh && vc.len() >= nh * l * dh);
         let rope = |src: &[f32], pos_idx: usize, dst: &mut [f32]| {
             let cs = &self.rope_cos[pos_idx * half..(pos_idx + 1) * half];
             let sn = &self.rope_sin[pos_idx * half..(pos_idx + 1) * half];
@@ -402,62 +528,287 @@ impl<'a> Model<'a> {
                 dst[dh - 1] = src[dh - 1];
             }
         };
-        for hh in 0..nh {
-            // keys: the cache (positions -L..-1), then each new block (0.., C..)
+        let head = |hh: usize| {
+            // SAFETY: head hh reads and writes only its own [hh·L·dh, (hh+1)·L·dh) of the
+            // caches and its own columns of out
+            let kh = unsafe { core::slice::from_raw_parts_mut(kcp.get().add(hh * l * dh), l * dh) };
+            let vh = unsafe { core::slice::from_raw_parts_mut(vcp.get().add(hh * l * dh), l * dh) };
+            let tg = prof::now();
+            let mut kb = vec![A16([0.0; 4]); nk * dp / 4];
+            let mut vb = vec![A16([0.0; 4]); dh * nkp / 4];
+            let mut qb = vec![A16([0.0; 4]); dp / 4];
+            let mut pb = vec![A16([0.0; 4]); nkp / 4];
+            let keys = as_f32(&mut kb);
+            let vt = as_f32(&mut vb);
+            // keys: the cache (positions -L..-1, a ring from kp0), then each new block
             for s in 0..l {
-                rope(&kc[(hh * l + s) * dh..(hh * l + s + 1) * dh], s, &mut keys[s * dh..(s + 1) * dh]);
-                vals[s * dh..(s + 1) * dh].copy_from_slice(&vc[(hh * l + s) * dh..(hh * l + s + 1) * dh]);
+                let ps = (kp0 + s) % l;
+                rope(&kh[ps * dh..(ps + 1) * dh], s, &mut keys[s * dp..s * dp + dh]);
+                for e in 0..dh {
+                    vt[e * nkp + s] = vh[ps * dh + e];
+                }
             }
             for (bi, blk) in kv_new.iter().enumerate() {
                 for t in 0..rows {
                     let s = l + bi * rows + t;
                     let kof = t * 3 * d + d + hh * dh;
                     let vof = t * 3 * d + 2 * d + hh * dh;
-                    rope(&blk[kof..kof + dh], s, &mut keys[s * dh..(s + 1) * dh]);
-                    vals[s * dh..(s + 1) * dh].copy_from_slice(&blk[vof..vof + dh]);
+                    rope(&blk[kof..kof + dh], s, &mut keys[s * dp..s * dp + dh]);
+                    for e in 0..dh {
+                        vt[e * nkp + s] = blk[vof + e];
+                    }
                 }
             }
+            let keys = &*keys;
+            let vt = &*vt;
+            prof::add(Part::AttGather, tg);
+            let (mut t_sc, mut t_sum) = (0u64, 0u64);
             for t in 0..rows {
+                let ta = prof::now();
                 let qof = t * 3 * d + hh * dh;
-                rope(&q_src[qof..qof + dh], l + t, &mut qr);
+                let qr = as_f32(&mut qb);
+                rope(&q_src[qof..qof + dh], l + t, &mut qr[..dh]);
+                for v in qr[..dh].iter_mut() {
+                    *v *= scale;
+                }
+                let qr = &*qr;
+                let sc = as_f32(&mut pb);
                 let mut m = f32::NEG_INFINITY;
                 for s in 0..nk {
                     if kv_valid[s] > 0.5 {
-                        sc[s] = dot(&qr, &keys[s * dh..(s + 1) * dh]) * scale;
-                        m = m.max(sc[s]);
+                        sc[s] = dot(qr, &keys[s * dp..(s + 1) * dp]);
+                        if sc[s] > m {
+                            m = sc[s];
+                        }
                     }
                 }
                 let mut z = 0.0f32;
                 for s in 0..nk {
-                    sc[s] = if kv_valid[s] > 0.5 { expf(sc[s] - m) } else { 0.0 };
+                    sc[s] = if kv_valid[s] > 0.5 { exp(sc[s] - m) } else { 0.0 };
                     z += sc[s];
                 }
-                let o = &mut out[t * d + hh * dh..t * d + (hh + 1) * dh];
-                for s in 0..nk {
-                    if sc[s] != 0.0 {
-                        let p = sc[s] / z;
-                        for (e, ov) in o.iter_mut().enumerate() {
-                            *ov += p * vals[s * dh + e];
-                        }
-                    }
+                let iz = 1.0 / z;
+                for v in sc[..nk].iter_mut() {
+                    *v *= iz;
                 }
+                let sc = &*sc;
+                let tb = prof::now();
+                t_sc += tb - ta;
+                for e in 0..dh {
+                    // SAFETY: t·d + hh·dh + e < rows·d; heads write disjoint columns
+                    unsafe { *outp.get().add(t * d + hh * dh + e) = dot(sc, &vt[e * nkp..(e + 1) * nkp]) };
+                }
+                t_sum += prof::now() - tb;
             }
+            prof::add(Part::AttScore, prof::now() - t_sc);
+            prof::add(Part::AttSum, prof::now() - t_sum);
             if update {
-                // cache <- last L of (cache, first new block), unrotated
-                let kh = &mut kc[hh * l * dh..(hh + 1) * l * dh];
-                let vh = &mut vc[hh * l * dh..(hh + 1) * l * dh];
-                kh.copy_within(rows * dh.., 0);
-                vh.copy_within(rows * dh.., 0);
+                // cache <- last L of (cache, first new block), unrotated: the new rows take
+                // the slots of the oldest
                 let blk = kv_new[0];
                 for t in 0..rows {
-                    let s = l - rows + t;
+                    let s = (kp0 + t) % l;
                     let kof = t * 3 * d + d + hh * dh;
                     let vof = t * 3 * d + 2 * d + hh * dh;
                     kh[s * dh..(s + 1) * dh].copy_from_slice(&blk[kof..kof + dh]);
                     vh[s * dh..(s + 1) * dh].copy_from_slice(&blk[vof..vof + dh]);
                 }
             }
+        };
+        // the heads split between the two jobs
+        par2(&|k| {
+            for hh in (k..nh).step_by(2) {
+                head(hh);
+            }
+        });
+        if update {
+            *kpos = (*kpos + rows) % l;
         }
+        prof::add(Part::Attend, t0);
+        out
+    }
+
+    /// RoPE angles for absolute positions base .. base + 2C - 1: cos and sin, `half` each.
+    /// The angle of base is taken in double precision, the offsets from the float table.
+    fn rope_at(&self, base: i64) -> (Vec<f32>, Vec<f32>) {
+        let half = self.rope_freq.len();
+        let (l, n) = (self.left(), 2 * self.cfg.chunk);
+        let tau = 2.0 * core::f64::consts::PI;
+        let mut cs = vec![0.0f32; n * half];
+        let mut sn = vec![0.0f32; n * half];
+        for (i, &f) in self.rope_freq.iter().enumerate() {
+            let a = libm::fmod(base as f64 * f as f64, tau);
+            let (cb, sb) = (libm::cos(a), libm::sin(a));
+            for o in 0..n {
+                let (co, so) = (self.rope_cos[(l + o) * half + i] as f64, self.rope_sin[(l + o) * half + i] as f64);
+                cs[o * half + i] = (cb * co - sb * so) as f32;
+                sn[o * half + i] = (sb * co + cb * so) as f32;
+            }
+        }
+        (cs, sn)
+    }
+
+    /// [`Model::attend`] in int8 on the int8 caches; the queries sit at absolute positions
+    /// base.., block bi of `kv_new` at base + bi·rows... Always updates the cache.
+    #[allow(clippy::too_many_arguments)]
+    fn attend_q(&self, q_src: &[f32], rows: usize, kv_new: &[&[f32]], qc: &mut QCache, kpos: &mut usize, kv_valid: &[f32], base: i64) -> Vec<f32> {
+        let c = self.cfg;
+        let (d, nh) = (c.d_model, c.num_heads);
+        let dh = d / nh;
+        let half = dh / 2;
+        let dk = dh.next_multiple_of(16);
+        let l = self.left();
+        let nn = kv_new.len() * rows;
+        let nk = l + nn;
+        debug_assert_eq!(kv_valid.len(), nk);
+        let scale = 1.0 / sqrtf(dh as f32);
+        let t0 = prof::now();
+        let (rc, rs) = self.rope_at(base);
+        let rot = |src: &[f32], off: usize, dst: &mut [f32]| {
+            let cs = &rc[off * half..(off + 1) * half];
+            let sn = &rs[off * half..(off + 1) * half];
+            for i in 0..half {
+                let (x1, x2) = (src[i], src[half + i]);
+                dst[i] = x1 * cs[i] - x2 * sn[i];
+                dst[half + i] = x1 * sn[i] + x2 * cs[i];
+            }
+            if dh % 2 == 1 {
+                dst[dh - 1] = src[dh - 1];
+            }
+        };
+        let dot8 = dot_i8_fn();
+        let mut out = vec![0.0f32; rows * d];
+        let kp0 = *kpos;
+        let outp = Shared(out.as_mut_ptr());
+        let (kp, ksp, vp, vsp) = (Shared(qc.k.as_mut_ptr()), Shared(qc.ks.as_mut_ptr()), Shared(qc.v.as_mut_ptr()), Shared(qc.vs.as_mut_ptr()));
+        assert!(qc.k.len() * 16 >= nh * l * dk && qc.v.len() * 16 >= nh * dh * l && qc.ks.len() >= nh * l && qc.vs.len() >= nh * l);
+        let head = |hh: usize| {
+            // SAFETY: head hh touches only its own region of each cache
+            let (kc, ks, vc, vs) = unsafe {
+                (
+                    core::slice::from_raw_parts_mut((kp.get() as *mut i8).add(hh * l * dk), l * dk + 16),
+                    core::slice::from_raw_parts_mut(ksp.get().add(hh * l), l),
+                    core::slice::from_raw_parts_mut((vp.get() as *mut i8).add(hh * dh * l), dh * l + 16),
+                    core::slice::from_raw_parts_mut(vsp.get().add(hh * l), l),
+                )
+            };
+            let tg = prof::now();
+            // the new keys (rotated) and values, int8: keys [nn][dk], values transposed [dh][nn]
+            let mut knb = vec![A16q([0; 16]); nn * dk / 16 + 1];
+            let mut vnb = vec![A16q([0; 16]); (dh * nn).div_ceil(16) + 1];
+            let mut ksn = vec![0.0f32; nn];
+            let mut vsn = vec![0.0f32; nn];
+            let mut tmp = vec![0.0f32; dh];
+            let mut vrow = [0i8; 64];
+            {
+                let kn = as_i8_mut(&mut knb);
+                let vn = as_i8_mut(&mut vnb);
+                for (bi, blk) in kv_new.iter().enumerate() {
+                    for t in 0..rows {
+                        let j = bi * rows + t;
+                        let kof = t * 3 * d + d + hh * dh;
+                        let vof = t * 3 * d + 2 * d + hh * dh;
+                        rot(&blk[kof..kof + dh], j, &mut tmp);
+                        ksn[j] = quantize_row(&tmp, &mut kn[j * dk..(j + 1) * dk]);
+                        vsn[j] = quantize_row(&blk[vof..vof + dh], &mut vrow[..dh]);
+                        for e in 0..dh {
+                            vn[e * nn + j] = vrow[e];
+                        }
+                    }
+                }
+            }
+            let kn = as_i8(&knb);
+            let vn = as_i8(&vnb);
+            prof::add(Part::AttGather, tg);
+            let (mut t_sc, mut t_sum) = (0u64, 0u64);
+            let mut qb = vec![A16q([0; 16]); dk / 16 + 1];
+            let mut pcb = vec![A16q([0; 16]); l / 16 + 1];
+            let mut pnb = vec![A16q([0; 16]); nn / 16 + 1];
+            let mut sc = vec![0.0f32; nk];
+            let mut pc = vec![0.0f32; l];
+            let mut pn = vec![0.0f32; nn];
+            for t in 0..rows {
+                let ta = prof::now();
+                let qof = t * 3 * d + hh * dh;
+                rot(&q_src[qof..qof + dh], t, &mut tmp);
+                for v in tmp.iter_mut() {
+                    *v *= scale;
+                }
+                let sq = quantize_row(&tmp, as_i8_mut(&mut qb));
+                let qq = as_i8(&qb);
+                let mut m = f32::NEG_INFINITY;
+                for s in 0..nk {
+                    if kv_valid[s] > 0.5 {
+                        sc[s] = if s < l {
+                            let ps = (kp0 + s) % l;
+                            sq * ks[ps] * dot8(&qq[..dk], &kc[ps * dk..(ps + 1) * dk]) as f32
+                        } else {
+                            let j = s - l;
+                            sq * ksn[j] * dot8(&qq[..dk], &kn[j * dk..(j + 1) * dk]) as f32
+                        };
+                        if sc[s] > m {
+                            m = sc[s];
+                        }
+                    }
+                }
+                let mut z = 0.0f32;
+                for s in 0..nk {
+                    sc[s] = if kv_valid[s] > 0.5 { exp(sc[s] - m) } else { 0.0 };
+                    z += sc[s];
+                }
+                // weights times each value row's scale, in cache-slot order, then int8 with one
+                // scale for the query
+                let iz = 1.0 / z;
+                for s in 0..l {
+                    let ps = (kp0 + s) % l;
+                    pc[ps] = sc[s] * iz * vs[ps];
+                }
+                for j in 0..nn {
+                    pn[j] = sc[l + j] * iz * vsn[j];
+                }
+                let mx = absmax(&pc).max(absmax(&pn));
+                let sp = mx / 127.0;
+                let ip = if mx > 0.0 { 1.0 / sp } else { 0.0 };
+                {
+                    let q = as_i8_mut(&mut pcb);
+                    for (qv, v) in q.iter_mut().zip(&pc) {
+                        *qv = round_i8(v * ip);
+                    }
+                    let q = as_i8_mut(&mut pnb);
+                    for (qv, v) in q.iter_mut().zip(&pn) {
+                        *qv = round_i8(v * ip);
+                    }
+                }
+                let (pq, nq) = (as_i8(&pcb), as_i8(&pnb));
+                let tb = prof::now();
+                t_sc += tb - ta;
+                for e in 0..dh {
+                    let a = dot8(&pq[..l], &vc[e * l..(e + 1) * l]) + dot8(&nq[..nn], &vn[e * nn..(e + 1) * nn]);
+                    // SAFETY: t·d + hh·dh + e < rows·d; heads write disjoint columns
+                    unsafe { *outp.get().add(t * d + hh * dh + e) = sp * a as f32 };
+                }
+                t_sum += prof::now() - tb;
+            }
+            prof::add(Part::AttScore, prof::now() - t_sc);
+            prof::add(Part::AttSum, prof::now() - t_sum);
+            // the cache: the first block's rows take the slots of the oldest
+            for t in 0..rows {
+                let s = (kp0 + t) % l;
+                kc[s * dk..(s + 1) * dk].copy_from_slice(&kn[t * dk..(t + 1) * dk]);
+                ks[s] = ksn[t];
+                for e in 0..dh {
+                    vc[e * l + s] = vn[e * nn + t];
+                }
+                vs[s] = vsn[t];
+            }
+        };
+        par2(&|k| {
+            for hh in (k..nh).step_by(2) {
+                head(hh);
+            }
+        });
+        *kpos = (kp0 + rows) % l;
+        prof::add(Part::Attend, t0);
         out
     }
 
@@ -470,6 +821,7 @@ impl<'a> Model<'a> {
         layer_norm_to(x, &mut y, cn, d, layer.conv_norm.g, layer.conv_norm.b);
         let mut p = vec![0.0f32; cn * 2 * d];
         layer.pw_in.run(&y, cn, &mut p);
+        let t0 = prof::now();
         // GLU: first half * sigmoid(second half); into gin [d][K-1+C] after the history
         let w = k - 1 + cn;
         let mut gin = vec![0.0f32; d * w];
@@ -491,6 +843,7 @@ impl<'a> Model<'a> {
                 y[t * d + ch] = silu(s);
             }
         }
+        prof::add(Part::Depthwise, t0);
         layer.pw_out.run(&y, cn, &mut p[..cn * d]);
         for (xv, pv) in x.iter_mut().zip(&p[..cn * d]) {
             *xv += pv;
@@ -519,7 +872,11 @@ impl<'a> Model<'a> {
         let mut kv_valid = st.valid_top.clone();
         kv_valid.extend(core::iter::repeat_n(pv, cn));
         kv_valid.extend(core::iter::repeat_n(1.0, cn));
-        let a = self.attend(&qkv_p, cn, &[&qkv_p, &qkv_c], &mut st.k[j], &mut st.v[j], &kv_valid, true);
+        let a = if self.qattn {
+            self.attend_q(&qkv_p, cn, &[&qkv_p, &qkv_c], &mut st.qc[j], &mut st.kpos[j], &kv_valid, (st.steps - 1) * cn as i64)
+        } else {
+            self.attend(&qkv_p, cn, &[&qkv_p, &qkv_c], &mut st.k[j], &mut st.v[j], &mut st.kpos[j], &kv_valid, true)
+        };
         st.valid_top.copy_within(cn.., 0);
         st.valid_top[l - cn..].fill(pv);
         let mut o = vec![0.0f32; cn * d];

@@ -3,6 +3,7 @@
 [workspace]
 resolver = "3"
 members = ["tiny"]
+exclude = ["cores3"]
 
 [workspace.package]
 version = "0.1.0"

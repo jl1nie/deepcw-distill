@@ -97,10 +97,14 @@ docs/en, docs/ja  documentation (English is the original; Japanese is a translat
 
 ## Status
 
-- DistillCW 0.1.0 with model st96la_c (December 2026).
-- In trial: `st120la`, 4 layers of width 120, whose streaming state is 17% smaller (for
-  small devices). Halfway through training it already works about 3% more QSOs an hour in
-  pileups than st96la_c, and as many in Single.
+- DistillCW 0.1.0 with model st96la_c (December 2026, the release downloads).
+- The app in this repository now embeds `st120la` (4 layers of width 120, streaming state
+  17% smaller). In the demo it works 179 QSOs an hour against st96la_c's 175 with 10
+  callers, about as many with 3 callers and in Single, with no busted QSOs and fewer
+  corrections. st96la_c stays in the repository as
+  `apps/distillcw/models/st96la_c_stream.onnx`. The tables above are still st96la_c's.
+- In progress: a stand-alone decoder on the M5Stack CoreS3 (ESP32-S3), see
+  [docs/en/esp32.md](docs/en/esp32.md).
 
 ## License and credits
 

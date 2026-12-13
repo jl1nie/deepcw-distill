@@ -14,7 +14,7 @@
 
 | ファイル | 用途 |
 |---|---|
-| `export/st96la_c_stream.onnx`（＋ `.json`） | ストリーミング（逐次）デコード。DistillCW アプリに埋め込んでいるのはこれ（`apps/distillcw/models/model_stream.onnx` と同じもの） |
+| `export/st96la_c_stream.onnx`（＋ `.json`） | ストリーミング（逐次）デコード。DistillCW 0.1.0 に埋め込んだもの（`apps/distillcw/models/st96la_c_stream.onnx` と同じもの。いまのアプリは st120la） |
 | `export/st96la_c.onnx`（＋ `.json`） | 全区間を一度に見るデコード。DeepCW の `model.onnx` と入出力の形が同じ |
 
 リポジトリに入っているモデルは `apps/distillcw/models/` のストリーミング版だけです。ほかの ONNX と学習済みの重みは含めていません（`.gitignore`）。下の「使い方」で学習・書き出しをするか、DistillCW のリリースに含まれる実行ファイルを使ってください。
@@ -301,7 +301,7 @@ python scripts/stream_decode.py export/st96_stream.onnx --w1aw data/w1aw/eval.np
 
 ## アプリ DistillCW（`apps/distillcw`、Rust + Tauri）
 
-ストリーミング生徒を CW スキマーとして動かすデスクトップアプリです。名前は本家 DeepCW と区別するため DistillCW にしています（画面は `distillcw`、コマンドラインは `distillcw-cli`、エンジンのクレートは `distillcw-core`）。Rust（ort = onnxruntime を静的リンク）と Tauri 2 + Svelte 5 で書いてあり、Windows・macOS・Linux で動きます。モデル（`apps/distillcw/models/model_stream.onnx`、st96la_c）は実行ファイルに埋め込んであり、exe 1 つで動きます。
+ストリーミング生徒を CW スキマーとして動かすデスクトップアプリです。名前は本家 DeepCW と区別するため DistillCW にしています（画面は `distillcw`、コマンドラインは `distillcw-cli`、エンジンのクレートは `distillcw-core`）。Rust（ort = onnxruntime を静的リンク）と Tauri 2 + Svelte 5 で書いてあり、Windows・macOS・Linux で動きます。モデル（`apps/distillcw/models/model_stream.onnx`、現在は st120la。st96la_c は同じフォルダの `st96la_c_stream.onnx`）は実行ファイルに埋め込んであり、exe 1 つで動きます。
 
 **入手**：GitHub のリリースページにあります。Windows 版の `DistillCW.exe` はそのまま実行でき、`DistillCW_<版>_x64-setup.exe` はインストーラーです。macOS 版 `DistillCW_<版>_aarch64.dmg` は Apple Silicon 用です（Intel Mac は ort に静的リンク用の onnxruntime がないため対象外）。公証していないので、初回は `xattr -dr com.apple.quarantine /Applications/DistillCW.app` で隔離属性を外してください。タグ `distillcw-v*` を push すると `.github/workflows/distillcw-release.yml` がビルドして添付します。
 

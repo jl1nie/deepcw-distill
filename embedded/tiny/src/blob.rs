@@ -1,6 +1,7 @@
 //! The `.dcwt` model blob (written by `scripts/export_tiny.py`): a configuration, then named
-//! float32 tensors read in place. The bytes must start on a 4-byte boundary (see
-//! [`Aligned`] for `include_bytes!`).
+//! float32 tensors read in place. The bytes must start on a 16-byte boundary (see
+//! [`Aligned`] for `include_bytes!`); each tensor starts on one too, so SIMD dot products can
+//! read its rows in place.
 
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
@@ -34,9 +35,9 @@ pub struct Blob<'a> {
     pub tensors: BTreeMap<&'a str, Tensor<'a>>,
 }
 
-/// Wraps `include_bytes!` so the blob starts on a 4-byte boundary:
+/// Wraps `include_bytes!` so the blob starts on a 16-byte boundary:
 /// `static B: &Aligned<[u8]> = &Aligned(*include_bytes!("m.dcwt"));`
-#[repr(C, align(4))]
+#[repr(C, align(16))]
 pub struct Aligned<T: ?Sized>(pub T);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,16 +71,18 @@ impl<'a> Reader<'a> {
 
 impl<'a> Blob<'a> {
     pub fn parse(b: &'a [u8]) -> Result<Self, Error> {
-        if !(b.as_ptr() as usize).is_multiple_of(4) {
+        if !(b.as_ptr() as usize).is_multiple_of(16) {
             return Err(Error::Misaligned);
         }
         let mut r = Reader { b, p: 0 };
         if r.take(4)? != b"DCWT" {
             return Err(Error::BadMagic);
         }
-        if r.u32()? != 1 {
-            return Err(Error::BadVersion);
-        }
+        let align = match r.u32()? {
+            1 => 4,
+            2 => 16,
+            _ => return Err(Error::BadVersion),
+        };
         let n = r.u32()? as usize;
         let mut c = Vec::with_capacity(n);
         for _ in 0..n {
@@ -114,11 +117,11 @@ impl<'a> Blob<'a> {
             for s in shape.iter_mut().take(ndim) {
                 *s = r.u32()? as usize;
             }
-            r.p += (4 - r.p % 4) % 4;
+            r.p += (align - r.p % align) % align;
             let len: usize = shape[..ndim].iter().product();
             let bytes = r.take(len * 4)?;
-            // SAFETY: the blob starts 4-aligned (checked) and every tensor is padded to a
-            // 4-byte offset, so `bytes` is f32-aligned; little-endian targets only.
+            // SAFETY: the blob starts 16-aligned (checked) and every tensor is padded to a
+            // 4- or 16-byte offset, so `bytes` is f32-aligned; little-endian targets only.
             let data = unsafe { core::slice::from_raw_parts(bytes.as_ptr() as *const f32, len) };
             tensors.insert(name, Tensor { shape, ndim, data });
         }

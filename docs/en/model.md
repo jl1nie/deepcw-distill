@@ -24,7 +24,7 @@ each with a `.json` metadata file that must stay next to it.
 
 | File | Use it for |
 |---|---|
-| `st96la_c_stream.onnx` | **Live decoding.** Takes 0.48 s of spectrogram at a time and carries state between calls. This is what DistillCW uses (also in this repository as `apps/distillcw/models/model_stream.onnx`). |
+| `st96la_c_stream.onnx` | **Live decoding.** Takes 0.48 s of spectrogram at a time and carries state between calls. DistillCW 0.1.0 uses it (also in this repository as `apps/distillcw/models/st96la_c_stream.onnx`). |
 | `st96la_c.onnx` | Decoding a whole recording (up to about 12 s) in one call. Same inputs and outputs as DeepCW's `model.onnx`. Read section 8 before using it in place of DeepCW. |
 
 | | st96la_c | DeepCW (for reference) |
@@ -224,8 +224,9 @@ attention keys and values (6 layers × 2 × 4 heads × 160 frames × 24). The we
 0.92 M parameters (3.7 MB as float32). One decoder needs about 1.6 ms of one desktop core
 per second of audio, so CPU is rarely the limit; memory for the state is.
 
-A model with 4 layers of width 120 (`st120la`), whose state is 17% smaller, is being
-trained.
+A model with 4 layers of width 120 (`st120la`), whose state is 17% smaller, is now the one
+the app in this repository embeds (`apps/distillcw/models/model_stream.onnx`); it reads the
+same inputs and metadata, so everything in this guide applies to it as well.
 
 ## 8. Using it in place of DeepCW's `model.onnx`
 

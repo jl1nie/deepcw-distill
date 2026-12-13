@@ -18,7 +18,9 @@ pub mod blob;
 pub mod decoder;
 pub mod model;
 mod ops;
+pub mod prof;
 pub mod spec;
+pub mod testsig;
 
 /// Audio rate, Hz.
 pub const FS: usize = 3200;
@@ -28,3 +30,10 @@ pub const FRAME_S: f64 = 0.03;
 pub const CHARS: &[u8; 41] = b",./0123456789?ABCDEFGHIJKLMNOPQRSTUVWXYZ ";
 pub const BLANK: usize = 41;
 pub const N42: usize = 42;
+
+pub use ops::{dot_i8_plain, set_dot, set_dot_i8, set_par2, Par2};
+
+/// The dot product the model's matrix multiplies use (for device benchmarks).
+pub fn bench_dot(a: &[f32], b: &[f32]) -> f32 {
+    ops::dot(a, b)
+}

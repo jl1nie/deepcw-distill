@@ -14,7 +14,7 @@ use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
-use libm::{expf, log1pf};
+use libm::log1pf;
 
 use crate::model::{Model, State};
 use crate::spec::{BINS, Frames};
@@ -132,9 +132,14 @@ impl<'a> Decoder<'a> {
         }
         let n = self.scratch.len();
         let i = (0.9 * (n - 1) as f64) as usize;
-        let max = self.scratch.iter().copied().fold(0.0f32, f32::max);
-        let (_, q, _) = self.scratch.select_nth_unstable_by(i, |a, b| a.partial_cmp(b).unwrap());
-        (*q / RAYLEIGH).max(max * 1e-3).max(1e-5)
+        // magnitudes are >= 0: their bit patterns sort as the values do
+        let bits: &mut [u32] = bytemuck_u32(&mut self.scratch);
+        let max = f32::from_bits(bits.iter().copied().max().unwrap_or(0));
+        let (_, q, _) = bits.select_nth_unstable(i);
+        let q = f32::from_bits(*q);
+        let a = q / RAYLEIGH;
+        let b = if a > max * 1e-3 { a } else { max * 1e-3 };
+        if b > 1e-5 { b } else { 1e-5 }
     }
 
     fn run(&mut self, raw: &[[f32; BINS]]) {
@@ -168,7 +173,7 @@ impl<'a> Decoder<'a> {
             if i as i32 != self.prev && i != BLANK {
                 let ch = CHARS[i];
                 self.text.push(ch as char);
-                self.chars.push(Char { ch, frame: self.frames_out + k as i64, prob: expf(row[i]) });
+                self.chars.push(Char { ch, frame: self.frames_out + k as i64, prob: crate::ops::exp(row[i]) });
                 any |= ch != b' ';
             }
             self.prev = i as i32;
@@ -204,4 +209,10 @@ impl<'a> Decoder<'a> {
         }
         s
     }
+}
+
+/// The f32s as their bit patterns.
+fn bytemuck_u32(v: &mut [f32]) -> &mut [u32] {
+    // SAFETY: f32 and u32 have the same size and alignment
+    unsafe { core::slice::from_raw_parts_mut(v.as_mut_ptr() as *mut u32, v.len()) }
 }

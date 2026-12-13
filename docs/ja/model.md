@@ -17,7 +17,7 @@
 
 | ファイル | 用途 |
 |---|---|
-| `st96la_c_stream.onnx` | **リアルタイムのデコード。** スペクトログラムを 0.48 秒ずつ受け取り、呼び出しの間で状態を引き継ぎます。DistillCW が使っているのはこれです（このリポジトリの `apps/distillcw/models/model_stream.onnx` と同じもの）。 |
+| `st96la_c_stream.onnx` | **リアルタイムのデコード。** スペクトログラムを 0.48 秒ずつ受け取り、呼び出しの間で状態を引き継ぎます。DistillCW 0.1.0 が使っているのはこれです（このリポジトリの `apps/distillcw/models/st96la_c_stream.onnx` と同じもの）。 |
 | `st96la_c.onnx` | 録音全体（約 12 秒まで）を 1 回の呼び出しでデコードします。入出力は DeepCW の `model.onnx` と同じです。DeepCW の代わりに使う前に 8 節を読んでください。 |
 
 | | st96la_c | DeepCW（参考） |
@@ -170,7 +170,7 @@ cargo run --release -p distillcw-core --example decode_wav -- models/model_strea
 
 ストリーミングの状態は約 197,000 個の float32（約 790 KB）で、ほとんどがアテンションのキーと値です（6 層 × 2 × 4 ヘッド × 160 フレーム × 24）。重みは 92 万パラメータ（float32 で 3.7 MB）です。デスクトップの CPU なら、1 デコーダーは 1 コアで音声 1 秒あたり約 1.6 ms で済むので、CPU が足りなくなることはまずありません。制約になるのは、状態を置くメモリです。
 
-状態が 17% 小さい、幅 120・4 層のモデル（`st120la`）を学習中です。
+状態が 17% 小さい、幅 120・4 層のモデル（`st120la`）を、このリポジトリのアプリに埋め込むモデルにしました（`apps/distillcw/models/model_stream.onnx`）。入力もメタデータも同じなので、この説明はそのまま当てはまります。
 
 ## 8. DeepCW の `model.onnx` の代わりに使う
 

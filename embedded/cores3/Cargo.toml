@@ -1,0 +1,37 @@
+[package]
+name = "distillcw-cores3"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+description = "DistillCW on the M5Stack CoreS3: a stand-alone CW decoder (docs/en/esp32.md)."
+
+[[bin]]
+name = "distillcw-cores3"
+harness = false
+
+[dependencies]
+distillcw-tiny = { path = "../tiny" }
+esp-idf-svc = "0.52"
+esp-idf-sys = "0.37"
+log = "0.4"
+
+[build-dependencies]
+embuild = "0.33"
+
+[profile.release]
+opt-level = 3
+debug = false
+
+[profile.dev]
+opt-level = 2
+debug = true
+
+[package.metadata.esp-idf-sys]
+esp_idf_sdkconfig_defaults = ["sdkconfig.defaults", "sdkconfig.gen.defaults"]
+
+# esp-dsp: the ESP32-S3's assembly dot product and FFT
+[[package.metadata.esp-idf-sys.extra_components]]
+remote_component = { name = "espressif/esp-dsp", version = "^1.4" }
+bindings_header = "bindings_dsp.h"
+bindings_module = "esp_dsp"
