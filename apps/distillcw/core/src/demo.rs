@@ -877,6 +877,8 @@ pub struct PickWord {
     pub call: bool,
     /// copied well enough to answer
     pub cand: bool,
+    /// another signal near it while it was sent
+    pub crowded: bool,
     /// still being copied
     pub live: bool,
     /// copies this round
@@ -908,6 +910,26 @@ pub struct PickView {
     pub words: Vec<PickWord>,
 }
 
+/// How the picker treats a crowded call: another signal copied within `hz` of it while it
+/// was sent (zero-beat callers jumble; a good operator takes a clear one off frequency).
+#[derive(Debug, Clone, Copy)]
+pub struct Crowd {
+    /// 0: no crowd rule
+    pub hz: f64,
+    /// a crowded call is answered only when every character is this sure ...
+    pub conf: f32,
+    /// ... or (if set) it was copied the same twice
+    pub twice: bool,
+    /// take a clear call before a crowded one (after an S9+ station)
+    pub prefer_clear: bool,
+}
+
+impl Crowd {
+    pub fn off() -> Self {
+        Self { hz: 0.0, conf: 0.9, twice: true, prefer_clear: false }
+    }
+}
+
 /// What to send to the round's callers.
 #[derive(Debug, Clone)]
 pub enum Advice {
@@ -936,11 +958,12 @@ pub struct Picker {
     last_char: f64,
     /// the last call advised (see `PickView::picked`)
     held: Option<PickAdvice>,
+    pub crowd: Crowd,
 }
 
 impl Picker {
     pub fn new(my: &str, rounds: Rounds) -> Self {
-        Self { my: my.into(), theta: 0.9, strong_db: 15.0, rounds, from: 0.0, n_rounds: 0, words: vec![], pending: vec![], last_char: -1e9, held: None }
+        Self { my: my.into(), theta: 0.9, strong_db: 15.0, rounds, from: 0.0, n_rounds: 0, words: vec![], pending: vec![], last_char: -1e9, held: None, crowd: Crowd::off() }
     }
 
     fn begin(&mut self, t: f64) {
@@ -1018,6 +1041,7 @@ impl Picker {
                 level: k.level,
                 call,
                 cand: cands.iter().any(|c| c.text == k.text),
+                crowded: self.crowded(k),
                 live,
                 n: 1,
             });
@@ -1055,7 +1079,30 @@ impl Picker {
                 b.0 = k;
             }
         }
-        best.into_values().filter(|(k, n)| k.conf >= self.theta || *n >= 2).map(|(k, _)| k.clone()).collect()
+        best.into_values()
+            .filter(|(k, n)| {
+                if self.crowded(k) {
+                    k.conf >= self.crowd.conf || (self.crowd.twice && *n >= 2)
+                } else {
+                    k.conf >= self.theta || *n >= 2
+                }
+            })
+            .map(|(k, _)| k.clone())
+            .collect()
+    }
+
+    /// Another signal was copied within `crowd.hz` of this word while it was sent.
+    pub fn crowded(&self, k: &Token) -> bool {
+        if self.crowd.hz <= 0.0 {
+            return false;
+        }
+        let other = |j: &Token| match (j.ch, k.ch) {
+            (Some(a), Some(b)) => a != b,
+            _ => (j.f - k.f).abs() > 5.0,
+        };
+        self.heard(true)
+            .into_iter()
+            .any(|j| other(j) && (j.f - k.f).abs() < self.crowd.hz && j.t_first <= k.t_end && j.t_end >= k.t_first)
     }
 
     fn choose(&self, calls: &[Token]) -> Option<Token> {
@@ -1064,7 +1111,9 @@ impl Picker {
         if lv.len() > 1 && lv[0] - lv[1] >= self.strong_db {
             return calls.iter().max_by(|a, b| a.level.total_cmp(&b.level)).cloned();
         }
-        calls.iter().min_by(|a, b| a.t_first.total_cmp(&b.t_first).then(b.conf.total_cmp(&a.conf))).cloned()
+        let clear: Vec<&Token> = calls.iter().filter(|k| !self.crowded(k)).collect();
+        let pool: Vec<&Token> = if self.crowd.prefer_clear && !clear.is_empty() { clear } else { calls.iter().collect() };
+        pool.into_iter().min_by(|a, b| a.t_first.total_cmp(&b.t_first).then(b.conf.total_cmp(&a.conf))).cloned()
     }
 
     fn fragment(&self, all: bool) -> Option<Token> {
@@ -1108,6 +1157,9 @@ pub struct Qso {
     /// the station logged is the one that answered (false: busted)
     pub ok: bool,
     pub f: f64,
+    /// truth: who answered our "<call> 5NN" (None: nobody), and the call we sent
+    pub answered: Option<String>,
+    pub sent: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, serde::Serialize)]
@@ -1324,7 +1376,7 @@ impl Operator {
             } else {
                 self.stats.busts += 1;
             }
-            self.log.push(Qso { t, call: c.clone(), ok, f: self.lock_f.unwrap_or(0.0) });
+            self.log.push(Qso { t, call: c.clone(), ok, f: self.lock_f.unwrap_or(0.0), answered: self.answering.clone(), sent: self.sent.clone() });
             self.since_id = 0;
             let end = self.send(w, &format!("{c} TU DE {}", self.my), t);
             w.call_round(end, None);
@@ -1341,7 +1393,7 @@ impl Operator {
             } else {
                 self.stats.busts += 1;
             }
-            self.log.push(Qso { t, call: self.sent.clone(), ok, f: self.lock_f.unwrap_or(0.0) });
+            self.log.push(Qso { t, call: self.sent.clone(), ok, f: self.lock_f.unwrap_or(0.0), answered: self.answering.clone(), sent: self.sent.clone() });
             self.since_id += 1;
             let msg = if self.since_id >= self.id_every {
                 self.since_id = 0;
