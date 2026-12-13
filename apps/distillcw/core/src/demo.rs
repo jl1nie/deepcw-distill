@@ -36,8 +36,8 @@ pub struct Pitch {
 }
 
 impl Pitch {
-    /// A pileup worked by the skimmer. The user picks callers from ±1000 Hz; the engine hears
-    /// up to 1550 Hz (FS 3200), so ±650 Hz around 850 Hz for now.
+    /// A pileup worked by the skimmer: ±650 Hz around 850 Hz, all the band the engine hears
+    /// (FS 3200 by design: up to 1550 Hz; the user would pick from ±1000 Hz on the air).
     pub fn pileup() -> Self {
         Self { center: 850.0, span: 650.0, on_frac: 0.7, on_sd: 30.0, legacy: false }
     }
