@@ -93,6 +93,7 @@ class CWBatches(IterableDataset):
             dur = self.long_dur if is_long else float(r.choice(self.durations))
             n = int(dur * FS)
             audio, t_audio, targets, lengths, labeled, snrs, is_pile, skips = [], [], [], [], [], [], [], []
+            no_kd = []     # indices of clips the teacher can't be asked about (masked zero beat)
             for _ in range(self.batch_size):
                 if is_long:
                     c = synth.make_long_clip(r, dur)
@@ -133,6 +134,8 @@ class CWBatches(IterableDataset):
                     audio.append(a)
                     t_audio.append(ta)
                     is_pile.append(True)
+                    if c.masked:
+                        no_kd.append(len(audio) - 1)
                 else:
                     c = synth.make_clip(r, duration=dur, augment=True, empty_prob=self.empty_prob)
                     a = c.audio[:n] if len(c.audio) >= n else np.pad(c.audio, (0, n - len(c.audio)))
@@ -157,6 +160,7 @@ class CWBatches(IterableDataset):
                 "labeled": torch.tensor(labeled, dtype=torch.bool),
                 "snr": torch.tensor(snrs, dtype=torch.float32),
                 "pileup": torch.tensor(is_pile, dtype=torch.bool),
+                "no_kd": torch.tensor([i in no_kd for i in range(len(audio))], dtype=torch.bool),
                 "long": torch.tensor(is_long),
             }
             k = max(1, max(len(s) for s in skips))

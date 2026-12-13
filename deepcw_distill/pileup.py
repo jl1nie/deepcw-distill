@@ -54,6 +54,7 @@ class PileupClip:
     scene: str
     stations: list[Station] = field(default_factory=list)
     kd_skip: list = field(default_factory=list)
+    masked: bool = False      # zero-beat overlap nobody can separate (_make_zerobeat)
 
 
 def _keying(r: np.random.Generator, wpm: float) -> KeyingParams:
@@ -184,7 +185,8 @@ def _make_zerobeat(r: np.random.Generator, duration: float, target_snr: float | 
     mix = channel.fast_agc(mix, r, knee, att, dec)
     tgt = channel.fast_agc(tgt, r, knee, att, dec)
     skip = [sp for st in stations if st.target for sp in st.kd_skip]
-    return PileupClip(synth._normalise(mix), synth._normalise(tgt), label, t_snr, "zerobeat", stations, skip)
+    return PileupClip(synth._normalise(mix), synth._normalise(tgt), label, t_snr, "zerobeat", stations, skip,
+                      masked)
 
 
 def make_scene(r: np.random.Generator, duration: float = 12.0, scene: str | None = None,

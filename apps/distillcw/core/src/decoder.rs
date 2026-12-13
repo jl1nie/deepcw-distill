@@ -26,12 +26,38 @@ pub const BINS: usize = BIN1 - BIN0;
 pub struct Meta {
     pub chars: Vec<String>,
     pub blank_index: usize,
+    // streaming models (`*_stream.onnx`); a full-window model (DeepCW's own) has none of these
+    #[serde(default)]
     pub chunk_input_frames: usize,
+    #[serde(default)]
     pub chunk_encoder_frames: usize,
+    #[serde(default)]
     pub state_names: Vec<String>,
+    #[serde(default)]
     pub state_shapes: std::collections::HashMap<String, Vec<usize>>,
     #[serde(default)]
     pub lookahead_chunks: usize,
+    // full-window models (deepcw-engine's model.onnx / model_narrow.onnx)
+    #[serde(default)]
+    pub num_classes: usize,
+    #[serde(default = "default_lo")]
+    pub spectrogram_min_freq_hz: f64,
+    #[serde(default = "default_hi")]
+    pub spectrogram_max_freq_hz: f64,
+}
+
+fn default_lo() -> f64 {
+    400.0
+}
+fn default_hi() -> f64 {
+    1200.0
+}
+
+impl Meta {
+    /// A full-window model, decoded with DeepCW's own stitcher (`stitch.rs`).
+    pub fn full_window(&self) -> bool {
+        self.state_names.is_empty()
+    }
 }
 
 /// A loaded model, shared by every channel (each channel keeps its own state).
@@ -63,6 +89,15 @@ impl Model {
             .commit_from_memory(onnx)?;
         let out_names = session.outputs().iter().map(|o| o.name().to_string()).collect();
         Ok(Arc::new(Self { session: std::sync::Mutex::new(session), meta, out_names }))
+    }
+
+    /// A full-window model on one window: spectrogram [frames × bins]; returns log-probs.
+    pub fn run_full(&self, spec: &[f32], frames: usize, bins: usize) -> Result<(Vec<f32>, usize), Error> {
+        let inputs = ort::inputs!["spectrogram" => Tensor::from_array(([1usize, 1, frames, bins], spec.to_vec()))?];
+        let mut sess = self.session.lock().unwrap();
+        let out = sess.run(inputs)?;
+        let (shape, lp) = out["log_probs"].try_extract_tensor::<f32>()?;
+        Ok((lp.to_vec(), shape[2] as usize))
     }
 
     /// One step: spectrogram [chunk_input_frames × 65] and the state; returns log-probs
@@ -120,6 +155,8 @@ pub struct StreamingDecoder {
     pub events: Option<Vec<CharEvent>>,
     /// confidence (percent) of every character emitted, in order; the engine takes it
     pub conf_out: Vec<u8>,
+    /// DeepCW's own decoder, for a full-window model
+    stitch: Option<crate::stitch::Stitch>,
 }
 
 #[derive(Debug, Clone)]
@@ -166,6 +203,7 @@ impl StreamingDecoder {
             record_logp: None,
             events: None,
             conf_out: vec![],
+            stitch: m.full_window().then(|| crate::stitch::Stitch::new(model.clone())),
             model,
         }
     }
@@ -184,6 +222,21 @@ impl StreamingDecoder {
 
     /// Feed audio (3200 Hz); returns newly decoded text.
     pub fn push(&mut self, samples: &[f32]) -> Result<String, Error> {
+        if let Some(st) = &mut self.stitch {
+            let mut ev = vec![];
+            let s = st.push(samples, &mut ev, true)?;
+            self.frames_out = st.committed_end as i64;
+            for e in &ev {
+                if e.ch != " " {
+                    self.conf_out.push((e.prob * 100.0).round().clamp(0.0, 100.0) as u8);
+                }
+            }
+            if let Some(evs) = &mut self.events {
+                evs.extend(ev);
+            }
+            self.text += &s;
+            return Ok(s);
+        }
         self.buf.extend_from_slice(samples);
         let mut out = String::new();
         let mut spec = vec![Complex::new(0.0f32, 0.0); FFT];
@@ -282,6 +335,9 @@ impl StreamingDecoder {
     /// Fresh model state, then replay the recent chunks (frames_out is rewound so it stays
     /// aligned with the audio). The noise estimate is kept.
     pub fn reset(&mut self) -> Result<(), Error> {
+        if self.stitch.is_some() {
+            return Ok(()); // DeepCW's decoder has no reset
+        }
         self.resets += 1;
         let m = &self.model.meta;
         for s in self.state.iter_mut() {

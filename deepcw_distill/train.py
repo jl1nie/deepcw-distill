@@ -68,6 +68,9 @@ def parse_args():
     ap.add_argument("--zerobeat-frac", type=float, default=0.0,
                     help="share of the operating-scene clips that are DX pileups at zero beat (most callers "
                          "within ~30 Hz, comparable strengths; inseparable overlaps teach no guess)")
+    ap.add_argument("--zb-no-kd", action="store_true",
+                    help="no KL term on zero-beat clips whose wanted station is masked (the teacher hears the "
+                         "mix there, so its answer is ambiguous); they keep only the gated CTC label")
     ap.add_argument("--norm-causal", type=float, default=0.0,
                     help="share of clips whose student features use the streaming (past 6 s) noise reference")
     ap.add_argument("--norm-jitter-p", type=float, default=0.0,
@@ -392,6 +395,8 @@ def main():
             tt = torch.arange(s_lp.shape[1], device=device) * 0.03
             on = (sk[..., :1] >= 0) & (tt >= sk[..., :1] - 0.1) & (tt <= sk[..., 1:] + 0.25 + 0.03 * a.kd_delay)
             kd_mask = kd_mask * (~on.any(1)).float()
+        if a.zb_no_kd and "no_kd" in batch:
+            kd_mask = kd_mask * (~batch["no_kd"].to(device)).float()[:, None]
         if is_long:
             kd = torch.zeros((), device=device)
         elif a.kd_delay > 0:
