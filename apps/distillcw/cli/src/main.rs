@@ -7,6 +7,8 @@
 
 use std::process::ExitCode;
 
+mod score;
+
 use distillcw_core::{
     decoder::Model,
     engine::{Config, Engine},
@@ -37,6 +39,9 @@ fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let mut calls_path: Option<String> = None;
     let mut rounds = distillcw_core::demo::Rounds::Tx;
     let mut seed = 0u64;
+    let mut score = false;
+    // detector / channel settings (default: the engine's)
+    let mut tune = Config::default();
     while let Some(a) = args.next() {
         match a.as_str() {
             "--model" => model = args.next(),
@@ -45,12 +50,17 @@ fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             "--oracle" => oracle = true,
             "--few" => snp = true,
             "--calls" => calls_path = args.next(),
+            "--score" => score = true,
+            "--thresh" => tune.thresh_db = args.next().ok_or("--thresh needs dB")?.parse()?,
+            "--max-ch" => tune.max_channels = args.next().ok_or("--max-ch needs a number")?.parse()?,
+            "--bw" => tune.bw = args.next().ok_or("--bw needs Hz")?.parse()?,
+            "--close-after" => tune.close_after = args.next().ok_or("--close-after needs seconds")?.parse()?,
             "--seed" => seed = args.next().ok_or("--seed needs a number")?.parse()?,
             "--rounds" => rounds = args.next().ok_or("--rounds needs tx, gap or gap:SECONDS")?.parse()?,
             "--wpm" => wpm = args.next().ok_or("--wpm needs a speed")?.parse::<f64>()?,
             "--demo" => demo = Some(args.next().ok_or("--demo needs minutes")?.parse::<f64>()?),
             "-h" | "--help" => {
-                println!("usage: distillcw-cli FILE.wav [--model M_stream.onnx] [--single HZ] [--no-reset]\n       distillcw-cli --demo MINUTES [--few] [--oracle] [--wpm N] [--calls ALLCALL7.TXT] [--rounds tx|gap[:S]] [--seed N]\n       (a simulated pileup worked from the skimmer's copy; --few: a few callers, worked in single mode;\n        --rounds: where the picker starts a round of calls: our transmission's end (tx, default) or\n        the first character after S seconds with none on the band (gap, 1.6 s), as a receive-only decoder)");
+                println!("usage: distillcw-cli FILE.wav [--model M_stream.onnx] [--single HZ] [--no-reset]\n       distillcw-cli --demo MINUTES [--few] [--oracle] [--wpm N] [--calls ALLCALL7.TXT] [--rounds tx|gap[:S]] [--seed N]\n       [--score] [--thresh DB] [--max-ch N] [--bw HZ] [--close-after S]   (--score: the copy against the truth)\n       (a simulated pileup worked from the skimmer's copy; --few: a few callers, worked in single mode;\n        --rounds: where the picker starts a round of calls: our transmission's end (tx, default) or\n        the first character after S seconds with none on the band (gap, 1.6 s), as a receive-only decoder)");
                 return Ok(());
             }
             _ => wav = Some(a),
@@ -72,7 +82,7 @@ fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             None => vec![],
         };
         eprintln!("callsigns: {}", path.as_ref().map(|p| format!("{} from {}", calls.len(), p.display())).unwrap_or("made up".into()));
-        return run_demo(&model, minutes, reset, oracle, wpm, calls, snp, rounds, seed);
+        return run_demo(&model, minutes, reset, oracle, wpm, calls, snp, rounds, seed, score, tune);
     }
     let wav = wav.ok_or("no input file (distillcw-cli --help)")?;
     let mut src = WavReader::open(&wav)?;
@@ -106,12 +116,16 @@ fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     Ok(())
 }
 
-fn run_demo(model: &str, minutes: f64, reset: Option<f64>, oracle: bool, wpm: f64, calls: Vec<String>, few: bool, rounds: distillcw_core::demo::Rounds, seed: u64) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+fn run_demo(model: &str, minutes: f64, reset: Option<f64>, oracle: bool, wpm: f64, calls: Vec<String>, few: bool, rounds: distillcw_core::demo::Rounds, seed: u64, score: bool, tune: Config) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     use distillcw_core::demo::Demo;
-    let mut e = Engine::new(Model::load(model)?, Config { reset_after: reset, lo: 200.0, hi: 1200.0, ..Config::default() });
+    let mut e = Engine::new(Model::load(model)?, Config { reset_after: reset, lo: 200.0, hi: 1200.0, ..tune });
     // few: a quiet frequency worked with the single decoder
     let mut d = if few { Demo::new(seed, "XX9DX", wpm, 2.0, 4, 3, calls) } else { Demo::new(seed, "XX9DX", wpm, 6.0, 60, 10, calls) };
     d.set_rounds(rounds);
+    if score {
+        d.copied = Some(vec![]);
+    }
+    let mut truth: Vec<score::Sent> = vec![];
     if few && std::env::var_os("DISTILLCW_FEW_SKIMMER").is_none() {
         e.set_single_auto();
     }
@@ -139,11 +153,22 @@ fn run_demo(model: &str, minutes: f64, reset: Option<f64>, oracle: bool, wpm: f6
                 eprintln!("{}     <<< {:>8} {:5.0} Hz {:+4.0} dB  {}", mmss(x.t0), x.who, x.f, x.snr, x.text);
             }
         }
+        if score {
+            let t = d.t();
+            for x in d.world.txs.iter().filter(|x| !x.who.is_empty() && x.t1 > t - 0.1 && x.t1 <= t) {
+                let words: Vec<(String, f64)> = x.text.split_whitespace().map(String::from).zip(x.word_ends.iter().copied()).collect();
+                let cut = x.text.split_whitespace().nth(words.len()).map(String::from);
+                truth.push(score::Sent { who: x.who.clone(), f: x.f, snr: x.snr, t0: x.t0, t1: x.t1, words, cut });
+            }
+        }
         for s in &d.op.sends[shown.min(d.op.sends.len())..] {
             let ch: Vec<String> = e.channels.iter().map(|c| format!("{:.0}:{}", c.f, c.lines.last().map(|l| l.text.trim()).unwrap_or(""))).collect();
             println!("{} >>> {:<24} [{}]", mmss(s.t), s.text, ch.join(" | "));
         }
         shown = d.op.sends.len();
+    }
+    if let Some(c) = &d.copied {
+        score::report(c, &truth, "XX9DX");
     }
     let s = &d.op.stats;
     println!("{:?}", s);

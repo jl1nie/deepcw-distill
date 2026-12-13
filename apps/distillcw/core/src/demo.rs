@@ -656,7 +656,7 @@ fn split_runon(k: &Token, my: &str) -> Vec<Token> {
     cuts.into_iter().map(|text| Token { text, ..k.clone() }).collect()
 }
 
-fn is_call(w: &str, my: &str) -> bool {
+pub fn is_call(w: &str, my: &str) -> bool {
     if w == my || EXCH.contains(&w) {
         return false;
     }
@@ -1334,6 +1334,8 @@ impl Operator {
 pub struct Demo {
     pub world: World,
     pub op: Operator,
+    /// when set, every word the decoder copied (read as the operator reads it), for scoring
+    pub copied: Option<Vec<Token>>,
     ears: Listener,
     t: f64,
 }
@@ -1345,6 +1347,7 @@ impl Demo {
         Self {
             world: World::new(seed, my, rate, backlog, max_callers, calls),
             op: Operator::new(my, wpm),
+            copied: None,
             ears: Listener::default(),
             t: 0.0,
         }
@@ -1392,6 +1395,9 @@ impl Demo {
         }
         let my = self.op.my.clone();
         let h = self.ears.take(e, &my);
+        if let Some(c) = self.copied.as_mut() {
+            c.extend(h.words.iter().flat_map(|k| split_runon(k, &my)));
+        }
         self.op.pending = h.pending.clone();
         self.op.picker.pending = h.pending;
         self.op.step(&mut self.world, self.t, h.words, &h.chars);
