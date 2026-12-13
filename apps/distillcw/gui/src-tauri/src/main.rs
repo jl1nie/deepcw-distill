@@ -17,7 +17,7 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 mod player;
 use distillcw_core::{
     decoder::Model,
-    demo::{edit_distance, find_allcall7, load_callsigns, Demo, Listener, PickAdvice, PickView, Picker, Qso, Rounds, Sent, Stats},
+    demo::{Pitch, edit_distance, find_allcall7, load_callsigns, Demo, Listener, PickAdvice, PickView, Picker, Qso, Rounds, Sent, Stats},
     engine::{Closed, Config, Engine, Line, Mode, WF_FFT},
     resample::Resampler,
     wav::WavReader,
@@ -134,6 +134,8 @@ struct DemoDto {
     calls_from: String,
     /// the station we are answering now: (call as we copied it, frequency)
     working: Option<(String, f64)>,
+    /// the band the callers fall in, Hz
+    band: (f64, f64),
     /// the engine channel of that station (it may have closed since)
     working_ch: Option<u64>,
 }
@@ -170,6 +172,7 @@ fn demo_dto(run: &DemoRun, calls_from: &str) -> DemoDto {
         waiting: d.world.pool.len(),
         calls_from: calls_from.into(),
         working: (op.state == distillcw_core::demo::State::Exchange).then(|| (op.sent.clone(), op.lock_f.unwrap_or(0.0))),
+        band: d.world.pitch.band(),
         working_ch: if op.state == distillcw_core::demo::State::Exchange { op.lock_ch } else { None },
     }
 }
@@ -254,11 +257,16 @@ fn input_devices() -> Result<Vec<String>, String> {
 fn start(app: AppHandle, state: State<'_, AppState>, source: Source, settings: Settings) -> Result<(), String> {
     stop(state.clone());
     let model = model(&app, &state)?;
-    let demo_band = matches!(source, Source::Demo { .. });
+    // the demo's callers fall in its pitch model's band
+    let demo_band = match &source {
+        Source::Demo { few: true, .. } => Some(Pitch::single().band()),
+        Source::Demo { .. } => Some(Pitch::pileup().band()),
+        _ => None,
+    };
     let cfg = Config {
         bw: settings.bw,
-        lo: if demo_band { 200.0 } else { settings.lo },
-        hi: if demo_band { 1200.0 } else { settings.hi },
+        lo: demo_band.map_or(settings.lo, |b| b.0),
+        hi: demo_band.map_or(settings.hi, |b| b.1),
         thresh_db: settings.thresh_db,
         max_channels: settings.max_channels,
         reset_after: settings.reset.then_some(4.0),
@@ -351,9 +359,9 @@ impl Input {
                 };
                 // few: a quiet frequency, a few callers at a time, worked with the single decoder
                 let d = if *few {
-                    DemoRun { d: Box::new(Demo::new(*seed, "XX9DX", *wpm, *rate, 4, 3, calls)), few: true }
+                    DemoRun { d: Box::new(Demo::new(*seed, "XX9DX", *wpm, *rate, 4, 3, calls, Pitch::single())), few: true }
                 } else {
-                    DemoRun { d: Box::new(Demo::new(*seed, "XX9DX", *wpm, *rate, 60, 10, calls)), few: false }
+                    DemoRun { d: Box::new(Demo::new(*seed, "XX9DX", *wpm, *rate, 60, 10, calls, Pitch::pileup())), few: false }
                 };
                 Input::Demo { d, speed: *speed, calls_from }
             }

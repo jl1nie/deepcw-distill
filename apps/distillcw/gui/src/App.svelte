@@ -352,7 +352,7 @@
 
 <main>
   <div class="right">
-    <WaterfallPanel bind:this={wf} lo={demo ? 200 : lo} hi={demo ? 1200 : hi} {bw} truth={demo?.on_air ?? []} txing={!!demo?.sending} markers={channels} {focus} {running} bind:height={wfHeight}
+    <WaterfallPanel bind:this={wf} lo={demo ? demo.band[0] : lo} hi={demo ? demo.band[1] : hi} {bw} truth={demo?.on_air ?? []} txing={!!demo?.sending} markers={channels} {focus} {running} bind:height={wfHeight}
       onpick={single} onfocus={(id) => (focus = id)} />
     <div class="lower" class:demo={!!demo}>
       {#if demo}

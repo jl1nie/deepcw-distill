@@ -20,6 +20,46 @@ use crate::engine::Engine;
 use crate::FS;
 
 pub const PITCH: f64 = 700.0;
+
+/// Where callers' pitches fall. Most call on our frequency (zero beat, `on_sd` off); skilled
+/// operators call off it on purpose, anywhere within `span` of `center` (user, 2026-12-13).
+#[derive(Debug, Clone, Copy)]
+pub struct Pitch {
+    /// our pitch: where zero-beat callers are heard
+    pub center: f64,
+    pub span: f64,
+    /// share of callers on our frequency
+    pub on_frac: f64,
+    pub on_sd: f64,
+    /// the old model instead: normal around `center`, sd 150 Hz, cut at ±450 Hz
+    pub legacy: bool,
+}
+
+impl Pitch {
+    /// A pileup worked by the skimmer. The user picks callers from ±1000 Hz; the engine hears
+    /// up to 1550 Hz (FS 3200), so ±650 Hz around 850 Hz for now.
+    pub fn pileup() -> Self {
+        Self { center: 850.0, span: 650.0, on_frac: 0.7, on_sd: 30.0, legacy: false }
+    }
+    /// A single-station receiver: the 500 Hz crystal filter passes ±250 Hz.
+    pub fn single() -> Self {
+        Self { center: 700.0, span: 250.0, on_frac: 0.7, on_sd: 30.0, legacy: false }
+    }
+    pub fn legacy() -> Self {
+        Self { center: PITCH, span: 450.0, on_frac: 0.0, on_sd: 0.0, legacy: true }
+    }
+    /// The band the skimmer should listen to.
+    pub fn band(&self) -> (f64, f64) {
+        ((self.center - self.span - 60.0).max(150.0), (self.center + self.span + 60.0).min(1550.0))
+    }
+    fn draw(&self, r: &mut Rng) -> f64 {
+        if self.legacy {
+            return self.center + (150.0 * r.normal()).clamp(-450.0, 450.0);
+        }
+        let d = if r.random() < self.on_frac { (self.on_sd * r.normal()).clamp(-self.span, self.span) } else { r.uniform(-self.span, self.span) };
+        self.center + d
+    }
+}
 const MORSE: &[(char, &str)] = &[
     ('A', ".-"), ('B', "-..."), ('C', "-.-."), ('D', "-.."), ('E', "."), ('F', "..-."), ('G', "--."),
     ('H', "...."), ('I', ".."), ('J', ".---"), ('K', "-.-"), ('L', ".-.."), ('M', "--"), ('N', "-."),
@@ -309,6 +349,7 @@ pub struct World {
     pub pool: Vec<Caller>,
     pub txs: VecDeque<Tx>,
     seen: HashSet<String>,
+    pub pitch: Pitch,
     next_arrival: f64,
     last_cycle: Vec<(f64, String)>,
     pos: usize,
@@ -316,8 +357,9 @@ pub struct World {
 
 impl World {
     /// `calls`: real callsigns to draw from (empty: made up).
-    pub fn new(seed: u64, my: &str, rate: f64, backlog: usize, max_callers: usize, calls: Vec<String>) -> Self {
+    pub fn new(seed: u64, my: &str, rate: f64, backlog: usize, max_callers: usize, calls: Vec<String>, pitch: Pitch) -> Self {
         let mut w = Self {
+            pitch,
             r: Rng::new(seed),
             calls,
             my: my.into(),
@@ -349,7 +391,7 @@ impl World {
         let r = &mut self.r;
         let u = r.random();
         let snr = if u < 0.10 { r.uniform(20.0, 32.0) } else if u < 0.30 { r.uniform(-12.0, -3.0) } else { r.uniform(-3.0, 12.0) };
-        let f = PITCH + (150.0 * r.normal()).clamp(-450.0, 450.0);
+        let f = self.pitch.draw(r);
         let kp = Keying::caller(r);
         let fade = if r.random() < 0.3 {
             None
@@ -420,7 +462,7 @@ impl World {
             text: text.into(),
             t0,
             t1,
-            f: PITCH,
+            f: self.pitch.center,
             snr: 0.0,
             wpm: k.wpm,
             word_ends: vec![],
@@ -1282,7 +1324,7 @@ impl Operator {
             } else {
                 self.stats.busts += 1;
             }
-            self.log.push(Qso { t, call: c.clone(), ok, f: self.lock_f.unwrap_or(PITCH) });
+            self.log.push(Qso { t, call: c.clone(), ok, f: self.lock_f.unwrap_or(0.0) });
             self.since_id = 0;
             let end = self.send(w, &format!("{c} TU DE {}", self.my), t);
             w.call_round(end, None);
@@ -1299,7 +1341,7 @@ impl Operator {
             } else {
                 self.stats.busts += 1;
             }
-            self.log.push(Qso { t, call: self.sent.clone(), ok, f: self.lock_f.unwrap_or(PITCH) });
+            self.log.push(Qso { t, call: self.sent.clone(), ok, f: self.lock_f.unwrap_or(0.0) });
             self.since_id += 1;
             let msg = if self.since_id >= self.id_every {
                 self.since_id = 0;
@@ -1343,9 +1385,9 @@ pub struct Demo {
 impl Demo {
     /// `rate`: new callers a minute; `backlog`: stations already waiting at the first CQ.
     /// `wpm`: our own speed (qsosim: 25).
-    pub fn new(seed: u64, my: &str, wpm: f64, rate: f64, backlog: usize, max_callers: usize, calls: Vec<String>) -> Self {
+    pub fn new(seed: u64, my: &str, wpm: f64, rate: f64, backlog: usize, max_callers: usize, calls: Vec<String>, pitch: Pitch) -> Self {
         Self {
-            world: World::new(seed, my, rate, backlog, max_callers, calls),
+            world: World::new(seed, my, rate, backlog, max_callers, calls, pitch),
             op: Operator::new(my, wpm),
             copied: None,
             ears: Listener::default(),

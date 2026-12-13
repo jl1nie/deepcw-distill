@@ -334,7 +334,7 @@ python scripts/stream_decode.py export/st96_stream.onnx --w1aw data/w1aw/eval.np
 cd apps/distillcw
 cargo test --release -p distillcw-core         # Python 参照実装との一致（tests/data は scripts/make_distillcw_golden.py で作る）
 cargo run --release -p distillcw-cli -- file.wav       # WAV をデコードしてチャネルごとに表示
-cargo run --release -p distillcw-cli -- --demo 10 [--few] [--oracle] [--wpm 30] [--rounds tx|gap[:秒]] [--seed N]   # デモを画面なしで 10 分（--few は Single、--oracle は理想デコーダー、--rounds はピッカーのラウンドの区切り方）
+cargo run --release -p distillcw-cli -- --demo 10 [--few] [--oracle] [--wpm 30] [--rounds tx|gap[:秒]] [--seed N] [--score] [--pitch real|legacy] [--span HZ] [--on-frac F] [--callers N]   # デモを画面なしで 10 分（--few は Single、--oracle は理想デコーダー、--rounds はピッカーのラウンドの区切り方、--score は受信内容を正解と照合、--pitch 以降は呼ぶ局のピッチの散らばりと同時に呼ぶ局数）
 cd gui && npm install && npx tauri build             # インストーラ（Windows: NSIS、macOS: dmg）
 ```
 

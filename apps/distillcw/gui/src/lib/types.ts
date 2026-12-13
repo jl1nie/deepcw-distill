@@ -35,6 +35,8 @@ export interface DemoDto {
   working: [string, number] | null;
   /** the engine channel of the station we answer, if known */
   working_ch: number | null;
+  /** the band the callers fall in, Hz */
+  band: [number, number];
 }
 
 /** A call or fragment of the current round (the picker's view). conf is 0..1. */
