@@ -4,12 +4,11 @@
   import { open } from '@tauri-apps/plugin-dialog';
   import { onMount } from 'svelte';
   import WaterfallPanel from './lib/WaterfallPanel.svelte';
-  import ChannelList from './lib/ChannelList.svelte';
   import FocusPanel from './lib/FocusPanel.svelte';
   import LogTable, { type Row } from './lib/LogTable.svelte';
   import OperatorPanel from './lib/OperatorPanel.svelte';
   import PickPanel from './lib/PickPanel.svelte';
-  import { SpecStore, clean, cleanConf, mmss, workingId } from './lib/store';
+  import { SpecStore, clean, cleanConf, mmss } from './lib/store';
   import type { ChannelDto, DemoDto, PickDto, Snapshot } from './lib/types';
 
   // ---- settings (kept between runs in localStorage)
@@ -60,7 +59,8 @@
   const store = new SpecStore();
   let wf = $state<WaterfallPanel>();
 
-  const workId = $derived(workingId(channels, demo));
+  // the picked station's call, when the Channel panel shows its channel
+  const pickedCall = $derived(pick?.picked && pick.picked.ch === focus ? pick.picked.text : null);
   const focused = $derived(channels.find((c) => c.id === focus) ?? null);
   const status = $derived(error ? 'error' : running ? 'run' : 'off');
 
@@ -351,22 +351,19 @@
 {/if}
 
 <main>
-  <aside>
-    <ChannelList {channels} {store} {tick} {focus} working={demo?.working ?? null} {workId} onfocus={(id) => (focus = id)} onclose={closeCh} />
-  </aside>
   <div class="right">
     <WaterfallPanel bind:this={wf} lo={demo ? 200 : lo} hi={demo ? 1200 : hi} {bw} truth={demo?.on_air ?? []} txing={!!demo?.sending} markers={channels} {focus} {running} bind:height={wfHeight}
       onpick={single} onfocus={(id) => (focus = id)} />
     <div class="lower" class:demo={!!demo}>
       {#if demo}
         <div class="pair three">
-          <FocusPanel ch={focused} {store} {tick} {bw} {mode} />
+          <FocusPanel ch={focused} {store} {tick} {bw} {mode} call={pickedCall} onclose={closeCh} />
           <PickPanel p={pick} now={t} working={demo.working} onfocus={(id) => (focus = id)} />
           <OperatorPanel d={demo} {t} {channels} />
         </div>
       {:else}
         <div class="pair">
-          <FocusPanel ch={focused} {store} {tick} {bw} {mode} />
+          <FocusPanel ch={focused} {store} {tick} {bw} {mode} call={pickedCall} onclose={closeCh} />
           <PickPanel p={pick} now={t} onfocus={(id) => (focus = id)} />
         </div>
       {/if}
@@ -402,8 +399,7 @@
   .popover .dev { max-width: 170px; }
   .small { font-size: 12px; margin: 0; }
   .error { display: flex; justify-content: space-between; align-items: center; background: var(--err-bg); border-bottom: 1px solid var(--err-line); padding: 6px 12px; }
-  main { flex: 1; display: grid; grid-template-columns: 290px 1fr; min-height: 0; }
-  aside { border-right: 1px solid var(--line); background: var(--bg); min-height: 0; }
+  main { flex: 1; display: grid; grid-template-columns: 1fr; min-height: 0; }
   .right { display: flex; flex-direction: column; gap: 8px; padding: 8px; min-height: 0; min-width: 0; }
   .lower { flex: 1; display: grid; grid-template-rows: minmax(170px, 1fr) minmax(150px, 1.2fr); gap: 8px; min-height: 0; }
   .lower.demo { grid-template-rows: minmax(230px, 1fr) minmax(200px, 1.3fr); }

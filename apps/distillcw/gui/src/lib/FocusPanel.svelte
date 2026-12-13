@@ -5,7 +5,10 @@
   import { LOW_CONF, SPEC_COLS, cleanConf, drawSpec, mmss, type SpecStore } from './store';
   import { SPEC_BINS, type ChannelDto } from './types';
 
-  let { ch, store, tick, bw, mode = 'skimmer' }: { ch: ChannelDto | null; store: SpecStore; tick: number; bw: number; mode?: 'skimmer' | 'single' } = $props();
+  let { ch, store, tick, bw, mode = 'skimmer', call = null, onclose }: {
+    ch: ChannelDto | null; store: SpecStore; tick: number; bw: number; mode?: 'skimmer' | 'single';
+    call?: string | null; onclose?: (id: number) => void;
+  } = $props();
 
   let canvas = $state<HTMLCanvasElement>();
   let textEl = $state<HTMLDivElement>();
@@ -29,10 +32,13 @@
   {#if ch}
     <div class="bar">
       <h2>Channel</h2>
+      {#if call}<span class="call mono" title="The station picked up">{call}</span>{/if}
       <span class="f mono">{ch.f.toFixed(1)} Hz</span>
       {#if ch.pinned}<span class="tag pin">single · pinned</span>{:else}<span class="tag">{mode} · AFC</span>{/if}
       <span class="muted small">level {ch.level_db.toFixed(0)} dB</span>
       {#if ch.resets}<span class="muted small">resets {ch.resets}</span>{/if}
+      <span class="spacer"></span>
+      {#if onclose}<button class="x" title="Close this channel" onclick={() => onclose(ch.id)}>×</button>{/if}
     </div>
     <div class="body">
       <div class="spec">
@@ -59,7 +65,7 @@
       </div>
     </div>
   {:else}
-    <div class="bar"><h2>Channel</h2><span class="muted small">pick a channel on the left or on the waterfall</span></div>
+    <div class="bar"><h2>Channel</h2><span class="muted small">no channel yet: a picked station shows here; click a channel on the waterfall, the log or Pick to look at it</span></div>
   {/if}
 </section>
 
@@ -70,7 +76,10 @@
   .small { font-size: 12px; }
   .tag { font-size: 11px; padding: 1px 6px; border-radius: 10px; background: var(--alt); color: var(--muted); }
   .tag.pin { background: var(--pin); color: #fff; }
-  .body { display: grid; grid-template-columns: minmax(260px, 1.1fr) 1fr; gap: 10px; padding: 8px 10px; min-height: 0; flex: 1; }
+  .call { font-size: 20px; font-weight: 700; color: var(--tx); background: #2b2410; padding: 0 8px; border-radius: 4px; letter-spacing: 0.05em; }
+  .spacer { flex: 1; }
+  .x { border: none; background: none; color: var(--muted); padding: 0 4px; font-size: 16px; }
+  .body { display: grid; grid-template-columns: 200px 1fr; gap: 10px; padding: 8px 10px; min-height: 0; flex: 1; }
   .spec { display: flex; flex-direction: column; min-height: 0; }
   .plot { flex: 1; display: flex; gap: 4px; min-height: 110px; }
   .axis { position: relative; width: 32px; font-size: 10px; }
