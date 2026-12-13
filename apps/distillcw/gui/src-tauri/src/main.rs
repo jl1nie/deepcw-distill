@@ -17,7 +17,7 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 mod player;
 use distillcw_core::{
     decoder::Model,
-    demo::{edit_distance, find_allcall7, load_callsigns, Demo, Listener, PickView, Picker, Qso, Rounds, Sent, Stats},
+    demo::{edit_distance, find_allcall7, load_callsigns, Demo, Listener, PickAdvice, PickView, Picker, Qso, Rounds, Sent, Stats},
     engine::{Closed, Config, Engine, Line, Mode, WF_FFT},
     resample::Resampler,
     wav::WavReader,
@@ -526,7 +526,14 @@ fn worker(app: &AppHandle, mut e: Engine, input: Input, rx: mpsc::Receiver<Cmd>,
             last_emit = Instant::now();
             let pos = wav.as_ref().map(|r| (r.position(), r.duration));
             let pick = Some(match demo.as_ref() {
-                Some(d) => pick_truth(d, d.d.op.picker.view(e.t())),
+                Some(d) => {
+                    // demo: the station picked up is the one the operator works, until it logs it
+                    let op = &d.d.op;
+                    let mut v = op.picker.view(e.t());
+                    v.picked = (op.state == distillcw_core::demo::State::Exchange)
+                        .then(|| PickAdvice { text: op.sent.clone(), f: op.lock_f.unwrap_or(0.0), ch: op.lock_ch, partial: false });
+                    pick_truth(d, v)
+                }
                 None => PickDto { view: picker.view(e.t()), truth: None },
             });
             cpu0 = emit(app, &mut e, &mut sent, &mut closed_sent, cpu0, pos, demo.as_ref().map(|d| (d, calls_from.as_str())), pick);

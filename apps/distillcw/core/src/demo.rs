@@ -759,6 +759,8 @@ pub struct Heard {
     pub pending: Vec<Token>,
     /// when characters were decoded (any channel)
     pub chars: Vec<f64>,
+    /// the engine's time now
+    pub now: f64,
 }
 
 /// Turns the engine's character events into words, channel by channel.
@@ -774,7 +776,7 @@ impl Listener {
         let mut chars = vec![];
         let words = collect_tokens(e, &mut self.asm, &mut chars);
         let pending = pending_tokens(e, &self.asm).iter().flat_map(|k| split_runon(k, my)).collect();
-        Heard { words, pending, chars }
+        Heard { words, pending, chars, now: e.t() }
     }
 }
 
@@ -857,6 +859,10 @@ pub struct PickView {
     /// something was copied this round (over and no advice: AGN?)
     pub active: bool,
     pub advice: Option<PickAdvice>,
+    /// the station picked up, kept through its QSO (rounds come and go meanwhile). A receive-
+    /// only decoder cannot see the QSO end: it keeps the last call advised until it advises
+    /// another; the demo replaces it with the station the operator is working.
+    pub picked: Option<PickAdvice>,
     pub words: Vec<PickWord>,
 }
 
@@ -886,11 +892,13 @@ pub struct Picker {
     /// words on screen not yet ended
     pub pending: Vec<Token>,
     last_char: f64,
+    /// the last call advised (see `PickView::picked`)
+    held: Option<PickAdvice>,
 }
 
 impl Picker {
     pub fn new(my: &str, rounds: Rounds) -> Self {
-        Self { my: my.into(), theta: 0.9, strong_db: 15.0, rounds, from: 0.0, n_rounds: 0, words: vec![], pending: vec![], last_char: -1e9 }
+        Self { my: my.into(), theta: 0.9, strong_db: 15.0, rounds, from: 0.0, n_rounds: 0, words: vec![], pending: vec![], last_char: -1e9, held: None }
     }
 
     fn begin(&mut self, t: f64) {
@@ -926,14 +934,23 @@ impl Picker {
         self.activity(&h.chars);
         self.feed(&words);
         self.pending = h.pending;
+        let over = h.now - self.last_char >= Self::OVER;
+        if let Some(Advice::Call(k)) = self.advice(over) {
+            if self.held.as_ref().is_none_or(|a| a.text != k.text) {
+                self.held = Some(PickAdvice { text: k.text, f: k.f, ch: k.ch, partial: false });
+            }
+        }
     }
+
+    /// No character on the band for this long: the burst looks over (the decoder's guess; the
+    /// demo's operator goes by ear).
+    const OVER: f64 = 1.3;
 
     /// For the screen: this round's calls and fragments, earliest first, and the advice. The
     /// burst counts as over after `OVER` s with no character on the band (the decoder's guess;
     /// the demo's operator goes by ear).
     pub fn view(&self, now: f64) -> PickView {
-        const OVER: f64 = 1.3;
-        let over = now - self.last_char >= OVER;
+        let over = now - self.last_char >= Self::OVER;
         let cands = self.calls(over);
         let advice = self.advice(over);
         let pending: Vec<&Token> = self.pending.iter().collect();
@@ -971,7 +988,7 @@ impl Picker {
             };
             PickAdvice { text: k.text, f: k.f, ch: k.ch, partial }
         });
-        PickView { from: self.from, over, active: self.last_char >= self.from - 0.2, advice, words }
+        PickView { from: self.from, over, active: self.last_char >= self.from - 0.2, advice, picked: self.held.clone(), words }
     }
 
     /// Words that have ended.

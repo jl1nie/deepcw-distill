@@ -12,6 +12,7 @@
   const age = $derived(p ? Math.max(0, now - p.from) : 0);
   const advice = $derived.by(() => {
     if (!p) return null;
+    if (p.picked) return { text: p.picked.text, kind: 'picked' };
     if (p.advice) return { text: p.advice.partial ? `${p.advice.text}?` : p.advice.text, kind: p.advice.partial ? 'partial' : 'call' };
     if (p.over && p.active) return { text: 'AGN?', kind: 'agn' };
     return null;
@@ -26,10 +27,11 @@
       <span class="state" class:over={p.over}>{p.over ? 'quiet' : p.active ? 'calling' : 'waiting'}</span>
     {/if}
   </div>
-  <div class="advice mono {advice?.kind ?? ''}" title="The station to pick up now">
+  <div class="advice mono {advice?.kind ?? ''}" title={p?.picked ? 'Picked up: kept until its QSO ends' : 'The station to pick up now'}>
     {#if advice}
-      <span class="lbl">▶</span>{advice.text}
-      {#if p?.advice}<span class="muted small">{p.advice.f.toFixed(0)} Hz</span>{/if}
+      <span class="lbl">{p?.picked ? 'QSO' : '▶'}</span>{advice.text}
+      {#if p?.picked}<span class="muted small">{p.picked.f.toFixed(0)} Hz</span>
+      {:else if p?.advice}<span class="muted small">{p.advice.f.toFixed(0)} Hz</span>{/if}
     {:else}
       <span class="muted">—</span>
     {/if}
@@ -81,7 +83,8 @@
   .small { font-size: 11px; }
   .advice { display: flex; align-items: baseline; gap: 10px; padding: 8px 12px; font-size: 24px; font-weight: 700; letter-spacing: 0.06em; border-bottom: 1px solid var(--line); min-height: 50px; }
   .advice .lbl { font-size: 14px; color: var(--muted); }
-  .advice.call { color: var(--tx); }
+  .advice.call, .advice.picked { color: var(--tx); }
+  .advice.picked { background: #2b2410; }
   .advice.partial { color: var(--warn); }
   .advice.agn { color: var(--muted); }
   .list { overflow-y: auto; flex: 1; min-height: 0; }

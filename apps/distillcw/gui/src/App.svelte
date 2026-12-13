@@ -218,9 +218,9 @@
     store.keep(new Set(s.channels.map((c) => c.id)));
     channels = s.channels;
     if (focus !== null && !s.channels.some((c) => c.id === focus)) focus = null;
-    // the picker advises a station: focus its channel and keep it there (through the QSO)
-    // until it advises another one; a click can still look elsewhere meanwhile
-    const a = s.pick?.advice ?? null;
+    // a station is picked up: focus its channel and keep it there through its QSO (until
+    // another is picked); a click can still look elsewhere meanwhile
+    const a = s.pick?.picked ?? null;
     if (a && a.ch !== null && `${a.text}@${a.ch}` !== lastAdvice && s.channels.some((c) => c.id === a.ch)) {
       focus = a.ch;
       lastAdvice = `${a.text}@${a.ch}`;
