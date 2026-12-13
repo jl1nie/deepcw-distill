@@ -4,44 +4,83 @@
 
 A small, streaming CW (Morse) decoder distilled from
 [DeepCW](https://github.com/e04/deepcw-engine), and **DistillCW**, a desktop CW skimmer
-built on it.
+built on it for DX pileups.
 
-- **The model** (st96la_c): about 0.92 M parameters, a quarter of DeepCW's size. It decodes
-  as the audio arrives, 0.48 s at a time, with at most about 1 s of delay, and needs about
-  1.6 ms of one CPU core per second of audio. It reads strong signals without error and
-  makes fewer errors than DeepCW on weak signals (around −15 dB) and in pileups.
-- **The app**, DistillCW: decodes every CW signal in the receiver's passband at once
-  (skimmer), or follows one station (single). It runs on Windows, macOS and Linux, and its
-  picker suggests which caller to work in a pileup.
+- **The model** (st96la_c) decodes as the audio arrives, 0.48 s at a time, and is a quarter
+  of DeepCW's size. It reads strong signals without error, and makes fewer errors than
+  DeepCW on weak signals and in pileups.
+- **The app**, DistillCW, decodes every CW signal in the receiver's passband at once
+  (Skimmer) or follows one station (Single), and its picker suggests whom to work in a
+  pileup. Windows and macOS builds are ready to download; on Linux, build it from source.
 
-| In a simulated 10-minute DX pileup (QSOs an hour) | Pileup, 10 callers at once | Single decoder, a few callers |
+## Results
+
+Simulated 10-minute DX pileups, worked automatically from nothing but what the decoder
+copied (QSOs an hour; mean of 30 runs, 60 for Single):
+
+| Decoder | Pileup, 10 callers at once | Single, a few callers |
 |---|---|---|
-| Ideal decoder (copies every call perfectly) | 278 | 139 |
-| Realistic ceiling (cannot read calls overlapped within 10 Hz and 3 dB) | 269 | 134 |
-| **DistillCW** | **175** | **120** |
+| Ideal (copies every call perfectly) | 278 | 139 |
+| Realistic ceiling (cannot separate calls within 10 Hz and 3 dB, like the ear) | 269 | 134 |
+| **DistillCW** | **175** (65% of the ceiling) | **120** (89%) |
 | DeepCW's own decoder in the same app | 55 | 38 |
 
-No QSO was logged with a wrong call in these runs. How this was measured:
-[docs/en/results.md](docs/en/results.md) (in preparation; for now see the Japanese notes
-in [docs/ja/notes.md](docs/ja/notes.md)).
+No QSO was logged with a wrong call. The model itself, against DeepCW:
+
+| | st96la_c | DeepCW |
+|---|---|---|
+| Parameters | 0.92 M | 3.6 M |
+| Delay | up to about 1 s | a 12 s window; characters final after 2–3 s |
+| CPU, per second of audio | about 1.6 ms (one thread) | — |
+| Errors on strong signals (+20 dB, 300 clips) | 0 | 0 |
+| Character error rate at −15 / −16 dB | 14.1% / 27.9% | 18.5% / 45.8% |
+| Wanted call read right, 10-station pileup | 83.3% | 66.2% |
+
+How these were measured, and what was tried on the way: [docs/en/results.md](docs/en/results.md)
+(in preparation; for now the Japanese notes, [docs/ja/notes.md](docs/ja/notes.md)).
 
 ## Where to start
 
 | You want to | Read |
 |---|---|
-| Decode CW from your receiver with the app | [docs/en/app.md](docs/en/app.md) |
-| Use the model in your own program | [docs/en/model.md](docs/en/model.md) |
-| Train the model further, or train a new one | [docs/en/training.md](docs/en/training.md) |
+| Decode CW from your receiver | [The app guide](docs/en/app.md): install, connect the radio, Skimmer and Single, the picker, the demo |
+| Decode CW in your own program | [Using the model](docs/en/model.md): the I/O contract, the spectrogram, the streaming state, the required reset, examples in Python and Rust |
+| Train the model further | [Training](docs/en/training.md): setup, the recipe for st96la_c, flags, how a model is judged |
+
+### Quick start
+
+**App**: download `DistillCW.exe` (Windows) or the `.dmg` (macOS, Apple Silicon) from the
+[release](https://github.com/jl1nie/deepcw-distill/releases/tag/distillcw-v0.1.0), choose
+your sound card and press ▶ Start. Try Demo first to watch it work a simulated pileup.
+
+**Model** (Python, needs only numpy and onnxruntime):
+
+```bash
+python scripts/stream_decode.py apps/distillcw/models/model_stream.onnx --wav recording.wav
+```
+
+**Command line** (Rust; decodes every station in a recording):
+
+```bash
+cd apps/distillcw && cargo run --release -p distillcw-cli -- recording.wav
+```
+
+**Training** (a GPU with PyTorch; this trains from scratch, 150,000 steps):
+
+```bash
+pip install -r requirements.txt && bash scripts/setup.sh && python scripts/verify_teacher.py
+python -m deepcw_distill.train --preset st96la --prosign-tokens --alpha 0.5 --kd-delay 4 --out runs/mine
+```
 
 ## Downloads
 
-The [DistillCW release](https://github.com/jl1nie/deepcw-distill/releases/tag/distillcw-v0.1.0) has:
+The [DistillCW release](https://github.com/jl1nie/deepcw-distill/releases/tag/distillcw-v0.1.0):
 
 | File | What it is |
 |---|---|
 | `DistillCW.exe` | The app for Windows, runs without installing |
 | `DistillCW_<version>_x64-setup.exe` | The app for Windows, installer |
-| `DistillCW_<version>_aarch64.dmg` | The app for macOS on Apple Silicon |
+| `DistillCW_<version>_aarch64.dmg` | The app for macOS on Apple Silicon (not notarized: see the app guide) |
 | `st96la_c_stream.onnx` + `.json` | The model, streaming version (what the app uses) |
 | `st96la_c.onnx` + `.json` | The model, whole-window version: same inputs and outputs as DeepCW's `model.onnx` |
 
@@ -56,8 +95,16 @@ scripts/          checks, streaming reference decoder, demo measurements
 docs/en, docs/ja  documentation (English is the original; Japanese is a translation)
 ```
 
-## License
+## Status
 
-MIT (see [LICENSE](LICENSE)): the code and the trained models. The teacher, DeepCW
-([e04/deepcw-engine](https://github.com/e04/deepcw-engine)), is MIT licensed as well; it is
-not included here and is fetched by `scripts/setup.sh` for training.
+- DistillCW 0.1.0 with model st96la_c (December 2026).
+- In trial: `st120la`, 4 layers of width 120, whose streaming state is 17% smaller (for
+  small devices). Halfway through training it already works about 3% more QSOs an hour in
+  pileups than st96la_c, and as many in Single.
+
+## License and credits
+
+MIT (see [LICENSE](LICENSE)), for the code and the trained models. The model is distilled
+from DeepCW by e04 ([e04/deepcw-engine](https://github.com/e04/deepcw-engine), MIT), which
+is not included here and is fetched by `scripts/setup.sh` for training. If you use the
+model, please credit both.
