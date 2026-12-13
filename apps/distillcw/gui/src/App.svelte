@@ -8,8 +8,9 @@
   import FocusPanel from './lib/FocusPanel.svelte';
   import LogTable, { type Row } from './lib/LogTable.svelte';
   import OperatorPanel from './lib/OperatorPanel.svelte';
+  import PickPanel from './lib/PickPanel.svelte';
   import { SpecStore, clean, cleanConf, mmss, workingId } from './lib/store';
-  import type { ChannelDto, DemoDto, Snapshot } from './lib/types';
+  import type { ChannelDto, DemoDto, PickDto, Snapshot } from './lib/types';
 
   // ---- settings (kept between runs in localStorage)
   const saved = JSON.parse(localStorage.getItem('distillcw') ?? '{}');
@@ -51,10 +52,11 @@
   let duration = $state<number | null>(null);
   let channels = $state<ChannelDto[]>([]);
   let focus = $state<number | null>(null);
-  let lastWorking = ''; // demo: the station whose channel was last focused for us
+  let lastAdvice = ''; // the picker's advice whose channel was last focused for us
   let tick = $state(0);
   let rows = $state<Row[]>([]);
   let demo = $state<DemoDto | null>(null);
+  let pick = $state<PickDto | null>(null);
   const store = new SpecStore();
   let wf = $state<WaterfallPanel>();
 
@@ -84,7 +86,8 @@
     channels = [];
     clearRows();
     focus = null;
-    lastWorking = '';
+    lastAdvice = '';
+    pick = null;
     store.clear();
     wf?.clear();
     showSettings = false;
@@ -208,23 +211,19 @@
     pos = s.pos;
     duration = s.duration;
     demo = s.demo;
+    pick = s.pick;
     dropWorked(s.demo);
     wf?.push(s.wf, s.wf_df);
     for (const c of s.channels) store.push(c.id, c.spec);
     store.keep(new Set(s.channels.map((c) => c.id)));
     channels = s.channels;
     if (focus !== null && !s.channels.some((c) => c.id === focus)) focus = null;
-    // demo: when the operator starts answering a station, focus its channel (a click can
-    // still move the focus until the next station)
-    const w = s.demo?.working ?? null;
-    const key = w ? `${w[0]}@${s.demo?.working_ch ?? w[1].toFixed(0)}` : '';
-    if (!w) lastWorking = '';
-    else if (key !== lastWorking) {
-      const id = workingId(s.channels, s.demo);
-      if (id !== null) {
-        focus = id;
-        lastWorking = key;
-      }
+    // the picker advises a station: focus its channel and keep it there (through the QSO)
+    // until it advises another one; a click can still look elsewhere meanwhile
+    const a = s.pick?.advice ?? null;
+    if (a && a.ch !== null && `${a.text}@${a.ch}` !== lastAdvice && s.channels.some((c) => c.id === a.ch)) {
+      focus = a.ch;
+      lastAdvice = `${a.text}@${a.ch}`;
     }
     if (focus === null && s.channels.length) {
       // follow the strongest channel until the user picks one
@@ -360,12 +359,16 @@
       onpick={single} onfocus={(id) => (focus = id)} />
     <div class="lower" class:demo={!!demo}>
       {#if demo}
-        <div class="pair">
+        <div class="pair three">
           <FocusPanel ch={focused} {store} {tick} {bw} {mode} />
+          <PickPanel p={pick} now={t} working={demo.working} onfocus={(id) => (focus = id)} />
           <OperatorPanel d={demo} {t} {channels} />
         </div>
       {:else}
-        <FocusPanel ch={focused} {store} {tick} {bw} {mode} />
+        <div class="pair">
+          <FocusPanel ch={focused} {store} {tick} {bw} {mode} />
+          <PickPanel p={pick} now={t} onfocus={(id) => (focus = id)} />
+        </div>
       {/if}
       <LogTable {rows} {focus} now={t} working={demo?.working ?? null} onpick={(id) => { if (channels.some((c) => c.id === id)) focus = id; }} onclear={clearRows} />
     </div>
@@ -404,5 +407,6 @@
   .right { display: flex; flex-direction: column; gap: 8px; padding: 8px; min-height: 0; min-width: 0; }
   .lower { flex: 1; display: grid; grid-template-rows: minmax(170px, 1fr) minmax(150px, 1.2fr); gap: 8px; min-height: 0; }
   .lower.demo { grid-template-rows: minmax(230px, 1fr) minmax(200px, 1.3fr); }
-  .pair { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; min-height: 0; }
+  .pair { display: grid; grid-template-columns: 1.4fr 1fr; gap: 8px; min-height: 0; }
+  .pair.three { grid-template-columns: 1.3fr 1fr 1.2fr; }
 </style>

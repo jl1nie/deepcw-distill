@@ -17,7 +17,7 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 mod player;
 use distillcw_core::{
     decoder::Model,
-    demo::{find_allcall7, load_callsigns, Demo, Qso, Sent, Stats},
+    demo::{edit_distance, find_allcall7, load_callsigns, Demo, Listener, PickView, Picker, Qso, Rounds, Sent, Stats},
     engine::{Closed, Config, Engine, Line, Mode, WF_FFT},
     resample::Resampler,
     wav::WavReader,
@@ -83,6 +83,26 @@ struct Snapshot {
     pos: Option<f64>,
     duration: Option<f64>,
     demo: Option<DemoDto>,
+    /// whom to pick up: the picker's advice and this round's calls and fragments
+    pick: Option<PickDto>,
+}
+
+#[derive(Serialize, Clone)]
+struct PickDto {
+    #[serde(flatten)]
+    view: PickView,
+    /// demo: the truth for each word (same order) and the callers not copied
+    truth: Option<PickTruth>,
+}
+
+#[derive(Serialize, Clone)]
+struct PickTruth {
+    /// per word: copied right (a call) or part of a real call (a fragment)
+    ok: Vec<bool>,
+    /// per word: the caller it was most likely (None: nobody close)
+    call: Vec<Option<String>>,
+    /// stations that sent their call this round and were not copied (once the burst is over)
+    missed: Vec<OnAir>,
 }
 
 #[derive(Serialize, Clone)]
@@ -152,6 +172,38 @@ fn demo_dto(run: &DemoRun, calls_from: &str) -> DemoDto {
         working: (op.state == distillcw_core::demo::State::Exchange).then(|| (op.sent.clone(), op.lock_f.unwrap_or(0.0))),
         working_ch: if op.state == distillcw_core::demo::State::Exchange { op.lock_ch } else { None },
     }
+}
+
+/// The picker's view with the demo's truth: who really called this round.
+fn pick_truth(run: &DemoRun, v: PickView) -> PickDto {
+    let d = &run.d;
+    let t = d.t();
+    let round: Vec<_> = d.world.txs.iter().filter(|x| !x.who.is_empty() && x.t1 >= v.from - 0.5 && x.t0 <= t).collect();
+    let mut ok = vec![];
+    let mut call = vec![];
+    for w in &v.words {
+        if w.call {
+            let near = round.iter().map(|x| (edit_distance(&w.text, &x.who), &x.who)).min();
+            ok.push(near.is_some_and(|(n, _)| n == 0));
+            call.push(near.filter(|(n, _)| *n <= 3).map(|(_, c)| c.clone()));
+        } else {
+            let hit = round.iter().find(|x| x.who.contains(&w.text));
+            ok.push(hit.is_some());
+            call.push(hit.map(|x| x.who.clone()));
+        }
+    }
+    let missed = if v.over {
+        let mut m: Vec<OnAir> = round
+            .iter()
+            .filter(|x| x.text.split_whitespace().any(|k| k == x.who) && !v.words.iter().any(|w| w.text == x.who))
+            .map(|x| OnAir { call: x.who.clone(), f: x.f, snr: x.snr, wpm: x.wpm, text: x.text.clone() })
+            .collect();
+        m.dedup_by(|a, b| a.call == b.call);
+        m
+    } else {
+        vec![]
+    };
+    PickDto { view: v, truth: Some(PickTruth { ok, call, missed }) }
 }
 
 #[derive(Default)]
@@ -371,6 +423,10 @@ fn worker(app: &AppHandle, mut e: Engine, input: Input, rx: mpsc::Receiver<Cmd>,
         }
     };
     let mut rs = Resampler::new(rate as f64);
+    // a receive-only source: the picker finds rounds from gaps on the band (the demo's
+    // operator has its own picker, which knows when we sent)
+    let mut ears = Listener::default();
+    let mut picker = Picker::new("", Rounds::Gap(1.6));
     // monitor: a WAV file is heard at 1x (a sound card is already heard by its owner)
     // the demo is heard too: the band plus our own sidetone
     let mut out = if wav.is_some() || demo.is_some() { player::Player::open(output) } else { None };
@@ -431,7 +487,8 @@ fn worker(app: &AppHandle, mut e: Engine, input: Input, rx: mpsc::Receiver<Cmd>,
                 let x = r.read(0.1).map_err(|x| x.to_string())?;
                 if x.is_empty() {
                     e.flush().map_err(|x| x.to_string())?;
-                    emit(app, &mut e, &mut sent, &mut closed_sent, cpu0, Some((r.position(), r.duration)), None);
+                    let pick = Some(PickDto { view: picker.view(e.t()), truth: None });
+                    emit(app, &mut e, &mut sent, &mut closed_sent, cpu0, Some((r.position(), r.duration)), None, pick);
                     return Ok(());
                 }
                 t_audio += x.len() as f64 / rate as f64;
@@ -462,11 +519,17 @@ fn worker(app: &AppHandle, mut e: Engine, input: Input, rx: mpsc::Receiver<Cmd>,
         e.push(&rs.process(&x)).map_err(|x| x.to_string())?;
         if let Some(d) = demo.as_mut() {
             d.listen(&mut e).map_err(|x| x.to_string())?;
+        } else {
+            picker.listen(ears.take(&mut e, ""));
         }
         if last_emit.elapsed() >= Duration::from_millis(100) {
             last_emit = Instant::now();
             let pos = wav.as_ref().map(|r| (r.position(), r.duration));
-            cpu0 = emit(app, &mut e, &mut sent, &mut closed_sent, cpu0, pos, demo.as_ref().map(|d| (d, calls_from.as_str())));
+            let pick = Some(match demo.as_ref() {
+                Some(d) => pick_truth(d, d.d.op.picker.view(e.t())),
+                None => PickDto { view: picker.view(e.t()), truth: None },
+            });
+            cpu0 = emit(app, &mut e, &mut sent, &mut closed_sent, cpu0, pos, demo.as_ref().map(|d| (d, calls_from.as_str())), pick);
         }
     }
 }
@@ -479,6 +542,7 @@ fn emit(
     cpu0: (f64, f64),
     pos: Option<(f64, f64)>,
     demo: Option<(&DemoRun, &str)>,
+    pick: Option<PickDto>,
 ) -> (f64, f64) {
     let wf = std::mem::take(&mut e.wf_rows)
         .into_iter()
@@ -523,6 +587,7 @@ fn emit(
             pos: pos.map(|p| p.0),
             duration: pos.map(|p| p.1),
             demo: demo.map(|(d, c)| demo_dto(d, c)),
+            pick,
         },
     );
     (t, cpu)

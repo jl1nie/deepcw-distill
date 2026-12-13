@@ -12,6 +12,7 @@ export interface Snapshot {
   channels: ChannelDto[]; closed: Closed[];
   pos: number | null; duration: number | null;
   demo: DemoDto | null;
+  pick: PickDto | null;
 }
 export const SPEC_BINS = 65;
 
@@ -34,4 +35,19 @@ export interface DemoDto {
   working: [string, number] | null;
   /** the engine channel of the station we answer, if known */
   working_ch: number | null;
+}
+
+/** A call or fragment of the current round (the picker's view). conf is 0..1. */
+export interface PickWord {
+  text: string; t: number; f: number; ch: number | null; conf: number; level: number;
+  call: boolean; cand: boolean; live: boolean; n: number;
+}
+export interface PickDto {
+  from: number;
+  over: boolean;
+  active: boolean;
+  advice: { text: string; f: number; ch: number | null; partial: boolean } | null;
+  words: PickWord[];
+  /** demo only: per word, copied right / the caller it was; callers not copied */
+  truth: { ok: boolean[]; call: (string | null)[]; missed: OnAir[] } | null;
 }

@@ -751,6 +751,33 @@ fn collect_tokens(e: &mut Engine, asm: &mut HashMap<u64, Assembler>, chars: &mut
     out
 }
 
+/// What the decoder copied since the last look.
+pub struct Heard {
+    /// words that have ended (run-on copies read into words)
+    pub words: Vec<Token>,
+    /// words still being copied
+    pub pending: Vec<Token>,
+    /// when characters were decoded (any channel)
+    pub chars: Vec<f64>,
+}
+
+/// Turns the engine's character events into words, channel by channel.
+#[derive(Default)]
+pub struct Listener {
+    asm: HashMap<u64, Assembler>,
+}
+
+impl Listener {
+    /// Words since the last call. `my`: our call (kept whole in run-on copies; "" if unknown).
+    pub fn take(&mut self, e: &mut Engine, my: &str) -> Heard {
+        e.record_events = true;
+        let mut chars = vec![];
+        let words = collect_tokens(e, &mut self.asm, &mut chars);
+        let pending = pending_tokens(e, &self.asm).iter().flat_map(|k| split_runon(k, my)).collect();
+        Heard { words, pending, chars }
+    }
+}
+
 /// Words still being assembled (what the screen shows of a word not yet ended).
 fn pending_tokens(e: &Engine, asm: &HashMap<u64, Assembler>) -> Vec<Token> {
     e.channels
@@ -789,6 +816,48 @@ impl std::str::FromStr for Rounds {
             _ => Err(format!("{s}: expected tx, gap or gap:SECONDS")),
         }
     }
+}
+
+/// A call or fragment of the current round, for the screen.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct PickWord {
+    pub text: String,
+    /// when it began
+    pub t: f64,
+    pub f: f64,
+    pub ch: Option<u64>,
+    /// how sure the decoder was of its least sure character (best copy)
+    pub conf: f32,
+    pub level: f64,
+    /// a whole call (else a fragment)
+    pub call: bool,
+    /// copied well enough to answer
+    pub cand: bool,
+    /// still being copied
+    pub live: bool,
+    /// copies this round
+    pub n: usize,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct PickAdvice {
+    pub text: String,
+    pub f: f64,
+    pub ch: Option<u64>,
+    /// a fragment: send "<text>?"
+    pub partial: bool,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct PickView {
+    /// when the round began
+    pub from: f64,
+    /// the burst looks over
+    pub over: bool,
+    /// something was copied this round (over and no advice: AGN?)
+    pub active: bool,
+    pub advice: Option<PickAdvice>,
+    pub words: Vec<PickWord>,
 }
 
 /// What to send to the round's callers.
@@ -839,15 +908,70 @@ impl Picker {
 
     /// Characters were decoded at these times (any channel).
     pub fn activity(&mut self, times: &[f64]) {
-        let Rounds::Gap(g) = self.rounds else { return };
         let mut ts = times.to_vec();
         ts.sort_by(f64::total_cmp);
         for t in ts {
-            if t - self.last_char >= g {
-                self.begin(t);
+            if let Rounds::Gap(g) = self.rounds {
+                if t - self.last_char >= g {
+                    self.begin(t);
+                }
             }
             self.last_char = self.last_char.max(t);
         }
+    }
+
+    /// A receive-only decoder: take what was copied (the demo's operator does this itself).
+    pub fn listen(&mut self, h: Heard) {
+        let words: Vec<Token> = h.words.iter().flat_map(|k| split_runon(k, &self.my)).collect();
+        self.activity(&h.chars);
+        self.feed(&words);
+        self.pending = h.pending;
+    }
+
+    /// For the screen: this round's calls and fragments, earliest first, and the advice. The
+    /// burst counts as over after `OVER` s with no character on the band (the decoder's guess;
+    /// the demo's operator goes by ear).
+    pub fn view(&self, now: f64) -> PickView {
+        const OVER: f64 = 1.3;
+        let over = now - self.last_char >= OVER;
+        let cands = self.calls(over);
+        let advice = self.advice(over);
+        let pending: Vec<&Token> = self.pending.iter().collect();
+        let mut words: Vec<PickWord> = vec![];
+        for k in self.heard(true) {
+            let call = is_call(&k.text, &self.my);
+            if !call && !is_fragment(&k.text, &self.my) {
+                continue;
+            }
+            let live = pending.iter().any(|p| std::ptr::eq(*p, k));
+            if let Some(w) = words.iter_mut().find(|w| w.text == k.text) {
+                w.n += 1;
+                w.conf = w.conf.max(k.conf);
+                w.live |= live;
+                continue;
+            }
+            words.push(PickWord {
+                text: k.text.clone(),
+                t: k.t_first,
+                f: k.f,
+                ch: k.ch,
+                conf: k.conf,
+                level: k.level,
+                call,
+                cand: cands.iter().any(|c| c.text == k.text),
+                live,
+                n: 1,
+            });
+        }
+        words.sort_by(|a, b| a.t.total_cmp(&b.t));
+        let advice = advice.map(|a| {
+            let (k, partial) = match a {
+                Advice::Call(k) => (k, false),
+                Advice::Partial(k) => (k, true),
+            };
+            PickAdvice { text: k.text, f: k.f, ch: k.ch, partial }
+        });
+        PickView { from: self.from, over, active: self.last_char >= self.from - 0.2, advice, words }
     }
 
     /// Words that have ended.
@@ -1193,7 +1317,7 @@ impl Operator {
 pub struct Demo {
     pub world: World,
     pub op: Operator,
-    asm: HashMap<u64, Assembler>,
+    ears: Listener,
     t: f64,
 }
 
@@ -1204,7 +1328,7 @@ impl Demo {
         Self {
             world: World::new(seed, my, rate, backlog, max_callers, calls),
             op: Operator::new(my, wpm),
-            asm: HashMap::new(),
+            ears: Listener::default(),
             t: 0.0,
         }
     }
@@ -1234,7 +1358,6 @@ impl Demo {
     }
 
     pub fn listen(&mut self, e: &mut Engine) -> Result<(), crate::decoder::Error> {
-        e.record_events = true;
         // our transmission just ended: fresh decoders for the calls that follow
         if self.op.tx_end > self.t - 0.1 && self.op.tx_end <= self.t {
             e.reset_decoders()?;
@@ -1250,12 +1373,11 @@ impl Demo {
                 }
             }
         }
-        let mut chars = vec![];
-        let toks = collect_tokens(e, &mut self.asm, &mut chars);
         let my = self.op.my.clone();
-        self.op.pending = pending_tokens(e, &self.asm).iter().flat_map(|k| split_runon(k, &my)).collect();
-        self.op.picker.pending = self.op.pending.clone();
-        self.op.step(&mut self.world, self.t, toks, &chars);
+        let h = self.ears.take(e, &my);
+        self.op.pending = h.pending.clone();
+        self.op.picker.pending = h.pending;
+        self.op.step(&mut self.world, self.t, h.words, &h.chars);
         Ok(())
     }
 
