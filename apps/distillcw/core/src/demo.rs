@@ -717,7 +717,7 @@ const WORD_GAP: f64 = 1.5;
 
 /// Words from every channel's character stream: a word ends at a decoded space or after
 /// WORD_GAP of decoded audio with nothing more; its confidence is its least sure character.
-fn collect_tokens(e: &mut Engine, asm: &mut HashMap<u64, Assembler>) -> Vec<Token> {
+fn collect_tokens(e: &mut Engine, asm: &mut HashMap<u64, Assembler>, chars: &mut Vec<f64>) -> Vec<Token> {
     let mut out = vec![];
     for ch in e.channels.iter_mut() {
         let ev = ch.dec.events.as_mut().map(std::mem::take).unwrap_or_default();
@@ -739,6 +739,7 @@ fn collect_tokens(e: &mut Engine, asm: &mut HashMap<u64, Assembler>) -> Vec<Toke
             } else {
                 a.cur.push((c.ch, t, c.prob));
                 a.last_t = t;
+                chars.push(t);
             }
         }
         let horizon = ch.frame_time(ch.dec.frames_out);
@@ -765,6 +766,138 @@ fn pending_tokens(e: &Engine, asm: &HashMap<u64, Assembler>) -> Vec<Token> {
             Some(Token { text: strip_de(&text, ""), t_first: t0, t_end: t1, conf, f: ch.f, level: ch.level_between(t0, t1), ch: Some(ch.id) })
         })
         .collect()
+}
+
+// ------------------------------------------------------------------ picker
+/// Where a round of calls starts. `Tx`: at the end of our transmission (the demo knows it).
+/// `Gap(g)`: at the first character decoded after `g` seconds with none on the whole band,
+/// all a receive-only decoder has to go by (the receiver hears nothing while we send).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Rounds {
+    Tx,
+    Gap(f64),
+}
+
+impl std::str::FromStr for Rounds {
+    type Err = String;
+    /// "tx", or "gap" / "gap:SECONDS" (default 1.6 s: the closest to our transmissions in the demo)
+    fn from_str(s: &str) -> Result<Self, String> {
+        match s.split_once(':') {
+            None if s == "tx" => Ok(Rounds::Tx),
+            None if s == "gap" => Ok(Rounds::Gap(1.6)),
+            Some(("gap", g)) => g.parse().map(Rounds::Gap).map_err(|e| format!("{s}: {e}")),
+            _ => Err(format!("{s}: expected tx, gap or gap:SECONDS")),
+        }
+    }
+}
+
+/// What to send to the round's callers.
+#[derive(Debug, Clone)]
+pub enum Advice {
+    /// a call copied well enough to answer
+    Call(Token),
+    /// only part of a call came through: send "<frag>?"
+    Partial(Token),
+}
+
+/// Which station to pick up, from the decoder's copy alone: the part of the operator a
+/// receive-only decoder can do. Keeps the words heard since the round began; a call copied
+/// with every character sure (or the same twice) is a candidate; an S9+ station is taken
+/// first, else the earliest caller. No list of known calls (the demo's callers come from it).
+pub struct Picker {
+    my: String,
+    theta: f32,
+    strong_db: f64,
+    pub rounds: Rounds,
+    /// when the current round began
+    pub from: f64,
+    /// rounds begun so far
+    pub n_rounds: usize,
+    words: Vec<Token>,
+    /// words on screen not yet ended
+    pub pending: Vec<Token>,
+    last_char: f64,
+}
+
+impl Picker {
+    pub fn new(my: &str, rounds: Rounds) -> Self {
+        Self { my: my.into(), theta: 0.9, strong_db: 15.0, rounds, from: 0.0, n_rounds: 0, words: vec![], pending: vec![], last_char: -1e9 }
+    }
+
+    fn begin(&mut self, t: f64) {
+        self.from = t;
+        self.words.retain(|k| k.t_end >= t - 0.2);
+        self.n_rounds += 1;
+    }
+
+    /// Our transmission ends at `t` (used only with `Rounds::Tx`).
+    pub fn tx_end(&mut self, t: f64) {
+        if self.rounds == Rounds::Tx {
+            self.begin(t);
+        }
+    }
+
+    /// Characters were decoded at these times (any channel).
+    pub fn activity(&mut self, times: &[f64]) {
+        let Rounds::Gap(g) = self.rounds else { return };
+        let mut ts = times.to_vec();
+        ts.sort_by(f64::total_cmp);
+        for t in ts {
+            if t - self.last_char >= g {
+                self.begin(t);
+            }
+            self.last_char = self.last_char.max(t);
+        }
+    }
+
+    /// Words that have ended.
+    pub fn feed(&mut self, words: &[Token]) {
+        let from = self.from;
+        self.words.extend(words.iter().filter(|k| k.t_end >= from - 0.2).cloned());
+    }
+
+    /// Words of this round; with `all`, also those not yet ended.
+    pub fn heard(&self, all: bool) -> Vec<&Token> {
+        let extra = self.pending.iter().filter(|k| all && k.t_end >= self.from - 0.2);
+        self.words.iter().chain(extra).collect()
+    }
+
+    /// Calls copied well enough to answer.
+    pub fn calls(&self, all: bool) -> Vec<Token> {
+        let mut best: HashMap<&str, (&Token, usize)> = HashMap::new();
+        for k in self.heard(all).into_iter().filter(|k| is_call(&k.text, &self.my)) {
+            let b = best.entry(&k.text).or_insert((k, 0));
+            b.1 += 1;
+            if k.conf > b.0.conf {
+                b.0 = k;
+            }
+        }
+        best.into_values().filter(|(k, n)| k.conf >= self.theta || *n >= 2).map(|(k, _)| k.clone()).collect()
+    }
+
+    fn choose(&self, calls: &[Token]) -> Option<Token> {
+        let mut lv: Vec<f64> = calls.iter().map(|k| k.level).collect();
+        lv.sort_by(|a, b| b.total_cmp(a));
+        if lv.len() > 1 && lv[0] - lv[1] >= self.strong_db {
+            return calls.iter().max_by(|a, b| a.level.total_cmp(&b.level)).cloned();
+        }
+        calls.iter().min_by(|a, b| a.t_first.total_cmp(&b.t_first).then(b.conf.total_cmp(&a.conf))).cloned()
+    }
+
+    fn fragment(&self, all: bool) -> Option<Token> {
+        let mut f: Vec<&Token> = self.heard(all).into_iter().filter(|k| is_fragment(&k.text, &self.my) && k.conf >= self.theta).collect();
+        f.sort_by(|a, b| b.text.len().cmp(&a.text.len()).then(a.t_first.total_cmp(&b.t_first)));
+        f.first().map(|k| Token { text: k.text.chars().take(4).collect(), ..(*k).clone() })
+    }
+
+    /// The station to pick up now. With `all` (the burst is over), also unfinished words, and
+    /// a partial call when no whole one came through.
+    pub fn advice(&self, all: bool) -> Option<Advice> {
+        if let Some(k) = self.choose(&self.calls(all)) {
+            return Some(Advice::Call(k));
+        }
+        if all { self.fragment(all).map(Advice::Partial) } else { None }
+    }
 }
 
 // ------------------------------------------------------------------ operator
@@ -806,7 +939,6 @@ pub struct Operator {
     pub my: String,
     pub keying: Keying,
     theta: f32,
-    strong_db: f64,
     react: f64,
     pub latency: f64,
     pub stats: Stats,
@@ -830,6 +962,8 @@ pub struct Operator {
     id_every: usize,
     /// words on screen not yet ended; read once the caller has stopped (by ear)
     pending: Vec<Token>,
+    /// who to pick up: the operator answers what it advises
+    pub picker: Picker,
 }
 
 impl Operator {
@@ -838,7 +972,6 @@ impl Operator {
             my: my.into(),
             keying: Keying::exact(wpm),
             theta: 0.9,
-            strong_db: 15.0,
             react: 0.3,
             latency: 1.0,
             stats: Stats::default(),
@@ -859,12 +992,14 @@ impl Operator {
             since_id: 0,
             id_every: 4,
             pending: vec![],
+            picker: Picker::new(my, Rounds::Tx),
         }
     }
 
     fn send(&mut self, w: &mut World, text: &str, t: f64) -> f64 {
         let t0 = t + self.react;
         self.tx_end = w.transmit_own(text, t0, &self.keying);
+        self.picker.tx_end(self.tx_end);
         self.sends.push(Sent { t: t0, t1: self.tx_end, text: text.into() });
         if self.sends.len() > 200 {
             self.sends.drain(..100);
@@ -875,13 +1010,16 @@ impl Operator {
         self.tx_end
     }
 
-    fn step(&mut self, w: &mut World, t: f64, new: Vec<Token>) {
+    /// `chars`: when the decoder put out characters (any channel), for the picker's rounds.
+    fn step(&mut self, w: &mut World, t: f64, new: Vec<Token>, chars: &[f64]) {
+        let my = self.my.clone();
+        let words: Vec<Token> = new.iter().flat_map(|k| split_runon(k, &my)).collect();
+        self.picker.activity(chars);
+        self.picker.feed(&words);
         if t < self.tx_end {
             return;
         }
-        let my = self.my.clone();
-        let fresh: Vec<Token> =
-            new.into_iter().filter(|k| k.t_end >= self.listen_from - 0.2).flat_map(|k| split_runon(&k, &my)).collect();
+        let fresh: Vec<Token> = words.into_iter().filter(|k| k.t_end >= self.listen_from - 0.2).collect();
         if !fresh.is_empty() {
             self.tokens.extend(fresh);
             self.last_arrival = t;
@@ -923,37 +1061,26 @@ impl Operator {
         self.tokens.iter().chain(extra).collect()
     }
 
-    /// Calls copied well enough to answer: sure of every character, or (as an operator reads a
-    /// weak call) copied the same twice. No list of known calls: the demo's callers come from
-    /// that very list, so looking them up would be reading the answer.
-    fn calls(&self, all: bool) -> Vec<Token> {
-        let mut best: HashMap<&str, (&Token, usize)> = HashMap::new();
-        for k in self.heard_words(all).into_iter().filter(|k| is_call(&k.text, &self.my)) {
-            let b = best.entry(&k.text).or_insert((k, 0));
-            b.1 += 1;
-            if k.conf > b.0.conf {
-                b.0 = k;
-            }
-        }
-        best.into_values()
-            .filter(|(k, n)| k.conf >= self.theta || *n >= 2)
-            .map(|(k, _)| k.clone())
-            .collect()
-    }
-
     fn decide_call(&mut self, w: &mut World, t: f64) {
         let Some(over) = self.burst_over(t) else {
             self.cq(w, t);
             return;
         };
-        let calls = self.calls(over);
+        // the picker's advice; we know when we sent, so advice from words before that is old
+        let listen_from = self.listen_from;
+        let advice = self.picker.advice(over).filter(|a| match a {
+            Advice::Call(k) | Advice::Partial(k) => k.t_end >= listen_from - 0.2,
+        });
         // a call fully copied is answered at once (the decoder has already shown the whole word);
         // otherwise wait for the burst to end before a partial call or AGN?
-        if !over && calls.is_empty() {
+        let call = match &advice {
+            Some(Advice::Call(k)) => Some(k.clone()),
+            _ => None,
+        };
+        if !over && call.is_none() {
             return;
         }
-        if !calls.is_empty() {
-            let pick = self.choose(&calls);
+        if let Some(pick) = call {
             self.sent = pick.text.clone();
             self.lock_f = Some(pick.f);
             self.lock_ch = pick.ch;
@@ -967,7 +1094,8 @@ impl Operator {
             let w: Vec<String> = self.heard_words(over).iter().map(|k| format!("{}({:.2})", k.text, k.conf)).collect();
             eprintln!("{t:7.1} no call: {}", w.join(" "));
         }
-        if let Some(frag) = self.fragment(over) {
+        if let Some(Advice::Partial(k)) = advice {
+            let frag = k.text;
             self.stats.partials += 1;
             let end = self.send(w, &format!("{frag}?"), t);
             w.call_round(end, Some(&frag));
@@ -976,21 +1104,6 @@ impl Operator {
             let end = self.send(w, "AGN?", t);
             w.call_round(end, None);
         }
-    }
-
-    fn fragment(&self, all: bool) -> Option<String> {
-        let mut f: Vec<&Token> = self.heard_words(all).into_iter().filter(|k| is_fragment(&k.text, &self.my) && k.conf >= self.theta).collect();
-        f.sort_by(|a, b| b.text.len().cmp(&a.text.len()).then(a.t_first.total_cmp(&b.t_first)));
-        f.first().map(|k| k.text.chars().take(4).collect())
-    }
-
-    fn choose(&self, calls: &[Token]) -> Token {
-        let mut lv: Vec<f64> = calls.iter().map(|k| k.level).collect();
-        lv.sort_by(|a, b| b.total_cmp(a));
-        if lv.len() > 1 && lv[0] - lv[1] >= self.strong_db {
-            return calls.iter().max_by(|a, b| a.level.total_cmp(&b.level)).unwrap().clone();
-        }
-        calls.iter().min_by(|a, b| a.t_first.total_cmp(&b.t_first).then(b.conf.total_cmp(&a.conf))).unwrap().clone()
     }
 
     fn decide_exchange(&mut self, w: &mut World, t: f64) {
@@ -1116,7 +1229,8 @@ impl Demo {
                 tx.seen += 1;
             }
         }
-        self.op.step(&mut self.world, t, toks);
+        let chars: Vec<f64> = toks.iter().flat_map(|k| [k.t_first, k.t_end]).collect();
+        self.op.step(&mut self.world, t, toks, &chars);
     }
 
     pub fn listen(&mut self, e: &mut Engine) -> Result<(), crate::decoder::Error> {
@@ -1136,15 +1250,22 @@ impl Demo {
                 }
             }
         }
-        let toks = collect_tokens(e, &mut self.asm);
+        let mut chars = vec![];
+        let toks = collect_tokens(e, &mut self.asm, &mut chars);
         let my = self.op.my.clone();
         self.op.pending = pending_tokens(e, &self.asm).iter().flat_map(|k| split_runon(k, &my)).collect();
-        self.op.step(&mut self.world, self.t, toks);
+        self.op.picker.pending = self.op.pending.clone();
+        self.op.step(&mut self.world, self.t, toks, &chars);
         Ok(())
     }
 
     pub fn t(&self) -> f64 {
         self.t
+    }
+
+    /// How the picker finds where a round of calls begins.
+    pub fn set_rounds(&mut self, r: Rounds) {
+        self.op.picker.rounds = r;
     }
 }
 

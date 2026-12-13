@@ -327,11 +327,13 @@ python scripts/stream_decode.py export/st96_stream.onnx --w1aw data/w1aw/eval.np
 
 10 分のデモ（シード 0、`distillcw-cli --demo 10 [--few]`、送信 30 wpm）での交信数：Pileup 210 QSO/h、Single 132 QSO/h（理想デコーダーではそれぞれ 300、168）。誤ったコールの記録はどちらも 0 件。
 
+デモのオペレーターは、どの局を取るかを自分では決めず、ピッカー（`demo::Picker`）の勧めに従います。ピッカーは受信した内容だけから判断する部品で、送信しない実運用のデコーダーでもそのまま使えます。ラウンド（呼ぶ局の一団）の始まりは、`--rounds tx` では自分の送信の終わり（デモだから分かる）、`--rounds gap:秒` では帯域全体で文字が出ない時間がその秒数続いたあとの最初の文字です。Pileup を 5 通りのシード（0〜4）で 10 分ずつ回した結果：tx 199 QSO/h・誤記録 0、gap:0.8 190・2、gap:1.2 199・1、gap:1.6 198・0（ラウンド数が送信回数とほぼ一致）。0.5 秒のように短いと呼ぶ局の途中でラウンドが切れて AGN? が増えます（シード 0 で 156 QSO/h）。Single はどの設定でも変わりません。`gap` の既定は 1.6 秒です。
+
 ```bash
 cd apps/distillcw
 cargo test --release -p distillcw-core         # Python 参照実装との一致（tests/data は scripts/make_distillcw_golden.py で作る）
 cargo run --release -p distillcw-cli -- file.wav       # WAV をデコードしてチャネルごとに表示
-cargo run --release -p distillcw-cli -- --demo 10 [--few] [--oracle] [--wpm 30]   # デモを画面なしで 10 分（--few は Single、--oracle は理想デコーダー）
+cargo run --release -p distillcw-cli -- --demo 10 [--few] [--oracle] [--wpm 30] [--rounds tx|gap[:秒]] [--seed N]   # デモを画面なしで 10 分（--few は Single、--oracle は理想デコーダー、--rounds はピッカーのラウンドの区切り方）
 cd gui && npm install && npx tauri build             # インストーラ（Windows: NSIS、macOS: dmg）
 ```
 
