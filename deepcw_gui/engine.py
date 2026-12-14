@@ -50,8 +50,10 @@ class Channel:
 class Engine:
     def __init__(self, model: str, bw: float = 50.0, lo: float = 300.0, hi: float = 1500.0,
                  thresh_db: float = 6.0, max_channels: int = 12, close_after: float = 20.0,
-                 reset_after: float | None = 4.0, afc: float = 0.3, spec_seconds: float = 6.0):
+                 reset_after: float | None = 4.0, afc: float = 0.3, spec_seconds: float = 6.0,
+                 decoder_kw: dict | None = None):
         self.model, self.bw, self.lo, self.hi = model, bw, lo, hi
+        self.decoder_kw = decoder_kw or {}   # more StreamingDecoder arguments (replay_chunks, onset)
         self.thresh, self.max_channels, self.close_after = thresh_db, max_channels, close_after
         self.reset_after, self.afc = reset_after, afc
         self.spec_frames = int(spec_seconds * FS / 48)
@@ -161,7 +163,7 @@ class Engine:
 
     # ---------------------------------------------------------------- channels
     def open(self, f: float, pinned: bool = False, catch_up: float = 3.0) -> Channel:
-        dec = StreamingDecoder(self.model, reset_after_s=self.reset_after)
+        dec = StreamingDecoder(self.model, reset_after_s=self.reset_after, **self.decoder_kw)
         ch = Channel(f=f, pinned=pinned, st=Steer(f, bw=self.bw / 2, out_pitch=OUT_PITCH), dec=dec,
                      opened=self.t, seen=self.t)
 

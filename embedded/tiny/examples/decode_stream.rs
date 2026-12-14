@@ -5,15 +5,17 @@
 //! device's own log it shows what the board adds (lag, dropped blocks); against
 //! `scripts/decode_wifi_eval.py` (float, ONNX) what int8 and the device front end cost.
 //!
-//!     cargo run --release -p distillcw-tiny --example decode_stream -- stream.wav [--blob export/st120la.dcwt] [--pitch 700] [--float] [--reset S] > host_int8.log
+//!     cargo run --release -p distillcw-tiny --example decode_stream -- stream.wav [--blob export/st120la.dcwt] [--pitch 700] [--float] [--reset S] [--replay N] [--onset] > host_int8.log
 //!
 //! The pitch is the receiver's CW pitch the device reads over CI-V (the fake radio's --pitch).
-//! `--reset S` changes the decoder's idle reset (4 s on the device; 0: never), for experiments.
+//! `--reset S` changes the decoder's idle reset (4 s on the device; 0: never), and `--replay N`
+//! the chunks it runs again (2), for experiments. `--onset` also resets at the start of each
+//! transmission (`Onset::default()`; `--onset-ratio R` changes its threshold).
 
 use std::path::Path;
 
 use distillcw_tiny::blob::Blob;
-use distillcw_tiny::decoder::Decoder;
+use distillcw_tiny::decoder::{Decoder, Onset};
 use distillcw_tiny::front::{Config, Single};
 use distillcw_tiny::model::{Model, Quant};
 use distillcw_tiny::resample::Resampler;
@@ -55,6 +57,14 @@ fn main() {
     let pitch: f64 = opt("--pitch").map(|s| s.parse().expect("--pitch")).unwrap_or(700.0);
     let float = a.iter().any(|x| x == "--float");
     let reset: f64 = opt("--reset").map(|s| s.parse().expect("--reset")).unwrap_or(4.0);
+    let replay: usize = opt("--replay").map(|s| s.parse().expect("--replay")).unwrap_or(2);
+    let onset = (a.iter().any(|x| x == "--onset")).then(|| {
+        let mut o = Onset::default();
+        if let Some(r) = opt("--onset-ratio") {
+            o.ratio = r.parse().expect("--onset-ratio");
+        }
+        o
+    });
 
     distillcw_tiny::set_par2(par_threads);
     let b = std::fs::read(&blob_path).unwrap_or_else(|e| panic!("{}: {e} (scripts/export_tiny.py writes it)", blob_path.display()));
@@ -72,7 +82,10 @@ fn main() {
 
     let pcm = read_wav(&wav);
     eprintln!("{wav}: {:.1} min; {}; pitch {pitch} Hz; {}", pcm.len() as f64 / 8000.0 / 60.0, blob_path.display(), if float { "float" } else { "int8" });
-    let mut s = Single::new(Decoder::new(&m, (reset > 0.0).then_some(reset)), Config { pitch: Some(pitch), release: 15.0, keep: 15.0, ..Config::default() });
+    let mut dec = Decoder::new(&m, (reset > 0.0).then_some(reset));
+    dec.replay_chunks = replay;
+    dec.onset = onset;
+    let mut s = Single::new(dec, Config { pitch: Some(pitch), release: 15.0, keep: 15.0, ..Config::default() });
     let mut rs = Resampler::new(8000.0);
     let (mut x, mut y) = (Vec::new(), Vec::<f32>::new());
     let mut line = String::new();
@@ -101,5 +114,5 @@ fn main() {
     if !line.is_empty() {
         println!("{:9.2} [text] {:?}", s.t(), line);
     }
-    eprintln!("{:.1} min of audio in {:.1} s; {} locks", pcm.len() as f64 / 8000.0 / 60.0, t0.elapsed().as_secs_f64(), s.locks);
+    eprintln!("{:.1} min of audio in {:.1} s; {} locks; {} resets, {} onsets", pcm.len() as f64 / 8000.0 / 60.0, t0.elapsed().as_secs_f64(), s.locks, s.dec.resets, s.dec.onsets);
 }

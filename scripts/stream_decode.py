@@ -24,11 +24,22 @@ import onnxruntime as ort
 FS, FFT, HOP = 3200, 256, 48
 BIN0, BIN1 = 32, 97
 RAYLEIGH = math.sqrt(-2.0 * math.log(0.1))
+CENTRE = slice(30, 35)     # spectrogram bins of a channel's centre, 775-825 Hz
+ONSET_REPLAY = 2           # chunks run again at an onset reset: the pre-roll and its own
+
+
+class Onset:
+    """A transmission starts when the energy at the channel's centre stays `ratio` times above
+    its floor (the 0.2 quantile of the last `floor_s`) for `min_rows` spectrogram rows (15 ms)
+    after at least `quiet_s` without such energy. As distillcw-tiny's decoder::Onset."""
+
+    def __init__(self, ratio: float = 8.0, min_rows: int = 3, quiet_s: float = 1.5, floor_s: float = 4.0):
+        self.ratio, self.min_rows, self.quiet_s, self.floor_s = ratio, min_rows, quiet_s, floor_s
 
 
 class StreamingDecoder:
     def __init__(self, model_path: str, noise_window_s: float = 6.0, threads: int = 1,
-                 reset_after_s: float | None = 4.0, replay_chunks: int = 2):
+                 reset_after_s: float | None = 4.0, replay_chunks: int = 2, onset: Onset | None = None):
         meta = json.load(open(model_path + ".json"))
         self.meta = meta
         self.chars = meta["chars"]
@@ -65,6 +76,13 @@ class StreamingDecoder:
         self.resets = 0
         self.on_spec = None                  # optional callback(spec [frames, bins]) for displays
         self._replaying = False
+        # Onset reset (off unless `onset` is given): also start afresh when a transmission
+        # starts in the channel, running the chunk before it and its own again, so each
+        # transmission starts from noise as in training.
+        self.onset = onset
+        self.centre: list[float] = []
+        self.rows_quiet = self.run_rows = self.quiet_before_run = 0
+        self.onsets = 0
 
     def _noise(self) -> float:
         flat = np.sort(self.hist.reshape(-1))
@@ -92,11 +110,52 @@ class StreamingDecoder:
         raw = np.stack(self.raw)
         self.raw = []
         self.hist = np.concatenate([self.hist, raw])[-self.hist_len:]
-        self.recent = (self.recent + [raw])[-self.replay_chunks:]
+        onset = self._detect(raw)
+        self.recent = (self.recent + [raw])[-max(self.replay_chunks, ONSET_REPLAY):]
+        if onset:
+            return self._onset_reset()
         out = self._run(raw)
         if self.reset_after is not None and self.idle_frames * 0.03 > self.reset_after:
             self.reset()
         return out
+
+    def _detect(self, raw: np.ndarray) -> bool:
+        o = self.onset
+        if o is None:
+            return False
+        rows_s = FS / HOP
+        floor = max(float(np.quantile(self.centre, 0.2, method="lower")), 1e-20) if len(self.centre) >= rows_s else None
+        hit = False
+        for e in (raw[:, CENTRE] ** 2).sum(1):
+            if floor is not None and e > o.ratio * floor:
+                if self.run_rows == 0:
+                    self.quiet_before_run = self.rows_quiet
+                self.run_rows += 1
+                if self.run_rows >= o.min_rows:
+                    # a run shorter than min_rows (a noise spike) still counts as quiet
+                    self.rows_quiet = 0
+                    if self.run_rows == o.min_rows and self.quiet_before_run >= int(o.quiet_s * rows_s):
+                        hit = True
+                else:
+                    self.rows_quiet += 1
+            else:
+                self.run_rows = 0
+                self.rows_quiet += 1
+            self.centre.append(float(e))
+        self.centre = self.centre[-int(o.floor_s * rows_s):]
+        return hit
+
+    def _onset_reset(self) -> str:
+        """Fresh state at the start of a transmission: run the chunk before it and its own chunk
+        (not yet run) again; their output follows what was already emitted."""
+        self.onsets += 1
+        self.state = [np.zeros_like(x) for x in self.state]
+        self.skip = self.la
+        self.prev = -1
+        self.idle_frames = 0
+        n = min(len(self.recent), ONSET_REPLAY)
+        self.frames_out -= (n - 1 - self.la) * self.meta["chunk_encoder_frames"]
+        return "".join(self._run(raw) for raw in self.recent[-n:])
 
     def _run(self, raw: np.ndarray) -> str:
         spec = np.log1p(raw / self._noise()).astype(np.float32)[None, None]
@@ -137,9 +196,10 @@ class StreamingDecoder:
         self.prev = -1
         self.idle_frames = 0
         c_out = self.meta["chunk_encoder_frames"]
-        self.frames_out -= (len(self.recent) - self.la) * c_out
+        recent = self.recent[-self.replay_chunks:]
+        self.frames_out -= (len(recent) - self.la) * c_out
         self._replaying = True
-        for raw in self.recent:
+        for raw in recent:
             self._run(raw)
         self._replaying = False
 

@@ -21,8 +21,10 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "scripts"))
 from deepcw_gui.audio import Resampler  # noqa: E402
 from deepcw_gui.engine import Engine  # noqa: E402
+from stream_decode import Onset  # noqa: E402
 
 
 def main() -> None:
@@ -34,6 +36,9 @@ def main() -> None:
     ap.add_argument("--at-pitch", action="store_true", help="hold the channel at the pitch, not on each station")
     ap.add_argument("--reset-after", type=float, default=4.0,
                     help="the decoder's idle reset, s (0: never; the app and the device use 4)")
+    ap.add_argument("--replay", type=int, default=2, help="chunks run again after an idle reset (2)")
+    ap.add_argument("--onset", action="store_true", help="also reset at the start of each transmission")
+    ap.add_argument("--onset-ratio", type=float, default=8.0, help="the onset detector's threshold over its floor")
     ap.add_argument("--fresh", action="store_true",
                     help="a new decoder for every scene (state carried from earlier transmissions left out)")
     a = ap.parse_args()
@@ -54,7 +59,8 @@ def main() -> None:
                 e.flush()
                 lines += [(t + t_base, s) for t, s in ch.lines]
                 cpu += e.cpu_s
-            e = Engine(a.model, reset_after=a.reset_after or None)
+            e = Engine(a.model, reset_after=a.reset_after or None,
+                       decoder_kw=dict(replay_chunks=a.replay, onset=Onset(a.onset_ratio) if a.onset else None))
             ch = e.set_single(float(man["pitch"]))
             t_base = sc["offset_s"]
         f0 = next((t["f0"] for t in sc["txs"] if t["target"]), man["pitch"])

@@ -7,8 +7,13 @@
 //! - Greedy CTC: a character when the best class is not the blank and differs from the last
 //!   frame's; its confidence is the class's probability at that frame.
 //! - With look-ahead, the first step's output is dropped.
-//! - After `reset_after_s` with no character the model state is cleared and the last 2
-//!   chunks are run again (a causal model stops decoding after a long stretch of noise).
+//! - After `reset_after_s` with no character the model state is cleared and the last
+//!   `replay_chunks` chunks (2) are run again (a causal model stops decoding after a long
+//!   stretch of noise).
+//! - With `onset` set, the state is also cleared when a transmission starts in the channel
+//!   (energy at 800 Hz after a quiet stretch), and the chunk before it and the chunk with it
+//!   are run again: the model then starts each transmission from noise, as in training,
+//!   instead of carrying the state of the last one or being reset in the middle of it.
 
 use alloc::collections::VecDeque;
 use alloc::string::String;
@@ -22,7 +27,27 @@ use crate::{BLANK, CHARS, FRAME_S, FS, N42};
 
 const RAYLEIGH: f32 = 2.145_966; // sqrt(-2 ln 0.1)
 const NOISE_FRAMES: usize = 400; // 6 s of 15 ms frames
-const REPLAY_CHUNKS: usize = 2;
+/// chunks run again at an onset reset: the one before the onset (the pre-roll) and its own
+const ONSET_REPLAY: usize = 2;
+/// spectrogram rows (12.5 Hz bins from 400 Hz) of the channel's centre, 775-825 Hz
+const CENTRE: core::ops::Range<usize> = 30..35;
+
+/// The onset detector: a transmission starts when the energy at the channel's centre stays
+/// `ratio` times above its floor (the 0.2 quantile of the last `floor_s`) for `min_rows`
+/// spectrogram rows (15 ms each) after at least `quiet_s` without such energy.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Onset {
+    pub ratio: f32,
+    pub min_rows: usize,
+    pub quiet_s: f64,
+    pub floor_s: f64,
+}
+
+impl Default for Onset {
+    fn default() -> Self {
+        Self { ratio: 8.0, min_rows: 3, quiet_s: 1.5, floor_s: 4.0 }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Char {
@@ -53,6 +78,16 @@ pub struct Decoder<'a> {
     skip: usize,
     idle_frames: usize,
     pub reset_after_s: Option<f64>,
+    /// chunks run again after an idle reset
+    pub replay_chunks: usize,
+    /// reset at the start of each transmission (off unless set to `Some`)
+    pub onset: Option<Onset>,
+    /// centre energy of the recent rows, for the onset floor
+    centre: VecDeque<f32>,
+    rows_quiet: usize,
+    run_rows: usize,
+    quiet_before_run: usize,
+    pub onsets: usize,
     pub text: String,
     /// every character emitted, in order (take them with `core::mem::take`)
     pub chars: Vec<Char>,
@@ -77,11 +112,18 @@ impl<'a> Decoder<'a> {
             hist: Vec::new(),
             hpos: 0,
             hlen: 0,
-            recent: VecDeque::with_capacity(REPLAY_CHUNKS + 1),
+            recent: VecDeque::with_capacity(ONSET_REPLAY + 1),
             prev: -1,
             skip: model.cfg.lookahead_chunks,
             idle_frames: 0,
             reset_after_s,
+            replay_chunks: 2,
+            onset: None,
+            centre: VecDeque::new(),
+            rows_quiet: 0,
+            run_rows: 0,
+            quiet_before_run: 0,
+            onsets: 0,
             text: String::new(),
             chars: Vec::new(),
             frames_out: 0,
@@ -133,14 +175,84 @@ impl<'a> Decoder<'a> {
             self.hpos = (self.hpos + 1) % NOISE_FRAMES;
             self.hlen = (self.hlen + 1).min(NOISE_FRAMES);
         }
-        self.run(&raw);
-        self.recent.push_back(raw);
-        while self.recent.len() > REPLAY_CHUNKS {
-            self.recent.pop_front();
+        let onset = self.detect(&raw);
+        let keep = self.replay_chunks.max(ONSET_REPLAY);
+        if onset {
+            self.recent.push_back(raw);
+            while self.recent.len() > keep {
+                self.recent.pop_front();
+            }
+            self.onset_reset();
+        } else {
+            self.run(&raw);
+            self.recent.push_back(raw);
+            while self.recent.len() > keep {
+                self.recent.pop_front();
+            }
+            if self.reset_after_s.is_some_and(|t| self.idle_frames as f64 * FRAME_S > t) {
+                self.reset();
+            }
         }
         self.raw = Vec::with_capacity(self.model.input_frames());
-        if self.reset_after_s.is_some_and(|t| self.idle_frames as f64 * FRAME_S > t) {
-            self.reset();
+    }
+
+    /// True if a transmission starts in this chunk (always false without `onset`).
+    fn detect(&mut self, raw: &[[f32; BINS]]) -> bool {
+        let Some(o) = self.onset else { return false };
+        let rows_s = 1.0 / (FRAME_S / 2.0); // spectrogram rows per second
+        let floor = if self.centre.len() as f64 >= rows_s {
+            let mut v: Vec<f32> = self.centre.iter().copied().collect();
+            let k = (0.2 * (v.len() - 1) as f64) as usize;
+            let (_, f, _) = v.select_nth_unstable_by(k, |a, b| a.total_cmp(b));
+            Some((*f).max(1e-20))
+        } else {
+            None
+        };
+        let quiet = (o.quiet_s * rows_s) as usize;
+        let cap = (o.floor_s * rows_s) as usize;
+        let mut hit = false;
+        for r in raw {
+            let e: f32 = r[CENTRE].iter().map(|v| v * v).sum();
+            if floor.is_some_and(|f| e > o.ratio * f) {
+                if self.run_rows == 0 {
+                    self.quiet_before_run = self.rows_quiet;
+                }
+                self.run_rows += 1;
+                if self.run_rows >= o.min_rows {
+                    // a run shorter than min_rows (a noise spike) still counts as quiet
+                    self.rows_quiet = 0;
+                    if self.run_rows == o.min_rows && self.quiet_before_run >= quiet {
+                        hit = true;
+                    }
+                } else {
+                    self.rows_quiet += 1;
+                }
+            } else {
+                self.run_rows = 0;
+                self.rows_quiet += 1;
+            }
+            self.centre.push_back(e);
+            while self.centre.len() > cap {
+                self.centre.pop_front();
+            }
+        }
+        hit
+    }
+
+    /// Fresh state at the start of a transmission: run the chunk before it and its own chunk
+    /// (not yet run) again. Their output frames follow the ones already emitted.
+    fn onset_reset(&mut self) {
+        self.onsets += 1;
+        self.state.clear();
+        let la = self.model.cfg.lookahead_chunks;
+        self.skip = la;
+        self.prev = -1;
+        self.idle_frames = 0;
+        let n = self.recent.len().min(ONSET_REPLAY);
+        self.frames_out -= (n as i64 - 1 - la as i64) * self.model.cfg.chunk as i64;
+        let recent: Vec<_> = self.recent.iter().skip(self.recent.len() - n).cloned().collect();
+        for raw in &recent {
+            self.run(raw);
         }
     }
 
@@ -233,6 +345,10 @@ impl<'a> Decoder<'a> {
         self.hpos = 0;
         self.hlen = 0;
         self.recent.clear();
+        self.centre.clear();
+        self.rows_quiet = 0;
+        self.run_rows = 0;
+        self.quiet_before_run = 0;
         self.prev = -1;
         self.skip = self.model.cfg.lookahead_chunks;
         self.idle_frames = 0;
@@ -251,8 +367,9 @@ impl<'a> Decoder<'a> {
         self.skip = la;
         self.prev = -1;
         self.idle_frames = 0;
-        self.frames_out -= (self.recent.len() as i64 - la as i64) * self.model.cfg.chunk as i64;
-        let recent: Vec<_> = self.recent.iter().cloned().collect();
+        let n = self.recent.len().min(self.replay_chunks);
+        self.frames_out -= (n as i64 - la as i64) * self.model.cfg.chunk as i64;
+        let recent: Vec<_> = self.recent.iter().skip(self.recent.len() - n).cloned().collect();
         for raw in &recent {
             self.run(raw);
         }
