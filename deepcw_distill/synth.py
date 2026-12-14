@@ -196,6 +196,8 @@ class Clip:
 # ambiguous until the decoder has heard enough of a sender to know his spacing; a causal
 # (streaming) student pays for that at the start of a transmission ("H OH8O" -> "HOH8O").
 FARNSWORTH_P = 0.2
+# share of augmented clips that start mid-transmission (train.py --mid-start)
+MID_START_P = 0.0
 FARNSWORTH_MAX = 2.5
 
 
@@ -239,6 +241,12 @@ def make_clip(
 
     # Build words until the clip is full, then drop the ones that overflow.
     lead = int(r.uniform(0.2, 1.5) * FS)
+    # A share of clips joins a transmission already under way (0.3-4 s in): a streaming
+    # decoder started, reset or retuned mid-transmission sees just that, and a model taught
+    # only clips that open with noise reads nothing there. The word cut by the start is not
+    # in the label (the teacher, seeing both sides of it, may still read its tail).
+    if augment and words is None and MID_START_P > 0 and r.random() < MID_START_P:
+        lead = -int(r.uniform(0.3, 4.0) * FS)
     if words is None:
         words = []
         while True:
@@ -250,15 +258,21 @@ def make_clip(
         words = list(words)
     env, ends = keying_envelope(r, words, kp)
     keep = [i for i, e in enumerate(ends) if lead + e <= n - int(0.3 * FS)]
+    # the first word wholly inside the clip (it starts after the previous one's end)
+    first = 0 if lead >= 0 else next((i for i in range(1, len(ends)) if lead + ends[i - 1] >= 0), len(ends))
     if not keep:
         words, env = [], np.zeros(0, np.float32)
     else:
         last = keep[-1]
-        words = words[: last + 1]
+        words = words[first: last + 1]
         env = env[: ends[last] + int(0.01 * FS)]
 
     full_env = np.zeros(n, np.float32)
-    full_env[lead: lead + len(env)] = env[: n - lead]
+    if lead >= 0:
+        full_env[lead: lead + len(env)] = env[: n - lead]
+    else:
+        part = env[-lead: -lead + n]
+        full_env[: len(part)] = part
     sig = full_env * tone(n, f0, drift, r)
     if augment and r.random() < 0.3:
         sig *= qsb(n, r, float(r.uniform(0.3, 0.9)))
@@ -275,7 +289,7 @@ def make_clip(
         foff = float(np.clip(foff, 420, 1180))
         audio += 10 ** (-r.uniform(6, 15) / 20) * qenv * tone(n, foff, 0, r)
     t_lead, t_max = lead / FS, n / FS - 0.3
-    skip = [(t_lead + s, t_lead + e) for s, e in kp.spans if t_lead + e <= t_max]
+    skip = [(t_lead + s, t_lead + e) for s, e in kp.spans if t_lead + e <= t_max and t_lead + s >= 0]
     return Clip(_normalise(audio), " ".join(words), snr_db, wpm, skip, f0=f0)
 
 

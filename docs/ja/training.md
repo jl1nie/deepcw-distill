@@ -1,6 +1,6 @@
 # モデルの学習
 
-[English](../en/training.md) ・ この文書は英語版（原本）の翻訳です（2026-12-13 の版）。
+[English](../en/training.md) ・ この文書は英語版（原本）の翻訳です（2026-12-14 の版）。
 
 モデルをさらに学習させたい人、別の構成を試したい人、st96la_c を再現したい人向けの説明です。環境の準備、蒸留のしくみ、st96la_c を作った手順、学習のフラグ、モデルの評価のしかた、新しいモデルをアプリに組み込む方法を扱います。
 
@@ -127,6 +127,8 @@ python -m deepcw_distill.train --preset st96la --prosign-tokens --out runs/st96l
 | `--ctc-gate G`、`--ctc-gate-scope` | なし、`pileup` | 目的局だけを聞いた教師の文字誤り率が G（0.3 = 30%）を超えるクリップでは、CTC の項を使いません。そこではラベルが読めないので、推測させる代わりに、KL の項で「自信がない」ことを教えます |
 | `--init` / `--resume` | | 重みから始めて最適化器は新しく作る / `last.pt` から学習を続ける |
 | `--amp`、`--teacher-amp`、`--compile` | bf16、なし、なし | 生徒・教師の混合精度、`torch.compile` |
+| `--compile-teacher`、`--compile-mode`、`--fused-adam`、`--compile-loss` | なし、default、なし、なし | 教師も compile する、`reduce-overhead` で CUDA Graphs、AdamW の fused カーネル（有限でないステップの判定も GPU 上で行う）、特徴量と KL も compile する（効果は測れず）。CUDA での高速化は 9 節 |
+| `--mid-start P` | 0 | 合成クリップのうち、送信の途中（0.3〜4 秒）から始まるものの割合（途中で切れた語はラベルに入れない） |
 | `--ema` | 0.999 | 重みの EMA（評価と書き出しに使うのはこちら） |
 | `--workers` | 8 | データを作るプロセスの数。it/s が CPU で頭打ちなら増やします |
 | `--seed` | 0 | |
@@ -209,6 +211,7 @@ cd apps/distillcw && cargo test --release -p distillcw-core
 - **ファーンズワース方式の間隔**は、文字間と語間の区別をあいまいにします。20% の割合で最大 2.5 倍にしたときは語がつながるようになったので、今は 5% で最大 1.8 倍にしています。
 - **生徒に聞こえる重なりが、教師には聞こえない。** パイルアップの場面では、教師は目的局だけを聞きます。2 局が原理的に区別できないところでは、教師の出力を真似させることは不可能を求めることになります。`--zb-no-kd` と 10 Hz・3 dB の印はそのためのものです。
 - **学習の速さ**は、CPU でのデータ生成で決まることがよくあります。it/s を見て、`--workers` を増やしてください。
+- **CUDA での速さ**（RTX 4060、st120la、2026-12-14）。モデルが小さいので、1 ステップの時間を決めるのはメモリ帯域ではなく、カーネルの起動と、CPU が GPU を待つ時間です（7900 XTX でも帯域は効きませんでした）。毎秒ステップ数は、標準設定 6.5、`--teacher-amp` 7.6、`--compile` 10.0、EMA の更新を `_foreach` でまとめて 10.7、`--compile-teacher` 12.7、`--fused-adam` 13.0、`--compile-mode reduce-overhead`（CUDA Graphs）14.0、毎ステップの GPU 待ちをなくして（長さと添字は CPU に置き、有限でないステップの扱いは fused AdamW の `found_inf` で行う）15.0 です。`--compile-loss` とワーカーを増やすことは効きませんでした。600 ステップ目の損失は 4 桁まで同じで、ゼロから 5,000 ステップ回して有限でないステップは出ていません。`--workers 8 --teacher-amp --compile --compile-teacher --fused-adam --compile-mode reduce-overhead` を使ってください。
 
 ## 10. 新しいモデルを提案するとき
 

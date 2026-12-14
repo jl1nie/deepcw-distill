@@ -448,6 +448,8 @@ enum Msg {
     Pitch(f64),
     /// our transmitter went on or off (read from the radio)
     Tx(bool),
+    /// the dial moved: the stations in the audio moved by this much, Hz
+    Dial(f64),
     /// the clip is over: report when all audio sent is decoded
     Finish,
 }
@@ -492,6 +494,7 @@ fn decode_task(model: &Model, rx: Receiver<Msg>, shared: &Mutex<Shared>) {
             }
             Msg::Pitch(p) => s.cfg.pitch = Some(p),
             Msg::Tx(on) => s.set_tx(on),
+            Msg::Dial(shift) => s.dial(shift),
             Msg::Cycle => match s.cycle() {
                 Some(g) => log::info!("[touch] holding the station at {g:.0} Hz"),
                 None => log::info!("[touch] no other station heard"),
@@ -892,6 +895,7 @@ impl Ui<'_> {
         self.screen.clear_text();
         let mut v = View::new();
         let (mut line, mut pitch) = (String::new(), None);
+        let mut dial: Option<u64> = None;
         let mut on_air = false;
         let mut t_line = Instant::now();
         let (mut t_text, mut logged) = (Instant::now(), 0usize);
@@ -940,6 +944,17 @@ impl Ui<'_> {
                 if st.pitch.is_some() && st.pitch != pitch {
                     pitch = st.pitch;
                     self.tx.send(Msg::Pitch(st.pitch.unwrap())).ok();
+                }
+                // the dial (read every 0.2 s): in CW and USB the dial up moves the stations
+                // down in the audio, in CW-R and LSB up. The message joins the audio's queue,
+                // so the decoder takes it at the audio it came with.
+                if let Some(f) = st.freq {
+                    if let Some(old) = dial.filter(|&o| o != f) {
+                        let d = f as f64 - old as f64;
+                        let shift = if matches!(st.mode, Some(0x07) | Some(0x00)) { d } else { -d };
+                        self.tx.send(Msg::Dial(shift)).ok();
+                    }
+                    dial = Some(f);
                 }
                 let l = match (st.live, st.freq) {
                     (true, Some(f)) => format!(

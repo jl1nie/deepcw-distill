@@ -5,7 +5,7 @@
 //! device's own log it shows what the board adds (lag, dropped blocks); against
 //! `scripts/decode_wifi_eval.py` (float, ONNX) what int8 and the device front end cost.
 //!
-//!     cargo run --release -p distillcw-tiny --example decode_stream -- stream.wav [--blob export/st120la.dcwt] [--pitch 700] [--float] [--reset S] [--replay N] [--onset] [--txrx FILE] > host_int8.log
+//!     cargo run --release -p distillcw-tiny --example decode_stream -- stream.wav [--blob export/st120la.dcwt] [--pitch 700] [--float] [--reset S] [--replay N] [--onset] [--txrx FILE] [--dial FILE] > host_int8.log
 //!
 //! The pitch is the receiver's CW pitch the device reads over CI-V (the fake radio's --pitch).
 //! `--reset S` changes the decoder's idle reset (4 s on the device; 0: never), and `--replay N`
@@ -14,7 +14,8 @@
 //! gives our own transmissions (`txrx.txt` from `make_wifi_eval.py --cq`: one "start end" in
 //! seconds of the stream a line), as the device reads them from the radio over CI-V: the front
 //! end lets go of its lock when we stop transmitting
-//! (`Single::set_tx`).
+//! (`Single::set_tx`). `--dial FILE` gives the radio's dial (`dial.txt` from `--tune`), read
+//! every 0.2 s as the device reads it (`Single::dial`).
 
 use std::path::Path;
 
@@ -70,6 +71,21 @@ fn main() {
         o
     });
 
+    // the radio's dial ("time Hz" a line, dial.txt from make_wifi_eval.py --tune), read as the
+    // device reads it over CI-V: every 0.2 s; in CW the dial up moves the stations down
+    let dial: Vec<(f64, f64)> = opt("--dial")
+        .map(|p| {
+            std::fs::read_to_string(&p)
+                .unwrap_or_else(|e| panic!("{p}: {e}"))
+                .lines()
+                .filter_map(|l| {
+                    let v: Vec<f64> = l.split_whitespace().filter_map(|w| w.parse().ok()).collect();
+                    (v.len() >= 2).then(|| (v[0], v[1]))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let (mut k_dial, mut freq, mut t_read) = (0usize, None::<f64>, -1.0);
     let txrx: Vec<(f64, f64)> = opt("--txrx")
         .map(|p| {
             std::fs::read_to_string(&p)
@@ -116,6 +132,17 @@ fn main() {
         while k_tx < txrx.len() && txrx[k_tx].1 <= ts {
             k_tx += 1;
         }
+        if !dial.is_empty() && ts >= t_read + 0.2 {
+            t_read = ts;
+            while k_dial + 1 < dial.len() && dial[k_dial + 1].0 <= ts {
+                k_dial += 1;
+            }
+            let f = dial[k_dial].1;
+            if let Some(old) = freq {
+                s.dial(-(f - old));
+            }
+            freq = Some(f);
+        }
         if !txrx.is_empty() {
             s.set_tx(k_tx < txrx.len() && txrx[k_tx].0 <= ts);
         }
@@ -141,12 +168,13 @@ fn main() {
         println!("{:9.2} [text] {:?}", pcm.len() as f64 / 8000.0, line);
     }
     eprintln!(
-        "{:.1} min of audio in {:.1} s; {} locks; {} resets, {} onsets, {} ends of our transmissions",
+        "{:.1} min of audio in {:.1} s; {} locks; {} resets, {} onsets, {} ends of our transmissions, {} dial moves",
         pcm.len() as f64 / 8000.0 / 60.0,
         t0.elapsed().as_secs_f64(),
         s.locks,
         s.dec.resets,
         s.dec.onsets,
-        s.tx_ends
+        s.tx_ends,
+        s.dials
     );
 }

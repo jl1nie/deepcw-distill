@@ -132,9 +132,11 @@ def by_factor(manifest: dict, summ: list[dict]) -> dict:
     """Scenes drawn at random, grouped by each factor's value (the sweep is its own table)."""
     acc: dict = defaultdict(lambda: [0, 0.0])
     for sc, r in zip(manifest["scenes"], summ):
-        if not sc["name"].startswith("random"):
+        if not sc["name"].startswith(("random", "hard")):
             continue
-        for k in ("agc", "fading", "keying", "noise", "qrm", "filter", "start", "detune"):
+        for k in ("agc", "fading", "keying", "noise", "qrm", "filter", "start", "detune", "crowd", "partner", "carriers"):
+            if k not in sc["cond"]:
+                continue
             a = acc[(k, str(sc["cond"][k]))]
             a[0] += r["n"]
             a[1] += r["cer"] * r["n"]

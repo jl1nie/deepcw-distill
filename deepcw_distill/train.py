@@ -102,6 +102,14 @@ def parse_args():
                          "the rest through a ~500 Hz rig filter")
     ap.add_argument("--workers", type=int, default=8)
     ap.add_argument("--amp", choices=["bf16", "fp16", "none"], default="bf16")
+    ap.add_argument("--compile-teacher", action="store_true",
+                    help="torch.compile the teacher too (CUDA; check its output with scripts/verify_teacher.py --compile)")
+    ap.add_argument("--compile-mode", default=None, choices=[None, "default", "reduce-overhead", "max-autotune-no-cudagraphs"],
+                    help="torch.compile mode for --compile and --compile-teacher (reduce-overhead: CUDA graphs)")
+    ap.add_argument("--mid-start", type=float, default=0.0,
+                    help="share of synthetic clips that start 0.3-4 s into a transmission (the cut word unlabelled)")
+    ap.add_argument("--compile-loss", action="store_true", help="torch.compile the features and the KL term too")
+    ap.add_argument("--fused-adam", action="store_true", help="AdamW's fused CUDA kernel (fewer launches)")
     ap.add_argument("--teacher-amp", action="store_true", help="run the teacher under autocast too (default fp32)")
     ap.add_argument("--compile", action="store_true")
     ap.add_argument("--ema", type=float, default=0.999)
@@ -288,7 +296,8 @@ def main():
     print(f"student {a.preset}: {count_params(student):,} params | teacher {count_params(teacher):,}")
     json.dump({"preset": a.preset, "config": cfg.to_dict(), "args": vars(a)}, open(out / "config.json", "w"), indent=2)
 
-    opt = torch.optim.AdamW(student.parameters(), lr=a.lr, weight_decay=a.weight_decay, betas=(0.9, 0.98))
+    opt = torch.optim.AdamW(student.parameters(), lr=a.lr, weight_decay=a.weight_decay, betas=(0.9, 0.98),
+                            **({"fused": True} if a.fused_adam else {}))
     sched = torch.optim.lr_scheduler.LambdaLR(
         opt, lambda s: min(1.0, (s + 1) / a.warmup) * (0.5 * (1 + math.cos(math.pi * min(s, a.steps) / a.steps)) * 0.95 + 0.05))
     scaler = torch.amp.GradScaler(enabled=amp_dtype == torch.float16)
@@ -322,10 +331,12 @@ def main():
     if a.farnsworth is not None:     # set before the DataLoader forks its workers
         from . import synth as _synth
         _synth.FARNSWORTH_P, _synth.FARNSWORTH_MAX = a.farnsworth
+    from . import synth as _synth2
+    _synth2.MID_START_P = a.mid_start               # set before the DataLoader forks its workers
 
     # dynamic=False: batches come in 3 clip lengths only; one static graph each is faster than
     # the dynamic-shape graph dynamo would switch to on the second length
-    fwd = torch.compile(student, dynamic=False) if a.compile else student
+    fwd = torch.compile(student, dynamic=False, mode=a.compile_mode) if a.compile else student
     durations = [float(x) for x in a.durations.split(",")]
     loader = DataLoader(CWBatches(a.batch, durations, seed=a.seed + step, real_dir=a.real_dir, real_frac=a.real_frac,
                                   pileup_frac=a.pileup_frac, channel_bp=a.channel_bp, channel_synth=a.channel_synth,
@@ -364,34 +375,56 @@ def main():
             pileup_set[name + "_bp50"] = (view(mix), view(alone), refs, clips)
     log = open(out / "log.jsonl", "a")
 
+    ema_p, stu_p = list(ema.parameters()), list(student.parameters())
+    pairs = list(zip(ema.buffers(), student.buffers()))
+    ema_bf = [be for be, _ in pairs if be.is_floating_point()]
+    stu_bf = [bs for be, bs in pairs if be.is_floating_point()]
+    ema_bi = [(be, bs) for be, bs in pairs if not be.is_floating_point()]
+    # the training batches only (evals feed the teacher other lengths: it stays eager there)
+    t_fwd = torch.compile(teacher, dynamic=False, mode=a.compile_mode) if a.compile_teacher else teacher
+    # features and the KL term fused too (default mode: their outputs live across the other graphs)
+    D = a.kd_delay
+
+    def _kd(s_lp, t_lp, mask):
+        if D > 0:
+            return kd_loss(fold_kd(s_lp)[:, D:], t_lp[:, :-D], a.tau, a.blank_weight, mask[:, D:])
+        return kd_loss(fold_kd(s_lp), t_lp, a.tau, a.blank_weight, mask)
+    comp = (lambda f: torch.compile(f, dynamic=False)) if a.compile_loss else (lambda f: f)
+    feat, feat_train, kd_fn = comp(spectrogram), comp(spectrogram_train), comp(_kd)
+    # with fused AdamW the non-finite check runs on the GPU (no wait each step)
+    branchless = a.fused_adam and device.type == "cuda" and amp_dtype != torch.float16
+    nonfinite_t = torch.zeros((), dtype=torch.long, device=device)
     t0 = time.time()
     nonfinite = 0
     student.train()
     for batch in loader:
         if step >= a.steps:
             break
+        if a.compile_mode == "reduce-overhead":
+            torch.compiler.cudagraph_mark_step_begin()     # last step's graph outputs may be reused
         audio = batch["audio"].to(device, non_blocking=True)
-        labeled = batch["labeled"].to(device)
-        x_ref = spectrogram(audio, a.peak_floor)            # the teacher always gets the reference features
-        x = spectrogram_train(audio, a.peak_floor, a.norm_causal, a.norm_jitter_p, a.norm_jitter) \
+        x_ref = feat(audio, a.peak_floor)            # the teacher always gets the reference features
+        x = feat_train(audio, a.peak_floor, a.norm_causal, a.norm_jitter_p, a.norm_jitter) \
             if a.norm_jitter_p or a.norm_causal else x_ref
         is_long = bool(batch.get("long", False))   # long recordings: beyond the teacher's 12 s window, CTC only
         if not is_long:
             with torch.no_grad(), torch.autocast(device.type, dtype=amp_dtype,
                                                  enabled=a.teacher_amp and amp_dtype is not None):
-                x_t = spectrogram(batch["teacher_audio"].to(device, non_blocking=True), a.peak_floor) \
+                x_t = feat(batch["teacher_audio"].to(device, non_blocking=True), a.peak_floor) \
                     if "teacher_audio" in batch else x_ref
-                t_lp = teacher(x_t).float()
+                t_lp = t_fwd(x_t).float()
+                if a.compile_mode == "reduce-overhead":
+                    t_lp = t_lp.clone()        # a CUDA graph's output: the student's graph may reuse it
         with torch.autocast(device.type, dtype=amp_dtype, enabled=amp_dtype is not None):
             s_lp = fwd(x).float()
-        snr = batch["snr"].to(device)
+        snr = batch["snr"].to(device, non_blocking=True)
         # NaN SNR (real audio) compares False, so real clips always keep the KL term.
         kd_mask = torch.ones_like(snr) if a.kd_max_snr is None else (~(snr > a.kd_max_snr)).float()
         kd_mask = kd_mask[:, None].expand(-1, s_lp.shape[1])
         if "kd_skip" in batch:
             # no KL over run-together prosigns (the teacher misreads about a third of them):
             # student frames from 0.1 s before the prosign to 0.25 s + kd-delay after it
-            sk = batch["kd_skip"].to(device)                              # [B, K, 2] seconds, -1 = none
+            sk = batch["kd_skip"].to(device, non_blocking=True)                              # [B, K, 2] seconds, -1 = none
             tt = torch.arange(s_lp.shape[1], device=device) * 0.03
             on = (sk[..., :1] >= 0) & (tt >= sk[..., :1] - 0.1) & (tt <= sk[..., 1:] + 0.25 + 0.03 * a.kd_delay)
             kd_mask = kd_mask * (~on.any(1)).float()
@@ -399,23 +432,22 @@ def main():
             kd_mask = kd_mask * (~batch["no_kd"].to(device)).float()[:, None]
         if is_long:
             kd = torch.zeros((), device=device)
-        elif a.kd_delay > 0:
-            D = a.kd_delay
-            kd = kd_loss(fold_kd(s_lp)[:, D:], t_lp[:, :-D], a.tau, a.blank_weight, kd_mask[:, D:])
         else:
-            kd = kd_loss(fold_kd(s_lp), t_lp, a.tau, a.blank_weight, kd_mask)
+            kd = kd_fn(s_lp, t_lp, kd_mask)
         ctc = torch.zeros((), device=device)
         gated = 0
-        if a.alpha > 0 and labeled.any():
-            idx = labeled.nonzero().squeeze(1)
+        if a.alpha > 0 and bool(batch["labeled"].any()):     # the CPU copy: no wait for the GPU
+            # indices and lengths on the CPU: ctc_loss reads the lengths there anyway, and a GPU
+            # tensor would make it (and nonzero) wait for the GPU every step
+            idx = batch["labeled"].nonzero().squeeze(1)
             tl = batch["target_lengths"]
             tl_l = tl[batch["labeled"]]
             # targets are concatenated only for labeled clips, in order
-            per = F.ctc_loss(s_lp[idx].transpose(0, 1),
-                             batch["targets"].to(device),
-                             torch.full((len(idx),), s_lp.shape[1], dtype=torch.long, device=device),
-                             tl_l.to(device), blank=BLANK, zero_infinity=True, reduction="none")
-            per = per / tl_l.clamp(min=1).to(device)
+            per = F.ctc_loss(s_lp[idx.to(device, non_blocking=True)].transpose(0, 1),
+                             batch["targets"].to(device, non_blocking=True),
+                             torch.full((len(idx),), s_lp.shape[1], dtype=torch.long),
+                             tl_l, blank=BLANK, zero_infinity=True, reduction="none")
+            per = per / tl_l.clamp(min=1).to(device, non_blocking=True)
             if a.ctc_gate is not None and not is_long:
                 check = batch["pileup"][batch["labeled"]] if a.ctc_gate_scope == "pileup" else None
                 keep = teacher_can_copy(t_lp[idx], batch["targets"], tl_l, a.ctc_gate, check)
@@ -430,7 +462,23 @@ def main():
         scaler.scale(loss).backward()
         scaler.unscale_(opt)
         gn = torch.nn.utils.clip_grad_norm_(student.parameters(), 5.0)
-        if not bool(torch.isfinite(loss) & torch.isfinite(gn)):
+        if branchless:
+            # the same as below without waiting for the GPU: fused AdamW skips the update (and
+            # its step count) when found_inf is 1; BN statistics go back to the EMA's on a bad
+            # step; the count is read with the log line
+            ok = torch.isfinite(loss) & torch.isfinite(gn)
+            opt.found_inf = (~ok).float()
+            scaler.step(opt); scaler.update(); sched.step()
+            nonfinite_t += ~ok
+            with torch.no_grad():
+                for be, bs in zip(ema_bf, stu_bf):
+                    bs.copy_(torch.where(ok, bs, be))
+                torch._foreach_lerp_(ema_p, stu_p, 1 - a.ema)   # params unchanged on a bad step
+                if ema_bf:
+                    torch._foreach_lerp_(ema_bf, stu_bf, 1 - a.ema)
+                for be, bs in ema_bi:
+                    be.copy_(bs)
+        elif not bool(torch.isfinite(loss) & torch.isfinite(gn)):
             # a non-finite step would poison the weights for good: skip it, and undo the
             # BatchNorm statistics that this forward pass already updated
             nonfinite += 1
@@ -444,18 +492,21 @@ def main():
         else:
             scaler.step(opt); scaler.update(); sched.step()
             with torch.no_grad():
-                for pe, ps in zip(ema.parameters(), student.parameters()):
-                    pe.lerp_(ps, 1 - a.ema)
+                # one kernel per group, not one per tensor (the step is launch-bound: a small model)
+                torch._foreach_lerp_(ema_p, stu_p, 1 - a.ema)
                 # BN running stats are averaged like the weights: copying the student's (which follow
                 # only the last ~10 batches) next to EMA weights made clean-signal evals jump 0.2 -> 4 %
-                for be, bs in zip(ema.buffers(), student.buffers()):
-                    if be.is_floating_point():
-                        be.lerp_(bs, 1 - a.ema)
-                    else:
-                        be.copy_(bs)
+                if ema_bf:
+                    torch._foreach_lerp_(ema_bf, stu_bf, 1 - a.ema)
+                for be, bs in ema_bi:
+                    be.copy_(bs)
         step += 1
 
         if step % 100 == 0:
+            if branchless:
+                nonfinite = int(nonfinite_t)
+                if nonfinite > 200:
+                    raise RuntimeError("more than 200 non-finite steps")
             el = time.time() - t0
             print(f"step {step} loss {loss.item():.4f} kd {kd.item():.4f} ctc {ctc.item():.4f} "
                   + (f"gated {gated} " if a.ctc_gate is not None else "") +

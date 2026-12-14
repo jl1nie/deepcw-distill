@@ -251,5 +251,23 @@ over Wi-Fi, stored in NVS), never compiled in.
   QIO itself (`--flash-mode qio` boot-loops: the ROM cannot load the bootloader so). The
   flash mode did not change the speed. `DCW_EXP=bench` (build-time) logs micro-benchmarks
   at boot, `DCW_EXP=check` runs the determinism check, `DCW_EXP=demo` boots to the demo.
+- Stage 4, following the dial (2026-12-14). On the air the operator brings the station they
+  want into the decoder's narrow channel with the IC-705's dial, so the CoreS3 reads the
+  frequency every 0.2 s over CI-V (it was 1 s) and hands each change to the decoder
+  (`Single::dial`; in CW and USB the dial up moves the stations down in the audio, in CW-R
+  and LSB up). Under the channel's width (50 Hz) in all since the lock, the lock follows the
+  station and the decoder runs on; past it, the lock is let go, and once the dial has been
+  still for 0.3 s the decoder starts afresh at the pitch (noise estimate kept, as after our
+  own transmission) and the first detection puts the channel on the station there. Tested
+  with tuning scenes (`make_wifi_eval.py --tune`: the operator goes from station to station;
+  `fake_radio --dial` reports the dial over CI-V). On the host, 60 minutes: character error
+  rate 44.5% without the dial, 36.3% with it. On the CoreS3, 20 minutes: 30.5% (the host's
+  same path 28.1%), no packet lost. What is left is mostly the first transmission after a
+  move (33% against 31–45% later): the model reads badly from the middle of a transmission,
+  the same weakness that loses the start of a reply that comes the instant we stand by.
+  Training with clips that start mid-transmission (`--mid-start`) is the fix being tried.
+  With the dial moving, the decoder runs 1.1 model steps per chunk (restarts and replays),
+  and the delay grew to 5–12 s over 20 minutes: too little margin yet. Without dial moves the
+  delay stays at 0.2–1.6 s.
 - Stage 4, first plan: the IC-705 client is tested on the host against a simulated radio, then against
   the IC-705.

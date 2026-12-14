@@ -83,12 +83,17 @@ class Scene:
     # our own transmissions (running CQ scenes): (start, end) s, the receiver muted between,
     # end being when the radio is back on receive (after the break-in delay)
     ours: list[tuple[float, float]] = field(default_factory=list)
+    # the radio's dial (tuning scenes): (time s, offset Hz from the scene's start), a step each
+    # time it changes, as CI-V would read it
+    dial: list[tuple[float, float]] = field(default_factory=list)
 
     def manifest(self) -> dict:
         m = {"pitch": self.pitch, "cond": self.cond, "clipped": self.clipped,
              "txs": [asdict(t) for t in self.txs]}
         if self.ours:
             m["tx"] = [[round(a, 3), round(b, 3)] for a, b in self.ours]
+        if self.dial:
+            m["dial"] = [[round(a, 3), round(b, 1)] for a, b in self.dial]
         return m
 
 
@@ -350,6 +355,62 @@ class _Station:
     target: bool
 
 
+def _lay_over(r: np.random.Generator, sig: np.ndarray, txs: list[Tx], st: _Station, other: str, first: bool,
+              t_start: float | None, dur: float) -> tuple[float, float]:
+    """Key one over of `st` into its track `sig` from `t_start` (None: the over began before the
+    scene, 3-12 s ago) and label the words that are wholly heard. Returns (start, length) s."""
+    n = len(sig)
+    words = over_text(r, st.call, other, first).split()
+    env, spans = keying(r, words, st.fist)
+    while len(env) / FS < 8.0:                 # short overs get another line
+        words += over_text(r, st.call, other, False).split()
+        env, spans = keying(r, words, st.fist)
+    length = len(env) / FS
+    if t_start is None:                        # cut into it, 3-12 s from its start
+        t_start = -min(float(r.uniform(3, 12)), len(env) / FS - 4)
+    i0 = int(round(t_start * FS))
+    # an over that would run into the last 3 s stops after its last word that fits
+    # (the scene ends on noise, and no half-sent word is left for the decoder to guess)
+    end_max = n - 3 * FS - i0
+    if len(env) > end_max:
+        fit = [e0 for _, e0 in spans if e0 * FS + 0.01 * FS <= end_max]
+        env = env[: int((fit[-1] + 0.01) * FS)] if fit else env[:0]
+    a, b = max(0, i0), min(n, i0 + len(env))
+    if b > a:
+        sig[a:b] = env[a - i0:b - i0]
+        # the words wholly inside the scene (a word cut at the start can't be read; one
+        # cut at the end isn't finished), not too near the edges
+        keep = [(w, t_start + s0, t_start + e0) for w, (s0, e0) in zip(words, spans)
+                if t_start + s0 >= 0.3 and t_start + e0 <= dur - 3.3]
+        if keep:
+            txs.append(Tx(st.idx, st.target, round(st.f0, 1), round(keep[0][1], 3), round(keep[-1][2], 3),
+                          " ".join(w for w, _, _ in keep), round(st.fist.wpm, 1), st.fist.kind, round(st.snr, 1)))
+    return t_start, length
+
+
+def _rig(r: np.random.Generator, rx: np.ndarray, cond: dict, pitch: float, sigma: float) -> tuple[np.ndarray, dict]:
+    """Band noise on the antenna's signals, then the rig: CW filter (a little off centre, as
+    passband tuning leaves it), AGC and the audio level. Returns the audio (not yet clipped)."""
+    n = len(rx)
+    noise = r.standard_normal(n).astype(np.float32) * sigma
+    if cond["noise"] == "steps":
+        noise *= noise_steps(r, n)
+    rx = rx + noise
+    if cond["noise"] == "qrn":
+        rx += qrn(r, n, sigma)
+    bw = float(cond["filter"])
+    fc = pitch + float(r.uniform(-30, 30))
+    y = fft_filter(rx, rig_filter(fc, bw))
+    noise_rms = sigma * math.sqrt(bw / (FS / 2))
+    knee = noise_rms * float(r.uniform(2.0, 5.0))
+    y, agc_info = agc(y, r, cond["agc"], knee)
+    # the audio level: the AGC's knee at -12 dBFS (strong signals sit there); without AGC the
+    # noise sits where it would at full gain, and strong signals clip as they do on the air
+    ref = knee if cond["agc"] != "off" else noise_rms * 3.5
+    y = y * np.float32(0.25 / ref)
+    return y, dict(filter_centre=round(fc, 1), knee_x_noise=round(knee / noise_rms, 2), **agc_info)
+
+
 def make_scene(r: np.random.Generator, cond: dict, dur: float = 90.0, pitch: float = 700.0) -> Scene:
     n = int(dur * FS)
     rx = np.zeros(n, np.float32)
@@ -382,32 +443,9 @@ def make_scene(r: np.random.Generator, cond: dict, dur: float = 90.0, pitch: flo
             t_start = float(r.uniform(0.5, 3.0) if st.target else r.uniform(0.0, 10.0))
         first = True
         while t_start is None or t_start < dur - 4:
-            words = over_text(r, st.call, other, first).split()
-            env, spans = keying(r, words, st.fist)
-            while len(env) / FS < 8.0:                 # short overs get another line
-                words += over_text(r, st.call, other, False).split()
-                env, spans = keying(r, words, st.fist)
-            if t_start is None:                        # cut into it, 3-12 s from its start
-                t_start = -min(float(r.uniform(3, 12)), len(env) / FS - 4)
-            i0 = int(round(t_start * FS))
-            # an over that would run into the last 3 s stops after its last word that fits
-            # (the scene ends on noise, and no half-sent word is left for the decoder to guess)
-            end_max = n - 3 * FS - i0
-            if len(env) > end_max:
-                fit = [e0 for _, e0 in spans if e0 * FS + 0.01 * FS <= end_max]
-                env = env[: int((fit[-1] + 0.01) * FS)] if fit else env[:0]
-            a, b = max(0, i0), min(n, i0 + len(env))
-            if b > a:
-                sig[a:b] = env[a - i0:b - i0]
-                # the words wholly inside the scene (a word cut at the start can't be read; one
-                # cut at the end isn't finished), not too near the edges
-                keep = [(w, t_start + s0, t_start + e0) for w, (s0, e0) in zip(words, spans)
-                        if t_start + s0 >= 0.3 and t_start + e0 <= dur - 3.3]
-                if keep:
-                    txs.append(Tx(st.idx, st.target, round(st.f0, 1), round(keep[0][1], 3), round(keep[-1][2], 3),
-                                  " ".join(w for w, _, _ in keep), round(st.fist.wpm, 1), st.fist.kind, round(st.snr, 1)))
+            t_start, length = _lay_over(r, sig, txs, st, other, first, t_start, dur)
             first = False
-            t_start += len(env) / FS + float(r.uniform(2, 15))
+            t_start += length + float(r.uniform(2, 15))
         drift = float(r.uniform(-2, 2))
         t = np.arange(n) / FS
         ph = 2 * np.pi * np.cumsum(st.f0 + drift * t / dur) / FS + r.random() * 2 * np.pi
@@ -418,26 +456,10 @@ def make_scene(r: np.random.Generator, cond: dict, dur: float = 90.0, pitch: flo
             x = x * deep_qsb(r, n, float(r.uniform(10, 30)), float(r.uniform(2, 20)))
         x = watterson(x, r, *st.fading)
         rx += x
-    noise = r.standard_normal(n).astype(np.float32) * sigma
-    if cond["noise"] == "steps":
-        noise *= noise_steps(r, n)
-    rx += noise
-    if cond["noise"] == "qrn":
-        rx += qrn(r, n, sigma)
-    # the rig: CW filter (a little off centre, as passband tuning leaves it), then AGC
-    bw = float(cond["filter"])
-    fc = pitch + float(r.uniform(-30, 30))
-    y = fft_filter(rx, rig_filter(fc, bw))
-    noise_rms = sigma * math.sqrt(bw / (FS / 2))
-    knee = noise_rms * float(r.uniform(2.0, 5.0))
-    y, agc_info = agc(y, r, cond["agc"], knee)
-    # the audio level: the AGC's knee at -12 dBFS (strong signals sit there); without AGC the
-    # noise sits where it would at full gain, and strong signals clip as they do on the air
-    ref = knee if cond["agc"] != "off" else noise_rms * 3.5
-    y = y * np.float32(0.25 / ref)
+    y, rig_info = _rig(r, rx, cond, pitch, sigma)
     clipped = float(np.mean(np.abs(y) >= 1.0))
     y = np.clip(y, -1.0, 1.0)
-    info = dict(cond, filter_centre=round(fc, 1), knee_x_noise=round(knee / noise_rms, 2), **agc_info)
+    info = dict(cond, **rig_info)
     txs.sort(key=lambda t: t.t0)
     return Scene(y.astype(np.float32), pitch, info, txs, clipped)
 
@@ -566,20 +588,7 @@ def make_cq_scene(r: np.random.Generator, cond: dict, dur: float = 120.0, pitch:
         if keep:
             txs.append(Tx(st, target, round(f0, 1), round(keep[0][1], 3), round(keep[-1][2], 3),
                           " ".join(w for w, _, _ in keep), round(fist.wpm, 1), fist.kind, round(snr, 1)))
-    noise = r.standard_normal(n).astype(np.float32) * sigma
-    if cond["noise"] == "steps":
-        noise *= noise_steps(r, n)
-    rx += noise
-    if cond["noise"] == "qrn":
-        rx += qrn(r, n, sigma)
-    bw = float(cond["filter"])
-    fc = pitch + float(r.uniform(-30, 30))
-    y = fft_filter(rx, rig_filter(fc, bw))
-    noise_rms = sigma * math.sqrt(bw / (FS / 2))
-    knee = noise_rms * float(r.uniform(2.0, 5.0))
-    y, agc_info = agc(y, r, cond["agc"], knee)
-    ref = knee if cond["agc"] != "off" else noise_rms * 3.5
-    y = y * np.float32(0.25 / ref)
+    y, rig_info = _rig(r, rx, cond, pitch, sigma)
     # our transmissions: the receiver is muted (the radio's network audio is silence), 5 ms ramps
     gate = np.ones(n, np.float32)
     ramp = int(0.005 * FS)
@@ -593,7 +602,302 @@ def make_cq_scene(r: np.random.Generator, cond: dict, dur: float = 120.0, pitch:
     y = y * gate
     clipped = float(np.mean(np.abs(y) >= 1.0))
     y = np.clip(y, -1.0, 1.0)
-    info = dict(cond, filter_centre=round(fc, 1), knee_x_noise=round(knee / noise_rms, 2), break_in_s=round(bk, 2),
-                me=me, **agc_info)
+    agc_info = {k: v for k, v in rig_info.items() if k not in ("filter_centre", "knee_x_noise")}
+    info = dict(cond, filter_centre=rig_info["filter_centre"], knee_x_noise=rig_info["knee_x_noise"],
+                break_in_s=round(bk, 2), me=me, **agc_info)
     txs.sort(key=lambda x: x.t0)
     return Scene(y.astype(np.float32), pitch, info, txs, clipped, [(a, min(b, dur)) for a, b in ours if a < dur])
+
+
+# ---------------------------------------------------------------------------- hard scenes
+
+# The wanted station's speed in hard scenes: wider than WPM, a slow hand and a fast keyer
+WPM_HARD = {"keyer": (14, 35), "hand": (10, 22), "bug": (18, 35)}
+# no flutter (auroral, rare at mid latitudes; the sweep has it): it alone would decide the score
+HARD_FADING = ["good", "moderate", "moderate", "poor", "deep_qsb"]
+
+
+@dataclass
+class Quirks:
+    """What a transmitter does to its own signal."""
+    drift_hz: float = 0.0     # over the scene (a VFO warming up)
+    chirp_hz: float = 0.0     # frequency jump at key-down, decaying (a pulled oscillator)
+    chirp_ms: float = 30.0
+    hum: float = 0.0          # AM ripple depth from a poor supply
+    hum_hz: float = 100.0
+
+
+def draw_quirks(r: np.random.Generator, fist: Fist) -> Quirks:
+    """Each at its own odds; clicks are a hard keying edge (fist.rise_ms)."""
+    q = Quirks(drift_hz=float(r.uniform(-2, 2)))
+    if r.random() < 0.3:
+        fist.rise_ms = float(r.uniform(0.2, 1.0))
+    if r.random() < 0.3:
+        q.chirp_hz = float(r.uniform(10, 60)) * float(r.choice([-1.0, 1.0]))
+        q.chirp_ms = float(r.uniform(10, 60))
+    if r.random() < 0.3:
+        q.drift_hz = float(r.uniform(-30, 30))
+    if r.random() < 0.2:
+        q.hum = float(r.uniform(0.1, 0.4))
+        q.hum_hz = float(r.choice([100.0, 120.0]))
+    return q
+
+
+def _quirks(r: np.random.Generator, fist: Fist, on: bool) -> Quirks:
+    """draw_quirks, or (with `on` false, for comparisons) the same draws thrown away."""
+    rise = fist.rise_ms
+    q = draw_quirks(r, fist)
+    if on:
+        return q
+    fist.rise_ms = rise
+    return Quirks(drift_hz=float(np.clip(q.drift_hz, -2, 2)))
+
+
+def _keyed(r: np.random.Generator, env: np.ndarray, f0: float, snr: float, q: Quirks, sigma: float,
+           shift: np.ndarray | None = None) -> np.ndarray:
+    """A keyed carrier at `snr` (DeepCW's scale) with the transmitter's quirks; `shift` (Hz,
+    per sample) moves it in the audio, as the receiver's dial does."""
+    n = len(env)
+    t = np.arange(n) / FS
+    f = f0 + q.drift_hz * t / max(n / FS, 1e-9)
+    if shift is not None:
+        f = f + shift
+    if q.chirp_hz:
+        on = env > 0.5
+        last = np.zeros(n, np.int64)
+        rise = np.flatnonzero(on[1:] & ~on[:-1]) + 1
+        last[rise] = rise
+        since = (np.arange(n) - np.maximum.accumulate(last)) / FS
+        f = f + q.chirp_hz * np.exp(-since / (q.chirp_ms * 1e-3)) * on
+    ph = 2 * np.pi * np.cumsum(f) / FS + r.random() * 2 * np.pi
+    ps = sigma ** 2 * 10 ** (snr / 10) * 2500.0 / (FS / 2)
+    x = env * np.sin(ph).astype(np.float32) * np.float32(math.sqrt(4 * ps))
+    if q.hum:
+        x = x * ((1 - q.hum * (0.5 + 0.5 * np.sin(2 * np.pi * q.hum_hz * t))) / (1 - q.hum / 2)).astype(np.float32)
+    return x.astype(np.float32)
+
+
+def _path(r: np.random.Generator, x: np.ndarray, fading: str) -> np.ndarray:
+    if fading == "deep_qsb":
+        return x * deep_qsb(r, len(x), float(r.uniform(10, 30)), float(r.uniform(2, 20)))
+    return watterson(x, r, *FADING[fading])
+
+
+def hard_conditions(r: np.random.Generator) -> dict:
+    """A crowded band with bad conditions together, not one at a time: the wanted station at
+    -8..+10 dB through fading, mostly by hand or bug, 2-4 other stations (some inside the
+    filter, one perhaps near zero beat), often its QSO partner close by, tune-up carriers,
+    and transmitters with clicks, chirp, drift or hum."""
+    kind = str(r.choice(["keyer", "hand", "hand", "bug", "bug"]))
+    return dict(snr=float(r.uniform(-8, 10)), agc=str(r.choice(FACTORS["agc"])), fading=str(r.choice(HARD_FADING)),
+                keying=kind, noise=str(r.choice(["flat", "steps", "qrn"])), qrm="crowd",
+                filter=int(r.choice([500, 1000])), start=str(r.choice(["clean", "mid"])),
+                detune=int(r.choice([0, 0, 10, 20, 30])), crowd=int(r.integers(2, 5)),
+                partner=bool(r.random() < 0.6), carriers=int(r.choice([0, 1, 1, 2])), quirks=True)
+
+
+def make_hard_scene(r: np.random.Generator, cond: dict, dur: float = 90.0, pitch: float = 700.0) -> Scene:
+    """The wanted station (target) and, with `partner`, the other side of its QSO a few Hz off
+    (also target: both are in the channel, and the decoder should read them as an operator
+    would), taking turns; `crowd` other stations with their own QSOs at their own offsets
+    (not target): near zero beat (8-25 Hz, 8-15 dB weaker), close (25-100 Hz, -10..+10 dB) or
+    in the passband (100-400 Hz, -6..+15 dB), all from the wanted station, the last two
+    farther from the pitch than it by 25 Hz (the operator tuned the station they want; detune
+    stays within 30 Hz here, the sweep covers more); `carriers` tune-ups of 2-10 s, and perhaps a
+    weak steady birdie. Every transmitter has its quirks (Quirks)."""
+    n = int(dur * FS)
+    sigma = 1.0
+    txs: list[Tx] = []
+    rx = np.zeros(n, np.float32)
+    det = float(cond.get("detune", 0)) * float(r.choice([-1.0, 1.0]))
+    kind = cond["keying"]
+    fist = draw_fist(r, kind, float(r.uniform(*WPM_HARD[kind])))
+    want = _Station(0, synth.callsign(r), pitch + det + float(r.normal(0, 8)), float(cond["snr"]), fist,
+                    (0.0, 0.0), True)
+    quirk = bool(cond.get("quirks", True))
+    quirks = {0: _quirks(r, fist, quirk)}
+    fading = {0: cond["fading"]}
+    stations = [want]
+    other = synth.callsign(r)
+    if cond.get("partner"):
+        k2 = str(r.choice(["keyer", "keyer", "hand", "bug"]))
+        f2 = draw_fist(r, k2, float(r.uniform(*WPM_HARD[k2])))
+        stations.append(_Station(1, other, want.f0 + float(np.clip(r.normal(0, 15), -40, 40)),
+                                 max(want.snr + float(r.uniform(-8, 8)), -12.0), f2, (0.0, 0.0), True))
+        quirks[1] = _quirks(r, f2, quirk)
+        fading[1] = str(r.choice(["good", "moderate", "poor", "deep_qsb"]))
+    tracks = {st.idx: np.zeros(n, np.float32) for st in stations}
+    # the QSO: overs in turn (with a partner, 0.5-2.5 s apart; alone, 2-15 s for the unheard side)
+    t: float | None = None if cond["start"] == "mid" else float(r.uniform(0.5, 3.0))
+    turn, first = 0, True
+    while t is None or t < dur - 4:
+        st = stations[turn]
+        t, length = _lay_over(r, tracks[st.idx], txs, st, want.call if st.idx else other, first, t, dur)
+        first = False
+        if len(stations) > 1:
+            t += length + float(r.uniform(0.5, 2.5))
+            turn = 1 - turn
+        else:
+            t += length + float(r.uniform(2, 15))
+    # the crowd: their own QSOs, each one side heard
+    # (offsets from the wanted station, at least 8 Hz from it and from its partner)
+    qso = [s.f0 for s in stations]
+    for j in range(int(cond.get("crowd", 0))):
+        u = r.random()
+        for _ in range(20):
+            if u < 0.2:
+                off, rel = float(r.uniform(8, 25)), float(r.uniform(-15, -8))
+            elif u < 0.6:
+                off, rel = float(r.uniform(25, 100)), float(r.uniform(-10, 10))
+            else:
+                off, rel = float(r.uniform(100, 400)), float(r.uniform(-6, 15))
+            fj0 = want.f0 + off * float(r.choice([-1.0, 1.0]))
+            # a station as strong as the wanted one is farther from the pitch than it, or the
+            # operator would have tuned that one (only a much weaker one sits closer)
+            near_ok = u < 0.2 or abs(fj0 - pitch) >= abs(want.f0 - pitch) + 25
+            if near_ok and all(abs(fj0 - f) >= 8 for f in qso):
+                break
+        kj = str(r.choice(["keyer", "keyer", "keyer", "hand", "bug"]))
+        fj = draw_fist(r, kj, float(r.uniform(*WPM_HARD[kj])))
+        st = _Station(10 + j, synth.callsign(r), fj0, want.snr + rel, fj, (0.0, 0.0), False)
+        quirks[st.idx] = _quirks(r, fj, quirk)
+        fading[st.idx] = str(r.choice(["none", "good", "moderate", "poor", "deep_qsb"]))
+        tracks[st.idx] = np.zeros(n, np.float32)
+        stations.append(st)
+        tj, oj = float(r.uniform(0.0, 20.0)), synth.callsign(r)
+        while tj < dur - 4:
+            tj, length = _lay_over(r, tracks[st.idx], txs, st, oj, tj == 0.0, tj, dur)
+            tj += length + float(r.uniform(2, 15))
+    for st in stations:
+        rx += _path(r, _keyed(r, tracks[st.idx], st.f0, st.snr, quirks[st.idx], sigma), fading[st.idx])
+    # carriers: tune-ups (2-10 s, strong) and perhaps a weak birdie all through
+    carriers = []
+    ramp = np.hanning(int(0.01 * FS) * 2 + 1)[: int(0.01 * FS)].astype(np.float32)
+    for _ in range(int(cond.get("carriers", 0))):
+        a = int(r.uniform(0, dur - 12) * FS)
+        b = a + int(r.uniform(2, 10) * FS)
+        env = np.zeros(n, np.float32)
+        env[a:b] = 1.0
+        env[a:a + len(ramp)] = ramp
+        env[b - len(ramp):b] = ramp[::-1]
+        f, snr = pitch + float(r.uniform(-350, 350)), float(r.uniform(-5, 20))
+        rx += _keyed(r, env, f, snr, Quirks(), sigma)
+        carriers.append(dict(f=round(f, 1), t0=round(a / FS, 2), t1=round(b / FS, 2), snr=round(snr, 1)))
+    if r.random() < 0.3:
+        f, snr = pitch + float(r.uniform(40, 300)) * float(r.choice([-1.0, 1.0])), float(r.uniform(-15, -5))
+        rx += _keyed(r, np.ones(n, np.float32), f, snr, Quirks(), sigma)
+        carriers.append(dict(f=round(f, 1), t0=0.0, t1=dur, snr=round(snr, 1)))
+    y, rig_info = _rig(r, rx, cond, pitch, sigma)
+    clipped = float(np.mean(np.abs(y) >= 1.0))
+    y = np.clip(y, -1.0, 1.0)
+    st_info = [dict(idx=st.idx, call=st.call, f0=round(st.f0, 1), snr=round(st.snr, 1), target=st.target,
+                    keying=st.fist.kind, wpm=round(st.fist.wpm, 1), fading=fading[st.idx],
+                    **{k: round(v, 2) for k, v in asdict(quirks[st.idx]).items()},
+                    clicks=st.fist.rise_ms < 1.5) for st in stations]
+    info = dict(cond, stations=st_info, carrier_list=carriers, **rig_info)
+    txs.sort(key=lambda x: x.t0)
+    return Scene(y.astype(np.float32), pitch, info, txs, clipped)
+
+
+# ---------------------------------------------------------------------------- tuning scenes
+
+def tune_conditions(r: np.random.Generator) -> dict:
+    """A band with a few QSOs in it and an operator going from one to another with the dial:
+    moderate conditions (the dial is what is tested), AGC, filter and noise at random."""
+    return dict(snr=float(r.uniform(-3, 12)), agc=str(r.choice(FACTORS["agc"])),
+                fading=str(r.choice(["none", "good", "moderate", "poor", "deep_qsb"])),
+                keying=str(r.choice(["keyer", "keyer", "hand", "bug"])), noise=str(r.choice(["flat", "steps", "qrn"])),
+                qrm="band", filter=int(r.choice([500, 1000])), start="tuned", detune=25,
+                stations=int(r.integers(4, 7)), quirks=True)
+
+
+def make_tune_scene(r: np.random.Generator, cond: dict, dur: float = 120.0, pitch: float = 700.0) -> Scene:
+    """`stations` stations, each one side of its own QSO, 150-1500 Hz apart across 3 kHz of band.
+    The operator starts on one (within `detune` Hz of the pitch, the dial in 10 Hz steps),
+    listens 12-35 s, then turns the dial to another: 0.4-2 s of turning (the dial read every
+    100 ms), landing within `detune` Hz, and one time in three a small correction 0.5-1.5 s
+    later. The target is the station tuned in: its words from 0.5 s after the dial stops to
+    when it moves again. A station's frequency in the audio is pitch + (its frequency - dial)."""
+    n = int(dur * FS)
+    sigma = 1.0
+    fs_rf: list[float] = []
+    while len(fs_rf) < int(cond["stations"]):
+        f = float(r.uniform(-1500, 1500))
+        if all(abs(f - g) >= 150 for g in fs_rf):
+            fs_rf.append(f)
+    stations, quirks, fading = [], {}, {}
+    for i, f in enumerate(fs_rf):
+        kind = cond["keying"] if i == 0 else str(r.choice(["keyer", "keyer", "hand", "bug"]))
+        fist = draw_fist(r, kind, float(r.uniform(*WPM_HARD[kind])))
+        stations.append(_Station(i, synth.callsign(r), f, float(cond["snr"]) + (0.0 if i == 0 else float(r.uniform(-6, 6))),
+                                 fist, (0.0, 0.0), True))
+        quirks[i] = _quirks(r, fist, bool(cond.get("quirks", True)))
+        fading[i] = cond["fading"] if i == 0 else str(r.choice(["none", "good", "moderate", "poor", "deep_qsb"]))
+    # the operator: dial (offset Hz) at each 0.1 s step, and the tuned periods
+    det = float(cond.get("detune", 25))
+    step = int(0.1 * FS)
+    dial = np.zeros(n // step + 2)
+    def land(f: float) -> float:
+        return float(np.round((f + r.uniform(-det, det)) / 10.0) * 10.0)
+    cur = int(r.integers(len(stations)))
+    pos = land(fs_rf[cur])
+    tuned: list[tuple[int, float, float]] = []     # station, from s, to s
+    t, t_from = 0.0, 0.3
+    while True:
+        t_move = t + float(r.uniform(12, 35))
+        dial[int(t * 10):] = pos
+        if t_move >= dur - 3:
+            tuned.append((cur, t_from, dur))
+            break
+        tuned.append((cur, t_from, t_move))
+        nxt = int(r.choice([i for i in range(len(stations)) if i != cur]))
+        goal = land(fs_rf[nxt])
+        k = max(int(r.uniform(0.4, 2.0) * 10), 2)
+        for j in range(1, k + 1):
+            u = j / k
+            dial[int(t_move * 10) + j:] = float(np.round((pos + (goal - pos) * (3 * u * u - 2 * u ** 3)) / 10.0) * 10.0)
+        t_end = t_move + k / 10
+        pos = goal
+        if r.random() < 1 / 3:                       # a small correction
+            t_fix = t_end + float(r.uniform(0.5, 1.5))
+            pos = land(fs_rf[nxt])
+            dial[int(t_fix * 10):] = pos
+            t_end = t_fix
+        cur, t, t_from = nxt, t_end, t_end + 0.5
+    shift = -np.repeat(dial, step)[:n]               # in 0.1 s steps, as the dial moves
+    rx = np.zeros(n, np.float32)
+    txs: list[Tx] = []
+    for st in stations:
+        sig = np.zeros(n, np.float32)
+        other = synth.callsign(r)
+        tj, first = float(r.uniform(-8.0, 3.0)), True
+        while tj < dur - 4:
+            words = over_text(r, st.call, other, first).split()
+            env, spans = keying(r, words, st.fist)
+            i0 = int(round(tj * FS))
+            a, b = max(0, i0), min(n - 3 * FS, i0 + len(env))
+            if b > a:
+                sig[a:b] = env[a - i0:b - i0]
+                for k, a0, a1 in tuned:
+                    if k != st.idx:
+                        continue
+                    keep = [(w, tj + s0, tj + e0) for w, (s0, e0) in zip(words, spans)
+                            if tj + s0 >= a0 and tj + e0 <= a1 and tj + e0 <= dur - 3.3]
+                    if keep:
+                        txs.append(Tx(st.idx, True, round(pitch + st.f0, 1), round(keep[0][1], 3), round(keep[-1][2], 3),
+                                      " ".join(w for w, _, _ in keep), round(st.fist.wpm, 1), st.fist.kind, round(st.snr, 1)))
+            first = False
+            tj += len(env) / FS + float(r.uniform(2, 8))
+        fa = pitch + st.f0 + shift                    # its frequency in the audio
+        x = _keyed(r, sig, pitch + st.f0, st.snr, quirks[st.idx], sigma, shift)
+        x = x * ((fa > 60) & (fa < FS / 2 - 60)).astype(np.float32)   # far off: not heard at all
+        rx += _path(r, x, fading[st.idx])
+    y, rig_info = _rig(r, rx, cond, pitch, sigma)
+    clipped = float(np.mean(np.abs(y) >= 1.0))
+    y = np.clip(y, -1.0, 1.0)
+    st_info = [dict(idx=st.idx, call=st.call, f_rf=round(st.f0, 1), snr=round(st.snr, 1), keying=st.fist.kind,
+                    wpm=round(st.fist.wpm, 1), fading=fading[st.idx]) for st in stations]
+    info = dict(cond, station_list=st_info, tuned=[[k, round(a, 2), round(b, 2)] for k, a, b in tuned], **rig_info)
+    steps = [(0.0, float(dial[0]))] + [(i / 10.0, float(dial[i])) for i in range(1, len(dial)) if dial[i] != dial[i - 1] and i / 10.0 < dur]
+    txs.sort(key=lambda x: x.t0)
+    return Scene(y.astype(np.float32), pitch, info, txs, clipped, dial=steps)

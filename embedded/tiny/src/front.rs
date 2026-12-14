@@ -142,15 +142,20 @@ pub struct Config {
     pub pitch_hz: f64,
     /// how long a station stays a candidate after it was last heard, s
     pub keep: f64,
+    /// the dial moved this far (Hz) in all since the lock: the operator went to another station
+    /// (the channel's width; less, the lock follows the station)
+    pub nudge: f64,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Self { bw: 50.0, lo: 400.0, hi: 1200.0, thresh_db: 6.0, release: 5.0, afc: 0.3, pitch: None, pitch_hz: 100.0, keep: 4.0 }
+        Self { bw: 50.0, lo: 400.0, hi: 1200.0, thresh_db: 6.0, release: 5.0, afc: 0.3, pitch: None, pitch_hz: 100.0, keep: 4.0, nudge: 50.0 }
     }
 }
 
 const SEG: usize = 320;
+/// how long the dial must be still after a move before the decoder starts at the pitch, s
+const SETTLE_S: f64 = 0.3;
 const HIST: usize = 3 * FS;
 
 /// One station, found and followed by itself; decoded by `dec`.
@@ -192,6 +197,14 @@ pub struct Single<'a> {
     rx_from: usize,
     /// transmit -> receive changes so far
     pub tx_ends: usize,
+    /// dial moves so far
+    pub dials: usize,
+    /// when the dial will have been still long enough to start at the pitch (`dial`), s
+    settle_at: Option<f64>,
+    /// locked at the pitch after a dial move, not yet onto the station there
+    settled: bool,
+    /// how far the dial has moved since the lock, Hz
+    dial_off: f64,
     /// the next lock is the first since our transmission ended: the decoder keeps its noise
     /// estimate (from before the transmission)
     after_tx: bool,
@@ -231,6 +244,10 @@ impl<'a> Single<'a> {
             locks: 0,
             tx: false,
             rx_from: 0,
+            dials: 0,
+            settle_at: None,
+            settled: false,
+            dial_off: 0.0,
             tx_ends: 0,
             after_tx: false,
             out: Vec::new(),
@@ -272,6 +289,15 @@ impl<'a> Single<'a> {
             self.segment();
         }
         let t = self.t();
+        if let (Some(ts), Some(p)) = (self.settle_at, self.cfg.pitch) {
+            if t >= ts {
+                self.settle_at = None;
+                self.after_tx = true;
+                self.lock(p, false, 0);
+                self.settled = true;
+                self.next_det = t + 0.5;
+            }
+        }
         if t >= self.next_det {
             self.next_det = t + 0.5;
             self.track(x.len());
@@ -470,6 +496,17 @@ impl<'a> Single<'a> {
                 }
             }
         }
+        // started at the pitch after a dial move (step): the first detection puts the channel
+        // on the station actually there (the dial lands within some 30 Hz), decoder running on
+        if self.f.is_some() && self.settled {
+            if let Some(g) = tuned(self, &peaks) {
+                self.settled = false;
+                self.seen = t;
+                self.f = Some(g);
+                self.steer.f = g;
+                return;
+            }
+        }
         if let Some(f) = self.f {
             let near = peaks.iter().map(|p| p.0).min_by(|a, b| (a - f).abs().total_cmp(&(b - f).abs()));
             if let Some(g) = near.filter(|g| (g - f).abs() <= 20.0) {
@@ -493,6 +530,8 @@ impl<'a> Single<'a> {
     /// Lock onto f (Hz), from now on (pinned: it stays until replaced); catches up on the
     /// last 3 s except the `cur` newest samples.
     fn lock(&mut self, f: f64, pinned: bool, cur: usize) {
+        self.settled = false;
+        self.dial_off = 0.0;
         self.f = Some(f);
         self.pinned = pinned;
         self.seen = self.t();
@@ -592,6 +631,52 @@ impl<'a> Single<'a> {
             self.wait = 0.0;
             self.rx_from = self.n;
             self.next_det = self.t() + 0.5;
+        }
+    }
+
+    /// The radio's dial moved (read over CI-V): every station in the audio moved by `shift` Hz
+    /// (in CW the dial up moves them down; CW-R, the other way; the caller works it out). While
+    /// the dial has moved less than the channel's width (`cfg.nudge`) in all since the lock, the
+    /// lock follows the station and the decoder goes on. Past that, the operator has gone to
+    /// another station: the lock (held or not) is let go, the stations heard before are
+    /// forgotten and nothing from before is looked at again; once the dial has been still for
+    /// `SETTLE_S` the decoder starts afresh at the pitch (keeping its noise estimate, as after
+    /// our own transmission), and the first detection puts the channel on the station there.
+    pub fn dial(&mut self, shift: f64) {
+        if shift == 0.0 {
+            return;
+        }
+        self.dials += 1;
+        self.prev_peaks.clear();
+        self.segs.clear();
+        self.rx_from = self.n;
+        self.next_det = self.t() + 0.5;
+        self.dial_off += shift;
+        let near = |f: f64| self.cfg.pitch.map_or(true, |p| (f - p).abs() <= self.cfg.pitch_hz);
+        match self.f {
+            Some(f) if self.dial_off.abs() < self.cfg.nudge && near(f + shift) => {
+                self.f = Some(f + shift);
+                self.steer.f += shift;
+                for c in self.cands.iter_mut() {
+                    c.0 += shift;
+                }
+                for a in self.avoid.iter_mut() {
+                    a.0 += shift;
+                }
+            }
+            _ => {
+                // the operator brings the station they want to the pitch: once the dial has
+                // been still for `SETTLE_S`, the decoder starts afresh there (step), keeping its
+                // noise estimate, without waiting for the detector
+                self.f = None;
+                self.pinned = false;
+                self.cands.clear();
+                self.avoid.clear();
+                self.wait = 0.0;
+                if self.cfg.pitch.is_some() {
+                    self.settle_at = Some(self.t() + SETTLE_S);
+                }
+            }
         }
     }
 

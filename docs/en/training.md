@@ -156,6 +156,8 @@ the whole clip.
 | `--ctc-gate G`, `--ctc-gate-scope` | none, `pileup` | Drop the CTC term on clips where the teacher, hearing the wanted station alone, copies the label with a character error rate above G (0.3 = 30%): the label is not readable there, and the KL term teaches "unsure" instead of a guess |
 | `--init` / `--resume` | | Start from weights with a fresh optimiser / continue a run from `last.pt` |
 | `--amp`, `--teacher-amp`, `--compile` | bf16, off, off | Mixed precision for student / teacher; `torch.compile` |
+| `--compile-teacher`, `--compile-mode`, `--fused-adam`, `--compile-loss` | off, default, off, off | Compile the teacher too; `reduce-overhead` = CUDA graphs; AdamW's fused kernel (it also moves the non-finite check onto the GPU); compile the features and KL term (no gain measured). See section 9 for the CUDA speed-up |
+| `--mid-start P` | 0 | Share of synthetic clips that join a transmission 0.3–4 s in (the cut word is not labelled) |
 | `--ema` | 0.999 | EMA of the weights (what is evaluated and exported) |
 | `--workers` | 8 | Data-generation processes; raise it if it/s is CPU-bound |
 | `--seed` | 0 | |
@@ -249,6 +251,16 @@ The GUI embeds the model at build time. `.venv-gui` is a small torch-free enviro
   handles it ([model.md](model.md), section 4). Training on long clips with noise gaps
   (`--long-frac`) did not remove it and hurt strong signals in pileups.
 - **`--compile` on ROCm** gave non-finite losses for `st120la`; train it without.
+- **Speed on CUDA** (RTX 4060, st120la, 2026-12-14). The model is small, so a step is
+  bound by kernel launches and by the CPU waiting on the GPU, not by memory bandwidth (the
+  7900 XTX's bandwidth did not help either). In it/s: defaults 6.5; `--teacher-amp` 7.6;
+  `--compile` 10.0; updating the EMA with one `_foreach` call per group 10.7;
+  `--compile-teacher` 12.7; `--fused-adam` 13.0; `--compile-mode reduce-overhead` (CUDA
+  graphs) 14.0; no per-step wait for the GPU (lengths and indices kept on the CPU, the
+  non-finite skip done by fused AdamW's `found_inf`) 15.0. `--compile-loss` gave nothing;
+  more workers gave nothing. Losses are the same to 4 digits at step 600, and 5,000 steps
+  from scratch had no non-finite step. Use
+  `--workers 8 --teacher-amp --compile --compile-teacher --fused-adam --compile-mode reduce-overhead`.
 - **Farnsworth spacing** blurs character and word gaps. A 20% share up to 2.5× made the
   model run words together; 5% up to 1.8× is used now.
 - **The teacher does not hear overlaps the student hears.** In pileup scenes the teacher

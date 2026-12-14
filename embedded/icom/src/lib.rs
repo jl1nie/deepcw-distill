@@ -340,6 +340,8 @@ const CIV_READ_MS: u64 = 1000;
 /// The transmit/receive state (CI-V 1C 00): the decoder starts afresh when our own
 /// transmission ends, so it is read more often than the rest.
 const TX_READ_MS: u64 = 100;
+/// the frequency is read more often than mode and pitch: the decoder follows the dial
+const FREQ_READ_MS: u64 = 200;
 /// No audio this long after the start: the radio is still holding an old session.
 const FIRST_AUDIO_MS: u64 = 45_000;
 /// No audio this long once it flowed: the session is lost.
@@ -365,6 +367,7 @@ pub struct Client {
     civ_answered: bool,
     t_open: u64,
     t_read: u64,
+    t_freq_read: u64,
     t_tx_read: u64,
     t_audio: Option<u64>,
     sent_request: bool,
@@ -400,6 +403,7 @@ impl Client {
             civ_answered: false,
             t_open: 0,
             t_read: 0,
+            t_freq_read: 0,
             t_tx_read: 0,
             t_audio: None,
             sent_request: false,
@@ -712,9 +716,13 @@ impl Client {
             } else if self.civ_answered {
                 if now >= self.t_read + CIV_READ_MS {
                     self.t_read = now;
+                    self.t_freq_read = now;
                     self.civ_send(&[0x03], out);
                     self.civ_send(&[0x04], out);
                     self.civ_send(&[0x14, 0x09], out);
+                } else if now >= self.t_freq_read + FREQ_READ_MS {
+                    self.t_freq_read = now;
+                    self.civ_send(&[0x03], out);
                 }
                 if now >= self.t_tx_read + TX_READ_MS {
                     self.t_tx_read = now;
