@@ -20,6 +20,7 @@
 //! is given up and started again.
 
 pub mod net;
+pub mod sim;
 
 /// The three streams.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
