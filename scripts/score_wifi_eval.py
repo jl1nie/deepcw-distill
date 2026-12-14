@@ -146,6 +146,35 @@ def by_factor(manifest: dict, summ: list[dict]) -> dict:
     return {f"{k}={v}": a[1] / max(a[0], 1) for (k, v), a in sorted(acc.items())}
 
 
+def by_start(manifest: dict, rows: list[dict]) -> dict:
+    """CER of the first transmission heard after a change against the rest: after the dial
+    stops (tuning scenes: `tuned` periods) and after our own transmission (CQ scenes: `tx`).
+    These are where a decoder starts in the middle of things."""
+    acc: dict = defaultdict(lambda: [0, 0])
+    for sc_i, sc in enumerate(manifest["scenes"]):
+        rr = sorted((r for r in rows if r["scene"] == sc_i), key=lambda r: r["t0"])
+        tuned = sc["cond"].get("tuned") if isinstance(sc.get("cond"), dict) else None
+        ours = sc.get("tx")
+        if tuned:
+            seen = set()
+            for r in rr:
+                k = next((i for i, (_, a, b) in enumerate(tuned) if a - 0.01 <= r["t0"] <= b), None)
+                key = "dial: first after the dial stops" if k is not None and tuned[k][1] > 0.31 and k not in seen \
+                    else "dial: later"
+                if k is not None:
+                    seen.add(k)
+                acc[key][0] += r["err"]; acc[key][1] += r["n"]
+        if ours:
+            prev_end = None
+            for r in rr:
+                ends = [b for a, b in ours if b <= r["t0"]]
+                end = max(ends) if ends else None
+                key = "our TX: first after it" if end is not None and end != prev_end else "our TX: later"
+                prev_end = end
+                acc[key][0] += r["err"]; acc[key][1] += r["n"]
+    return {k: (e / max(n, 1), n) for k, (e, n) in sorted(acc.items())}
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("manifest")
@@ -161,7 +190,7 @@ def main() -> None:
         s = score(man, text)
         summ = summarise(man, s)
         results.append(dict(log=p, behind_max=max(behind) if behind else None, behind_last=behind[-1] if behind else None,
-                            scenes=summ, factors=by_factor(man, summ), rows=s["rows"]))
+                            scenes=summ, factors=by_factor(man, summ), rows=s["rows"], starts=by_start(man, s["rows"])))
     names = [Path(r["log"]).name[:18] for r in results]
     print(f"{'scene':22s}" + "".join(f"{n:>26s}" for n in names))
     print(f"{'':22s}" + "".join(f"{'CER%  miss  calls  extra':>26s}" for _ in names))
@@ -192,6 +221,9 @@ def main() -> None:
         if r["behind_max"] is not None:
             print(f"{Path(r['log']).name}: behind at most {r['behind_max']:.1f} s, at the end {r['behind_last']:.1f} s"
                   + ("  (still behind: the last transmissions may be missing from this log)" if r["behind_last"] > 1 else ""))
+        if r["starts"]:
+            print(f"{Path(r['log']).name}, by where the decoder starts (CER %): "
+                  + ", ".join(f"{k} {100 * v:.1f} ({n} chars)" for k, (v, n) in r["starts"].items()))
         if r["factors"]:
             print(f"{Path(r['log']).name}, random scenes by factor (CER %): "
                   + ", ".join(f"{k} {100 * v:.1f}" for k, v in r["factors"].items()))

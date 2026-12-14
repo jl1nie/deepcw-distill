@@ -37,6 +37,7 @@ def main() -> None:
                     help="streaming ONNX (default: the app's st120la)")
     ap.add_argument("--out", required=True)
     ap.add_argument("--at-pitch", action="store_true", help="hold the channel at the pitch, not on each station")
+    ap.add_argument("--bw", type=float, default=50.0, help="the channel's width (Hz, 50)")
     ap.add_argument("--reset-after", type=float, default=4.0,
                     help="the decoder's idle reset, s (0: never; the app and the device use 4)")
     ap.add_argument("--replay", type=int, default=2, help="chunks run again after an idle reset (2)")
@@ -67,7 +68,7 @@ def main() -> None:
                 e.flush()
                 lines += [(t + t_base, s) for t, s in ch.lines]
                 cpu += e.cpu_s
-            e = Engine(a.model, reset_after=a.reset_after or None,
+            e = Engine(a.model, bw=a.bw, reset_after=a.reset_after or None,
                        decoder_kw=dict(replay_chunks=a.replay, onset=Onset(a.onset_ratio) if a.onset else None))
             ch = e.set_single(float(man["pitch"]))
             t_base = sc["offset_s"]

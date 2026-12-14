@@ -506,14 +506,27 @@ def _station_audio(r: np.random.Generator, env: np.ndarray, f0: float, snr: floa
     return watterson(x, r, *FADING[fading])
 
 
+def caller_offset(r: np.random.Generator) -> float:
+    """Where a caller sits relative to our pitch: most call on frequency (70% within 30 Hz),
+    hardly any farther than 100 Hz (the callers' own rigs and ears)."""
+    if r.random() < 0.7:
+        return float(r.uniform(-30, 30))
+    return float(r.choice([-1.0, 1.0]) * r.uniform(30, 100))
+
+
+def answered(snrs: list[float], offs: list[float]) -> int:
+    """Whom we answer among several callers: the one most likely to be copied, the strongest."""
+    return int(np.argmax(snrs))
+
+
 def make_cq_scene(r: np.random.Generator, cond: dict, dur: float = 120.0, pitch: float = 700.0) -> Scene:
     """We call CQ on one frequency and work whoever answers, as on a portable outing: while we
     send (CQ, the report, TU) the receiver is muted; after each of our transmissions, with the
     radio back on receive after its break-in delay, one to a few stations call 0.3-1.5 s later,
-    each up to 200 Hz off our pitch, the later ones a little after the first; we answer the
-    strongest, it gives its report, we send TU, and the next round starts with callers again
+    mostly on our frequency and all within 100 Hz of it (`caller_offset`), the later ones a little
+    after the first; we answer the strongest (`answered`), it gives its report, we send TU, and the next round starts with callers again
     or with a new CQ. The wanted transmissions (target) are the single caller's, or the
-    strongest of several, and every report; the other callers are not (they are QRM)."""
+    one answered among several, and every report; the other callers are not (they are QRM)."""
     n = int(dur * FS)
     sigma = 1.0
     me = synth.callsign(r)
@@ -541,12 +554,12 @@ def make_cq_scene(r: np.random.Generator, cond: dict, dur: float = 120.0, pitch:
             cq = True
             continue
         snrs = [float(cond["snr"]) + float(r.uniform(-6, 6)) for _ in range(k)]
-        best = int(np.argmax(snrs))
         offs: list[float] = []
         while len(offs) < k:
-            o = float(r.uniform(-200, 200))
-            if all(abs(o - p) >= 20 for p in offs):
+            o = caller_offset(r)
+            if all(abs(o - p) >= 15 for p in offs):
                 offs.append(o)
+        best = answered(snrs, offs)
         first = t - bk + float(r.uniform(0.3, 1.5))   # they answer our last element
         end = t
         calls = []
