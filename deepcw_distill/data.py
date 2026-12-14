@@ -64,7 +64,8 @@ class CWBatches(IterableDataset):
                  real_dir: str | None = None, real_frac: float = 0.0, empty_prob: float = 0.03,
                  pileup_frac: float = 0.0, channel_bp: float = 0.8, channel_err: float = 22.0,
                  channel_synth: float = 0.0, long_frac: float = 0.0, long_dur: float = 36.0,
-                 zerobeat_frac: float = 0.0):
+                 zerobeat_frac: float = 0.0, scene_mix: str = "skimmer",
+                 channel_bw: tuple[float, float] = (40.0, 100.0)):
         self.batch_size = batch_size
         self.durations = durations
         self.seed = seed
@@ -82,6 +83,8 @@ class CWBatches(IterableDataset):
         # with seconds of noise between them, for streaming students. Flagged "long" (CTC only).
         self.long_frac = long_frac
         self.long_dur = long_dur
+        self.scene_mix = pileup.SCENE_MIXES[scene_mix]   # which operating scenes (pileup.py)
+        self.channel_bw = channel_bw                      # the channel view's width range, Hz
 
     def __iter__(self):
         wi = get_worker_info()
@@ -100,7 +103,7 @@ class CWBatches(IterableDataset):
                     a = c.audio
                     if self.channel_synth and r.random() < self.channel_synth:
                         err = float(r.normal(0, 4) if r.random() < 0.5 else r.uniform(-self.channel_err, self.channel_err))
-                        a = synth._normalise(channel.channel_view(a, c.f0, float(r.uniform(40, 100)), err))
+                        a = synth._normalise(channel.channel_view(a, c.f0, float(r.uniform(*self.channel_bw)), err))
                     audio.append(a)
                     t_audio.append(a)
                     is_pile.append(False)
@@ -115,7 +118,7 @@ class CWBatches(IterableDataset):
                     continue
                 elif self.pileup_frac and r.random() < self.pileup_frac:
                     zb = self.zerobeat_frac and r.random() < self.zerobeat_frac
-                    c = pileup.make_scene(r, duration=dur, scene="zerobeat" if zb else None)
+                    c = pileup.make_scene(r, duration=dur, scene="zerobeat" if zb else None, mix=self.scene_mix)
                     a, ta = c.audio[:n], c.teacher_audio[:n]
                     f0 = next((s.f0 for s in c.stations if s.target), 700.0)
                     if r.random() < self.channel_bp:
@@ -124,7 +127,7 @@ class CWBatches(IterableDataset):
                         # (half the time accurate, as a good front end; else anywhere within
                         # +/- channel_err, which a 50 Hz channel still passes)
                         err = float(r.normal(0, 4) if r.random() < 0.5 else r.uniform(-self.channel_err, self.channel_err))
-                        bw = float(r.uniform(40, 100))
+                        bw = float(r.uniform(*self.channel_bw))
                         a, ta = channel.channel_view(a, f0, bw, err), channel.channel_view(ta, f0, bw, err)
                     else:
                         # a rig's ~500 Hz CW filter, roughly centred by the operator; pitch untouched
@@ -143,7 +146,7 @@ class CWBatches(IterableDataset):
                         # a single station through the skimmer channel (AFC + FIR), as in a QSO:
                         # without these the model only ever saw channel views of pileups
                         err = float(r.normal(0, 4) if r.random() < 0.5 else r.uniform(-self.channel_err, self.channel_err))
-                        a = synth._normalise(channel.channel_view(a, c.f0, float(r.uniform(40, 100)), err))
+                        a = synth._normalise(channel.channel_view(a, c.f0, float(r.uniform(*self.channel_bw)), err))
                     audio.append(a)
                     t_audio.append(a)
                     is_pile.append(False)

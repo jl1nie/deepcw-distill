@@ -100,6 +100,12 @@ def parse_args():
     ap.add_argument("--channel-bp", type=float, default=0.8,
                     help="share of pileup clips seen as a skimmer channel (40-100 Hz, station at 800 Hz); "
                          "the rest through a ~500 Hz rig filter")
+    ap.add_argument("--scene-mix", choices=["skimmer", "s3"], default="skimmer",
+                    help="operating scenes for --pileup-frac: skimmer (dense pileups, pileup.SCENES) or "
+                         "s3 (the CoreS3's SOTA/POTA activation: small pileups after our CQ, QSOs, an "
+                         "empty channel; pileup.SCENES_S3)")
+    ap.add_argument("--channel-bw", type=float, nargs=2, default=(40.0, 100.0), metavar=("LO", "HI"),
+                    help="width range of the channel view, Hz (the CoreS3 uses 50)")
     ap.add_argument("--workers", type=int, default=8)
     ap.add_argument("--amp", choices=["bf16", "fp16", "none"], default="bf16")
     ap.add_argument("--compile-teacher", action="store_true",
@@ -341,7 +347,8 @@ def main():
     loader = DataLoader(CWBatches(a.batch, durations, seed=a.seed + step, real_dir=a.real_dir, real_frac=a.real_frac,
                                   pileup_frac=a.pileup_frac, channel_bp=a.channel_bp, channel_synth=a.channel_synth,
                                   channel_err=a.channel_err, long_frac=a.long_frac, long_dur=a.long_dur,
-                                  zerobeat_frac=a.zerobeat_frac),
+                                  zerobeat_frac=a.zerobeat_frac, scene_mix=a.scene_mix,
+                                  channel_bw=tuple(a.channel_bw)),
                         batch_size=None, num_workers=a.workers, pin_memory=device.type == "cuda",
                         persistent_workers=a.workers > 0, prefetch_factor=4 if a.workers > 0 else None)
     eval_set = fixed_eval_set(a.eval_clips, [float(s) for s in a.eval_snrs.split(",")])

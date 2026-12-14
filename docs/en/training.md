@@ -121,7 +121,8 @@ preparation; for now [docs/ja/notes.md](../ja/notes.md) and `docs/training_plan.
 | Synthetic CW | always | 12–40 wpm, dah ratio 2.6–3.6, hand-sent jitter, rise 2–8 ms, pitch 450–1150 Hz with drift, QSB, impulse noise (QRN), one weaker interfering station (QRM, at least 6 dB down), empty clips (3%). SNR: −18 to −6 dB 60%, −6 to +10 dB 30%, +10 to +40 dB 8%, noise-free 2%. Text: callsigns, operating words, numbers, random strings |
 | Pileup scenes | `--pileup-frac P` | Calls after a CQ and exchanges, several stations with their own pitch, timing, speed, keying, level and fading (Watterson), one wanted station labelled. The teacher hears **only the wanted station** in the same noise (privileged distillation), so the student learns to pick it out |
 | Zero-beat pileups | `--zerobeat-frac P` (share of pileup scenes) | Most callers at the DX's frequency. Where another caller overlaps the wanted one within 10 Hz and 3 dB (`pileup.MASK_HZ`, `MASK_DB`), the clip is marked: no one can separate them, by ear or by model. `--zb-no-kd` drops the KL term on such clips |
-| Skimmer channel | `--channel-synth P` | A share P of ordinary clips passed through the app's channel: shifted to 800 Hz, 40–100 Hz FIR, tuning error from `--channel-err` |
+| Skimmer channel | `--channel-synth P` | A share P of ordinary clips passed through the app's channel: shifted to 800 Hz, FIR of a width from `--channel-bw` (40–100 Hz), tuning error from `--channel-err` |
+| The CoreS3's scenes | `--scene-mix s3` (with `--pileup-frac`) | Instead of the skimmer's mix (`pileup.SCENES`: 40% dense pileups of 3–10 callers), the scenes of a SOTA/POTA activation (`pileup.SCENES_S3`). 60% are callers after our CQ: 1–3 stations (50/30/20%), 70% within 30 Hz of our pitch and all within 100 Hz, calling 0.3–1.5 s into the clip. The strongest is the wanted one (we answer it); a caller in the same channel is at least 6 dB down, and 0–2 more stations call 150–600 Hz away. 28% are QSOs, 12% have nobody in the channel |
 | Long clips | `--long-frac P --long-dur S` | Clips of S seconds with stretches of noise between transmissions |
 | Real recordings | `--real-dir DIR --real-frac P` | Unlabelled `.wav` files: KL only |
 
@@ -158,6 +159,8 @@ the whole clip.
 | `--amp`, `--teacher-amp`, `--compile` | bf16, off, off | Mixed precision for student / teacher; `torch.compile` |
 | `--compile-teacher`, `--compile-mode`, `--fused-adam`, `--compile-loss` | off, default, off, off | Compile the teacher too; `reduce-overhead` = CUDA graphs; AdamW's fused kernel (it also moves the non-finite check onto the GPU); compile the features and KL term (no gain measured). See section 9 for the CUDA speed-up |
 | `--mid-start P` | 0 | Share of synthetic clips that join a transmission 0.3–4 s in (the cut word is not labelled) |
+| `--scene-mix` | `skimmer` | Which operating scenes `--pileup-frac` draws: `skimmer` (dense pileups) or `s3` (the CoreS3's, section 5) |
+| `--channel-bw LO HI` | 40 100 | Width range of the channel view, Hz, for `--channel-synth` and the scenes (the CoreS3 uses 50; its run used 40 70) |
 | `--ema` | 0.999 | EMA of the weights (what is evaluated and exported) |
 | `--workers` | 8 | Data-generation processes; raise it if it/s is CPU-bound |
 | `--seed` | 0 | |

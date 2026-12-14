@@ -26,6 +26,11 @@ from . import channel, synth
 from .synth import FS, KeyingParams, callsign, keying_envelope, tone
 
 SCENES = {"dense": 0.40, "strong": 0.10, "weak": 0.20, "qso": 0.25, "empty": 0.05}
+# The CoreS3's scenes (SOTA/POTA activation, user 2026-12-15): pileups only after our own CQ,
+# small (1-3 callers, 40 m), our frequency fixed; QSOs; and nobody in the channel. No dense
+# skimmer pileups. Train with --scene-mix s3.
+SCENES_S3 = {"cq": 0.60, "qso": 0.28, "empty": 0.12}
+SCENE_MIXES = {"skimmer": SCENES, "s3": SCENES_S3}
 CHANNEL_P = {"awgn": 0.40, "good": 0.20, "moderate": 0.25, "poor": 0.15}
 
 EXCHANGE = ["599 BK", "5NN BK", "5NN TU", "R 599 BK", "R 5NN TU", "TU 599 BK", "BK TU 599 BK", "R TU 73",
@@ -195,14 +200,25 @@ def _make_zerobeat(r: np.random.Generator, duration: float, target_snr: float | 
                       masked)
 
 
+def _cq_offset(r: np.random.Generator) -> float:
+    """A caller's offset from our pitch (as rigsim.caller_offset): 70 % within 30 Hz, all
+    within 100 Hz."""
+    if r.random() < 0.7:
+        return float(r.uniform(-30, 30))
+    return float(r.choice([-1.0, 1.0]) * r.uniform(30, 100))
+
+
 def make_scene(r: np.random.Generator, duration: float = 12.0, scene: str | None = None,
-               target_snr: float | None = None, n_callers: int | None = None) -> PileupClip:
+               target_snr: float | None = None, n_callers: int | None = None,
+               mix: dict | None = None) -> PileupClip:
     if scene == "zerobeat":
         return _make_zerobeat(r, duration, target_snr, n_callers)
     n = int(duration * FS)
-    scene = scene or str(r.choice(list(SCENES), p=list(SCENES.values())))
+    mix = mix or SCENES
+    scene = scene or str(r.choice(list(mix), p=list(mix.values())))
     f_t = float(r.uniform(600, 800))
     stations: list[Station] = []
+    placed: list[tuple[float, float]] = []   # cq: other callers' (pitch, start), else drawn below
 
     if scene in ("dense", "empty"):
         base = float(r.uniform(-6, 15)) if target_snr is None else target_snr
@@ -221,14 +237,45 @@ def make_scene(r: np.random.Generator, duration: float = 12.0, scene: str | None
         t_snr = float(r.uniform(-14, 25)) if target_snr is None else target_snr
         k = int(r.integers(1, 4)) if n_callers is None else n_callers
         others = [t_snr + float(r.uniform(-15, 6)) for _ in range(k - 1)]
+    elif scene == "cq":
+        # back on receive after our CQ: 1-3 callers near our pitch, 0.3-1.5 s later; we answer
+        # (and the label is) the strongest. The receiver's pitch is f_p; the wanted caller sits
+        # where it called, and the channel view is centred on it as the front end would.
+        f_p = f_t
+        k = int(r.choice([1, 2, 3], p=[0.5, 0.3, 0.2])) if n_callers is None else n_callers
+        base = float(r.uniform(-10, 20)) if target_snr is None else target_snr
+        snrs = sorted((base + float(r.uniform(-6, 6)) for _ in range(k)), reverse=True)
+        offs: list[float] = []
+        while len(offs) < k:
+            o = _cq_offset(r)
+            if all(abs(o - p) >= 15 for p in offs):
+                offs.append(o)
+        f_t, t_snr = f_p + offs[0], snrs[0]
+        t0 = float(r.uniform(0.3, 1.5))
+        others = []
+        for o, lv in zip(offs[1:], snrs[1:]):
+            if abs(o - offs[0]) < 25 and lv > t_snr - 6:   # in the channel: separable only if weaker
+                lv = t_snr - float(r.uniform(6, 12))
+            others.append(lv)
+            placed.append((f_p + o, float(np.clip(t0 + r.uniform(-0.3, 1.0), 0.1, duration - 1.0))))
     else:
         raise ValueError(scene)
 
     t_text = _exchange_text(r) if scene == "qso" else _call_text(r, callsign(r))
-    t_start = float(r.uniform(0.2, min(3.0, 0.25 * duration)))
+    t_start = t0 if scene == "cq" else float(r.uniform(0.2, min(3.0, 0.25 * duration)))
+    if scene == "cq":
+        # the rest of the 40 m band: 0-2 stations farther off, outside the channel
+        for _ in range(int(r.choice([0, 1, 2], p=[0.4, 0.4, 0.2]))):
+            f = f_t + float(r.choice([-1, 1])) * float(r.uniform(150, 600))
+            others.append(float(r.uniform(-6, 20)))
+            placed.append((f, float(r.uniform(0.0, duration - 1.0))))
     if scene != "empty":
         stations.append(Station(t_text, f_t, t_start, _wpm(r), t_snr, _chan(r), target=True))
-    for lv in others:
+    for i, lv in enumerate(others):
+        if scene == "cq":
+            f, start = placed[i]
+            stations.append(Station(_call_text(r, callsign(r)), f, start, _wpm(r), lv, _chan(r)))
+            continue
         f, near = _interferer_f(r, f_t)
         if near and lv > t_snr - 6:    # keep zero-beat callers separable: >= 6 dB under the target
             lv = t_snr - float(r.uniform(6, 12))
