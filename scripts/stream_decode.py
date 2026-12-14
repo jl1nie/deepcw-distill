@@ -83,6 +83,7 @@ class StreamingDecoder:
         self.centre: list[float] = []
         self.rows_quiet = self.run_rows = self.quiet_before_run = 0
         self.onsets = 0
+        self.hold_noise = False
 
     def _noise(self) -> float:
         flat = np.sort(self.hist.reshape(-1))
@@ -109,7 +110,8 @@ class StreamingDecoder:
     def _step(self) -> str:
         raw = np.stack(self.raw)
         self.raw = []
-        self.hist = np.concatenate([self.hist, raw])[-self.hist_len:]
+        if not self.hold_noise:     # our transmitter on: the muted receiver's silence stays out
+            self.hist = np.concatenate([self.hist, raw])[-self.hist_len:]
         onset = self._detect(raw)
         self.recent = (self.recent + [raw])[-max(self.replay_chunks, ONSET_REPLAY):]
         if onset:
@@ -201,6 +203,26 @@ class StreamingDecoder:
         self._replaying = True
         for raw in recent:
             self._run(raw)
+        self._replaying = False
+
+    def restart(self, lead_chunks: int = 1) -> None:
+        """Fresh model state: our own transmission just ended (whoever answers is a new station).
+        The new state first runs `lead_chunks` chunks of silence, the muted receiver as it was,
+        so it starts from a quiet input as in training: a caller who began during our break-in
+        delay is heard from the middle of a character, and a state started there stays dead.
+        The noise estimate is kept."""
+        self.state = [np.zeros_like(x) for x in self.state]
+        self.skip = self.la
+        self.prev = -1
+        self.idle_frames = 0
+        self.recent = []
+        self.centre = []
+        self.rows_quiet = self.run_rows = self.quiet_before_run = 0
+        quiet = np.zeros((self.in_frames, BIN1 - BIN0), np.float32)
+        self.frames_out -= (lead_chunks - self.la) * self.meta["chunk_encoder_frames"]
+        self._replaying = True
+        for _ in range(lead_chunks):
+            self._run(quiet)
         self._replaying = False
 
     def flush(self) -> str:

@@ -58,6 +58,9 @@ pub enum Event {
     Mode { mode: u8, filter: u8 },
     /// CI-V: the CW pitch, Hz (300-900)
     Pitch(f64),
+    /// CI-V: the radio is transmitting (true) or receiving (false), read with 1C 00
+    /// every 100 ms; sent on every answer, so a change shows within about 0.1 s
+    Tx(bool),
     /// CI-V: the radio accepted (true, FB) or refused (false, FA) a command
     CivAck(bool),
     /// the session cannot go on: the reason; start a new client
@@ -334,6 +337,9 @@ const IDLE_MS: u64 = 100;
 const OPEN_MS: u64 = 100;
 const TOKEN_RENEW_MS: u64 = 60_000;
 const CIV_READ_MS: u64 = 1000;
+/// The transmit/receive state (CI-V 1C 00): the decoder starts afresh when our own
+/// transmission ends, so it is read more often than the rest.
+const TX_READ_MS: u64 = 100;
 /// No audio this long after the start: the radio is still holding an old session.
 const FIRST_AUDIO_MS: u64 = 45_000;
 /// No audio this long once it flowed: the session is lost.
@@ -359,6 +365,7 @@ pub struct Client {
     civ_answered: bool,
     t_open: u64,
     t_read: u64,
+    t_tx_read: u64,
     t_audio: Option<u64>,
     sent_request: bool,
     left: bool,
@@ -393,6 +400,7 @@ impl Client {
             civ_answered: false,
             t_open: 0,
             t_read: 0,
+            t_tx_read: 0,
             t_audio: None,
             sent_request: false,
             left: false,
@@ -589,6 +597,8 @@ impl Client {
                                 let v = bcd(f[4]) as f64 * 100.0 + bcd(f[5]) as f64;
                                 self.events.push(Event::Pitch(300.0 + (v * 600.0 / 255.0 / 5.0).round() * 5.0));
                             }
+                            // transmit/receive: 00 receive, 01 transmit
+                            0x1C if f.len() >= 5 && f[3] == 0x00 => self.events.push(Event::Tx(f[4] == 0x01)),
                             0xFB => self.events.push(Event::CivAck(true)),
                             0xFA => self.events.push(Event::CivAck(false)),
                             _ => {}
@@ -699,11 +709,17 @@ impl Client {
             } else if self.civ_answered && !self.civ_queue.is_empty() {
                 let cmd = self.civ_queue.remove(0);
                 self.civ_send(&cmd, out);
-            } else if self.civ_answered && now >= self.t_read + CIV_READ_MS {
-                self.t_read = now;
-                self.civ_send(&[0x03], out);
-                self.civ_send(&[0x04], out);
-                self.civ_send(&[0x14, 0x09], out);
+            } else if self.civ_answered {
+                if now >= self.t_read + CIV_READ_MS {
+                    self.t_read = now;
+                    self.civ_send(&[0x03], out);
+                    self.civ_send(&[0x04], out);
+                    self.civ_send(&[0x14, 0x09], out);
+                }
+                if now >= self.t_tx_read + TX_READ_MS {
+                    self.t_tx_read = now;
+                    self.civ_send(&[0x1C, 0x00], out);
+                }
             }
         }
     }

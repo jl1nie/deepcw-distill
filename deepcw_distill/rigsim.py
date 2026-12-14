@@ -80,10 +80,16 @@ class Scene:
     cond: dict
     txs: list[Tx] = field(default_factory=list)
     clipped: float = 0.0  # share of samples at full scale
+    # our own transmissions (running CQ scenes): (start, end) s, the receiver muted between,
+    # end being when the radio is back on receive (after the break-in delay)
+    ours: list[tuple[float, float]] = field(default_factory=list)
 
     def manifest(self) -> dict:
-        return {"pitch": self.pitch, "cond": self.cond, "clipped": self.clipped,
-                "txs": [asdict(t) for t in self.txs]}
+        m = {"pitch": self.pitch, "cond": self.cond, "clipped": self.clipped,
+             "txs": [asdict(t) for t in self.txs]}
+        if self.ours:
+            m["tx"] = [[round(a, 3), round(b, 3)] for a, b in self.ours]
+        return m
 
 
 # ---------------------------------------------------------------------------- keying
@@ -247,7 +253,7 @@ def watterson(x: np.ndarray, r: np.random.Generator, fdop: float, delay_ms: floa
 
 def deep_qsb(r: np.random.Generator, n: int, depth_db: float, period_s: float) -> np.ndarray:
     """Slow fading in dB (a smoothed random process, not a sine), unit mean power."""
-    m = int(n / FS / period_s * 8) + 8
+    m = max(int(n / FS / period_s * 8) + 8, 9)        # at least the smoothing window
     w = r.standard_normal(m)
     k = np.hanning(9)
     w = np.convolve(w, k / k.sum(), mode="same")
@@ -449,3 +455,145 @@ def random_conditions(r: np.random.Generator) -> dict:
     c = {k: vals[int(r.integers(len(vals)))] for k, vals in FACTORS.items()}
     c["snr"] = float(r.uniform(-12, 20))
     return c
+
+
+# ---------------------------------------------------------------------------- running CQ
+
+CQ_FADING = ["none", "good", "moderate", "poor", "deep_qsb"]
+
+
+def cq_conditions(r: np.random.Generator) -> dict:
+    """Conditions of a running-CQ scene: as random_conditions, without flutter, QRM (the other
+    callers are the QRM), a mid-transmission start or detune (callers are where they are)."""
+    c = random_conditions(r)
+    c.update(fading=str(r.choice(CQ_FADING)), qrm="none", start="clean", detune=0,
+             snr=float(r.uniform(-9, 20)), keying=str(r.choice(["keyer"] * 3 + ["bug", "hand"])))
+    return c
+
+
+def _station_audio(r: np.random.Generator, env: np.ndarray, f0: float, snr: float, fading: str,
+                   sigma: float) -> np.ndarray:
+    """One transmission's keyed carrier at `snr` (DeepCW's scale), faded."""
+    t = np.arange(len(env)) / FS
+    car = np.sin(2 * np.pi * f0 * t + r.random() * 2 * np.pi).astype(np.float32)
+    ps = sigma ** 2 * 10 ** (snr / 10) * 2500.0 / (FS / 2)
+    x = env * car * np.float32(math.sqrt(4 * ps))
+    if fading == "deep_qsb":
+        x = x * deep_qsb(r, len(x), float(r.uniform(10, 30)), float(r.uniform(2, 20)))
+        return x
+    return watterson(x, r, *FADING[fading])
+
+
+def make_cq_scene(r: np.random.Generator, cond: dict, dur: float = 120.0, pitch: float = 700.0) -> Scene:
+    """We call CQ on one frequency and work whoever answers, as on a portable outing: while we
+    send (CQ, the report, TU) the receiver is muted; after each of our transmissions, with the
+    radio back on receive after its break-in delay, one to a few stations call 0.3-1.5 s later,
+    each up to 200 Hz off our pitch, the later ones a little after the first; we answer the
+    strongest, it gives its report, we send TU, and the next round starts with callers again
+    or with a new CQ. The wanted transmissions (target) are the single caller's, or the
+    strongest of several, and every report; the other callers are not (they are QRM)."""
+    n = int(dur * FS)
+    sigma = 1.0
+    me = synth.callsign(r)
+    my_fist = draw_fist(r, "keyer", float(r.uniform(22, 30)))
+    bk = float(r.uniform(0.1, 0.6))           # break-in delay: our last element to receive
+    ours: list[tuple[float, float]] = []
+    plan: list[tuple[float, list[str], Fist, float, float, bool, int]] = []   # start, words, fist, f0, snr, target, station
+    n_st = 0
+
+    def send(t: float, text: str) -> float:
+        """Our transmission from t; returns when the radio is back on receive."""
+        env, _ = keying(r, text.split(), my_fist)
+        end = t + len(env) / FS + bk
+        ours.append((t, end))
+        return end
+
+    t = float(r.uniform(0.5, 2.0))
+    cq = True
+    while t < dur - 8:
+        if cq:
+            t = send(t, str(r.choice([f"CQ CQ DE {me} {me} K", f"CQ {me} {me} K", f"CQ CQ CQ DE {me} {me} {me} K"])))
+        k = int(r.choice([0, 1, 1, 1, 1, 2, 2, 2, 3, 4]))
+        if k == 0:                              # nobody: CQ again
+            t += float(r.uniform(2.0, 4.0))
+            cq = True
+            continue
+        snrs = [float(cond["snr"]) + float(r.uniform(-6, 6)) for _ in range(k)]
+        best = int(np.argmax(snrs))
+        offs: list[float] = []
+        while len(offs) < k:
+            o = float(r.uniform(-200, 200))
+            if all(abs(o - p) >= 20 for p in offs):
+                offs.append(o)
+        first = t - bk + float(r.uniform(0.3, 1.5))   # they answer our last element
+        end = t
+        calls = []
+        for i in range(k):
+            call = synth.callsign(r)
+            kind = cond["keying"] if i == best else str(r.choice(["keyer"] * 4 + ["bug", "hand"]))
+            fist = draw_fist(r, kind, float(r.uniform(*WPM[kind])) + (4 if kind == "keyer" else 0))
+            u = r.random()
+            text = call if u < 0.55 else f"{call} {call}" if u < 0.9 else f"DE {call}"
+            t0 = first + (0.0 if i == 0 else float(r.uniform(0.0, 1.2)))
+            n_st += 1
+            plan.append((t0, text.split(), fist, pitch + offs[i], snrs[i], i == best, n_st))
+            env, _ = keying(r, text.split(), fist)
+            end = max(end, t0 + len(env) / FS)
+            calls.append((call, fist, pitch + offs[i], snrs[i], n_st))
+        call, fist, f0, snr, st = calls[best]
+        t = send(end + float(r.uniform(0.3, 1.0)), str(r.choice(
+            [f"{call} 5NN", f"{call} 599 TU", f"{call} GM UR 599 599 BK", f"{call} TNX UR 599 BK"])))
+        rep = str(r.choice(["TU 5NN", "R 599 TU", "BK TU UR 599 599 73 BK", "R R TNX 599 73 TU", f"R {call} 599 TU"]))
+        t0 = t - bk + float(r.uniform(0.3, 1.2))
+        plan.append((t0, rep.split(), fist, f0, snr, True, st))
+        env, _ = keying(r, rep.split(), fist)
+        t = send(t0 + len(env) / FS + float(r.uniform(0.3, 1.0)),
+                 str(r.choice([f"TU {me}", "TU", f"TU QRZ? DE {me}", f"TU 73 {me} K"])))
+        cq = r.random() < 0.4
+    # the scene ends in noise: transmissions that would run into the last 3 s are dropped
+    rx = np.zeros(n, np.float32)
+    txs: list[Tx] = []
+    fading = cond["fading"]
+    for t0, words, fist, f0, snr, target, st in plan:
+        env, spans = keying(r, words, fist)
+        i0 = int(round(t0 * FS))
+        if i0 + len(env) > n - 3 * FS:
+            continue
+        rx[i0:i0 + len(env)] += _station_audio(r, env, f0, snr, fading, sigma)
+        # the words we can hear: inside the scene, not cut by our muted receiver
+        keep = [(w, t0 + s0, t0 + e0) for w, (s0, e0) in zip(words, spans)
+                if t0 + s0 >= 0.3 and not any(a - 0.05 < t0 + e0 and t0 + s0 < b + 0.05 for a, b in ours)]
+        if keep:
+            txs.append(Tx(st, target, round(f0, 1), round(keep[0][1], 3), round(keep[-1][2], 3),
+                          " ".join(w for w, _, _ in keep), round(fist.wpm, 1), fist.kind, round(snr, 1)))
+    noise = r.standard_normal(n).astype(np.float32) * sigma
+    if cond["noise"] == "steps":
+        noise *= noise_steps(r, n)
+    rx += noise
+    if cond["noise"] == "qrn":
+        rx += qrn(r, n, sigma)
+    bw = float(cond["filter"])
+    fc = pitch + float(r.uniform(-30, 30))
+    y = fft_filter(rx, rig_filter(fc, bw))
+    noise_rms = sigma * math.sqrt(bw / (FS / 2))
+    knee = noise_rms * float(r.uniform(2.0, 5.0))
+    y, agc_info = agc(y, r, cond["agc"], knee)
+    ref = knee if cond["agc"] != "off" else noise_rms * 3.5
+    y = y * np.float32(0.25 / ref)
+    # our transmissions: the receiver is muted (the radio's network audio is silence), 5 ms ramps
+    gate = np.ones(n, np.float32)
+    ramp = int(0.005 * FS)
+    for a, b in ours:
+        i0, i1 = int(a * FS), min(n, int(b * FS))
+        if i0 >= n:
+            continue
+        gate[i0:i1] = 0.0
+        gate[max(0, i0 - ramp):i0] = np.minimum(gate[max(0, i0 - ramp):i0], np.linspace(1, 0, i0 - max(0, i0 - ramp)))
+        gate[i1:i1 + ramp] = np.minimum(gate[i1:i1 + ramp], np.linspace(0, 1, len(gate[i1:i1 + ramp])))
+    y = y * gate
+    clipped = float(np.mean(np.abs(y) >= 1.0))
+    y = np.clip(y, -1.0, 1.0)
+    info = dict(cond, filter_centre=round(fc, 1), knee_x_noise=round(knee / noise_rms, 2), break_in_s=round(bk, 2),
+                me=me, **agc_info)
+    txs.sort(key=lambda x: x.t0)
+    return Scene(y.astype(np.float32), pitch, info, txs, clipped, [(a, min(b, dur)) for a, b in ours if a < dur])

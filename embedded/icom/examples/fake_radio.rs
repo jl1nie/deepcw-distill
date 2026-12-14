@@ -3,7 +3,7 @@
 //! mono 16-bit, as `scripts/make_wifi_eval.py` writes it) in real time as the receive audio,
 //! then silence. CI-V reads give the frequency, CW mode and the pitch set here.
 //!
-//!     cargo run --release -p distillcw-icom --example fake_radio -- stream.wav [--pitch 700] [--freq 7023000] [--lose N] [--loop] [--port 50001]
+//!     cargo run --release -p distillcw-icom --example fake_radio -- stream.wav [--pitch 700] [--freq 7023000] [--lose N] [--loop] [--port 50001] [--txrx txrx.txt]
 //!
 //! The account the device logs in with: FAKE_USER and FAKE_PASS (default op / secret12); set
 //! the device's radio address to this host. The WAV starts when the device's audio stream
@@ -42,7 +42,7 @@ fn read_wav(path: &str) -> Vec<i16> {
 fn main() {
     let a: Vec<String> = std::env::args().collect();
     let opt = |k: &str| a.iter().position(|x| x == k).map(|i| a[i + 1].clone());
-    let path = a.get(1).filter(|s| !s.starts_with("--")).cloned().expect("usage: fake_radio STREAM.wav [--pitch HZ] [--freq HZ] [--lose N] [--loop] [--port P]");
+    let path = a.get(1).filter(|s| !s.starts_with("--")).cloned().expect("usage: fake_radio STREAM.wav [--pitch HZ] [--freq HZ] [--lose N] [--loop] [--port P] [--txrx FILE]");
     let pcm = read_wav(&path);
     let port: u16 = opt("--port").map(|s| s.parse().expect("--port")).unwrap_or(50001);
     let cfg = SimConfig {
@@ -54,6 +54,20 @@ fn main() {
         ..Default::default()
     };
     let looping = a.iter().any(|x| x == "--loop");
+    // our own transmissions ("t0 t1" in seconds of the file, from make_wifi_eval.py --cq): the
+    // radio answers CI-V 1C 00 with "transmitting" while the file plays inside one
+    let txrx: Vec<(f64, f64)> = opt("--txrx")
+        .map(|p| {
+            std::fs::read_to_string(&p)
+                .unwrap_or_else(|e| panic!("{p}: {e}"))
+                .lines()
+                .filter_map(|l| {
+                    let mut w = l.split_whitespace().map(|v| v.parse::<f64>());
+                    Some((w.next()?.ok()?, w.next()?.ok()?))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     println!("{path}: {:.1} min of audio; pitch {} Hz, {:.3} kHz; listening on UDP {}-{}", pcm.len() as f64 / 8000.0 / 60.0, cfg.pitch_hz, cfg.freq as f64 / 1000.0, port, port + 2);
     let socks: Vec<UdpSocket> = cfg
         .ports
@@ -103,6 +117,15 @@ fn main() {
             },
             &mut out,
         );
+        if !txrx.is_empty() {
+            let at = (pos % pcm.len().max(1)) as f64 / 8000.0;
+            let ended = pos >= pcm.len() && !looping;
+            let tx = !ended && txrx.iter().any(|&(a, b)| a <= at && at < b);
+            if tx != radio.tx {
+                println!("{:8.1} s {} at {at:.1} s of the file", now as f64 / 1000.0, if tx { "transmitting" } else { "receiving" });
+                radio.tx = tx;
+            }
+        }
         for l in &radio.log[logged..] {
             println!("{:8.1} s {l}", now as f64 / 1000.0);
         }

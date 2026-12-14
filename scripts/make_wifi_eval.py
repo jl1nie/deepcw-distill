@@ -5,6 +5,11 @@ holds each transmission's text and time. docs/ja/wifi_eval.md has the whole proc
 
   python scripts/make_wifi_eval.py --out data/wifi_eval            # the sweep: 25 scenes of 90 s
   python scripts/make_wifi_eval.py --out data/wifi_mix --sweep 0 --random 20 --dur 180
+  python scripts/make_wifi_eval.py --out data/wifi_cq --sweep 0 --cq 30 --dur 120   # we call CQ
+
+Running-CQ scenes (--cq) also list our own transmissions: `tx` in each scene of the manifest,
+and txrx.txt (one "start end" in seconds of the stream a line) for decode_stream --txrx and
+fake_radio --txrx, which report them as the radio does over CI-V (1C 00).
 
 The stream goes to the CoreS3 through `embedded/icom/examples/fake_radio.rs` (a stand-in for
 the IC-705 on the LAN), and on the host through `embedded/tiny/examples/decode_stream.rs`;
@@ -37,6 +42,7 @@ def main() -> None:
     ap.add_argument("--out", required=True, help="folder for stream.wav and manifest.json")
     ap.add_argument("--sweep", type=int, default=1, help="1: one scene per factor value (25 scenes)")
     ap.add_argument("--random", type=int, default=0, help="scenes with every factor drawn at random")
+    ap.add_argument("--cq", type=int, default=0, help="running-CQ scenes: we call, stations answer")
     ap.add_argument("--dur", type=float, default=90.0, help="length of each scene, s")
     ap.add_argument("--pitch", type=float, default=700.0,
                     help="the receiver's CW pitch, Hz; the fake radio reports it over CI-V")
@@ -49,9 +55,13 @@ def main() -> None:
     r = np.random.default_rng(a.seed)
     plan = rigsim.sweep_conditions() if a.sweep else []
     plan += [(f"random{i:02d}", rigsim.random_conditions(r)) for i in range(a.random)]
+    plan += [(f"cq{i:02d}", rigsim.cq_conditions(r)) for i in range(a.cq)]
     parts, scenes, t = [], [], 0.0
+    txrx: list[tuple[float, float]] = []
     for i, (name, cond) in enumerate(plan):
-        sc = rigsim.make_scene(np.random.default_rng([a.seed, i]), cond, a.dur, a.pitch)
+        make = rigsim.make_cq_scene if name.startswith("cq") else rigsim.make_scene
+        sc = make(np.random.default_rng([a.seed, i]), cond, a.dur, a.pitch)
+        txrx += [(t + t0, t + t1) for t0, t1 in sc.ours]
         parts.append(sc.audio)
         m = sc.manifest()
         m.update(name=name, offset_s=round(t, 3), dur_s=a.dur)
@@ -63,6 +73,8 @@ def main() -> None:
               f"{', clipped %.2f%%' % (100 * sc.clipped) if sc.clipped else ''}")
         t += a.dur
     write_wav(out / "stream.wav", np.concatenate(parts))
+    if txrx:
+        (out / "txrx.txt").write_text("".join(f"{t0:.3f} {t1:.3f}\n" for t0, t1 in txrx))
     (out / "manifest.json").write_text(json.dumps(
         {"fs": rigsim.FS, "pitch": a.pitch, "seed": a.seed, "dur_s": round(t, 3), "scenes": scenes}, indent=1))
     print(f"{out / 'stream.wav'}: {len(scenes)} scenes, {t / 60:.1f} min")

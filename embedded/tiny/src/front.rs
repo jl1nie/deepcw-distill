@@ -168,6 +168,15 @@ pub struct Single<'a> {
     wait: f64,
     /// locks so far
     pub locks: usize,
+    /// our own transmitter is on (`set_tx`)
+    tx: bool,
+    /// the sample count when we last went back to receive: nothing before it is looked at
+    rx_from: usize,
+    /// transmit -> receive changes so far
+    pub tx_ends: usize,
+    /// the next lock is the first since our transmission ended: the decoder keeps its noise
+    /// estimate (from before the transmission)
+    after_tx: bool,
     /// characters as they come, (ASCII, confidence), across locks: b'\n' starts each new
     /// station (the caller drains it; the decoder's own `chars` are moved here)
     pub out: Vec<(u8, f32)>,
@@ -202,6 +211,10 @@ impl<'a> Single<'a> {
             last_out: b'\n',
             spacings: VecDeque::new(),
             locks: 0,
+            tx: false,
+            rx_from: 0,
+            tx_ends: 0,
+            after_tx: false,
             out: Vec::new(),
         }
     }
@@ -211,9 +224,9 @@ impl<'a> Single<'a> {
         self.n as f64 / FS as f64
     }
 
-    /// The last `n` samples (up to 3 s).
+    /// The last `n` samples (up to 3 s, and none from before we last went back to receive).
     fn recent(&self, n: usize) -> Vec<f32> {
-        let n = n.min(self.n).min(HIST);
+        let n = n.min(self.n - self.rx_from).min(HIST);
         let i = self.n % HIST;
         let mut v = Vec::with_capacity(n);
         if n > i {
@@ -237,7 +250,7 @@ impl<'a> Single<'a> {
             self.hist[self.n % HIST] = v;
             self.n += 1;
         }
-        if self.n % SEG == 0 {
+        if self.n % SEG == 0 && self.n - self.rx_from >= SEG {
             self.segment();
         }
         let t = self.t();
@@ -459,7 +472,15 @@ impl<'a> Single<'a> {
         self.locks += 1;
         self.last_char = None;
         self.steer = Steer::new(f, self.cfg.bw / 2.0);
-        self.dec.restart();
+        // after our own transmission: a chunk of silence (the muted receiver) leads in, in
+        // place of the noise lead below
+        let quiet_lead = core::mem::take(&mut self.after_tx) && self.dec.noise_ready();
+        if quiet_lead {
+            self.dec.fresh();
+            self.dec.quiet_lead(1);
+        } else {
+            self.dec.restart();
+        }
         let mut h = self.recent(HIST);
         h.truncate(h.len().saturating_sub(cur));
         // The model was only ever taught clips that open with noise; started in the middle of
@@ -475,7 +496,7 @@ impl<'a> Single<'a> {
             self.steer.process(b, &mut y);
         }
         crate::prof::add(crate::prof::Part::Steer, t0);
-        if y.len() >= FS {
+        if y.len() >= FS && !quiet_lead {
             // the noise: the 25th percentile of 10 ms powers (the gaps between elements)
             let mut e: Vec<f32> = y.chunks(32).map(|c| c.iter().map(|v| v * v).sum::<f32>() / c.len() as f32).collect();
             e.sort_by(|a, b| a.total_cmp(b));
@@ -511,6 +532,36 @@ impl<'a> Single<'a> {
             self.dec.push(b);
         }
         self.drain();
+    }
+
+    /// Our own transmitter on or off, as the radio reports it (CI-V 1C 00). While it is on, the
+    /// audio (the radio's muted receiver) goes on as before, so the decoder finishes the last
+    /// characters it heard. Back on receive, whoever answers is a new station: the lock is let
+    /// go, the stations heard before are forgotten, and the next lock (onto the one nearest the
+    /// pitch) starts the decoder afresh: a chunk of silence, then the audio since the change
+    /// (nothing from before it). The noise estimate from before the transmission is kept: the
+    /// muted seconds stay out of it (in a 50 Hz channel the answer alone would be its 90% point).
+    /// A held station is let go too. The 4 s idle reset (and the onset reset, if on) go on as
+    /// before.
+    pub fn set_tx(&mut self, on: bool) {
+        if on == self.tx {
+            return;
+        }
+        self.tx = on;
+        self.dec.hold_noise = on;
+        if !on {
+            self.after_tx = true;
+            self.tx_ends += 1;
+            self.f = None;
+            self.pinned = false;
+            self.cands.clear();
+            self.avoid.clear();
+            self.prev_peaks.clear();
+            self.segs.clear();
+            self.wait = 0.0;
+            self.rx_from = self.n;
+            self.next_det = self.t() + 0.5;
+        }
     }
 
     /// Pin a frequency; it stays until replaced.

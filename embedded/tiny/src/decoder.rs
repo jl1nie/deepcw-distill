@@ -88,6 +88,9 @@ pub struct Decoder<'a> {
     run_rows: usize,
     quiet_before_run: usize,
     pub onsets: usize,
+    /// the noise estimate stands still (our own transmitter is on and the receiver muted:
+    /// its silence would drag the estimate down)
+    pub hold_noise: bool,
     pub text: String,
     /// every character emitted, in order (take them with `core::mem::take`)
     pub chars: Vec<Char>,
@@ -124,6 +127,7 @@ impl<'a> Decoder<'a> {
             run_rows: 0,
             quiet_before_run: 0,
             onsets: 0,
+            hold_noise: false,
             text: String::new(),
             chars: Vec::new(),
             frames_out: 0,
@@ -168,7 +172,7 @@ impl<'a> Decoder<'a> {
         if self.hist.is_empty() {
             self.hist = vec![0; NOISE_FRAMES * BINS];
         }
-        for r in raw.iter() {
+        for r in raw.iter().filter(|_| !self.hold_noise) {
             for (h, v) in self.hist[self.hpos * BINS..(self.hpos + 1) * BINS].iter_mut().zip(r) {
                 *h = v.to_bits();
             }
@@ -339,11 +343,25 @@ impl<'a> Decoder<'a> {
 
     /// Start over as a new decoder would (a new station), keeping the allocations.
     pub fn restart(&mut self) {
+        self.fresh();
+        self.hpos = 0;
+        self.hlen = 0;
+        self.noise_level = 1.0;
+    }
+
+    /// The noise estimate has at least 2 s behind it.
+    pub fn noise_ready(&self) -> bool {
+        self.hlen as f64 * FRAME_S / 2.0 >= 2.0
+    }
+
+    /// Start over as `restart` does, but keep the noise estimate: a new station on the same
+    /// band and filter, right after our own transmission (`Single::set_tx`). The few seconds
+    /// heard since are mostly that station's keying, and in a 50 Hz channel their 90% point
+    /// would be the signal, not the noise.
+    pub fn fresh(&mut self) {
         self.state.clear();
         self.frames = Frames::new();
         self.raw.clear();
-        self.hpos = 0;
-        self.hlen = 0;
         self.recent.clear();
         self.centre.clear();
         self.rows_quiet = 0;
@@ -355,7 +373,19 @@ impl<'a> Decoder<'a> {
         self.text.clear();
         self.chars.clear();
         self.frames_out = 0;
-        self.noise_level = 1.0;
+    }
+
+    /// Run `chunks` chunks of silence (the muted receiver) through a fresh state, so it starts
+    /// from a quiet input as in training. After our own transmission a caller who began during
+    /// the break-in delay is first heard from the middle of a character, and a state started
+    /// there can stay silent for good. Nothing goes into the noise estimate.
+    pub fn quiet_lead(&mut self, chunks: usize) {
+        let la = self.model.cfg.lookahead_chunks;
+        self.frames_out -= (chunks as i64 - la as i64) * self.model.cfg.chunk as i64;
+        let quiet = vec![[0.0f32; BINS]; self.model.input_frames()];
+        for _ in 0..chunks {
+            self.run(&quiet);
+        }
     }
 
     /// Fresh model state, then the last chunks again (their frames are rewound so

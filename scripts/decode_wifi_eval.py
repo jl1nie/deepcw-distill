@@ -2,7 +2,10 @@
 ONNX model, as the reference the CoreS3 is compared with: the desktop engine's single mode,
 one 50 Hz channel tuned to the wanted station's true frequency in each scene (perfect tuning:
 no lock, no AFC error, no int8, no real-time limit; --at-pitch holds it at the receiver's
-pitch instead; --fresh starts a new decoder in every scene). Writes
+pitch instead; --fresh starts a new decoder in every scene). In a scene where the wanted
+station changes (the "running CQ" scenes, make_wifi_eval.py --cq) the channel moves to each
+one half a second before it starts. --txrx uses the scenes' own transmissions (`tx` in the
+manifest, as the radio reports them over CI-V): the decoder starts afresh when each ends. Writes
 `[text] "..."` lines, one per decoded transmission, for scripts/score_wifi_eval.py.
 
   python scripts/decode_wifi_eval.py data/wifi_eval --out host_float.log
@@ -39,6 +42,11 @@ def main() -> None:
     ap.add_argument("--replay", type=int, default=2, help="chunks run again after an idle reset (2)")
     ap.add_argument("--onset", action="store_true", help="also reset at the start of each transmission")
     ap.add_argument("--onset-ratio", type=float, default=8.0, help="the onset detector's threshold over its floor")
+    ap.add_argument("--txrx", action="store_true",
+                    help="start the decoder afresh when each of our own transmissions ends (CQ scenes)")
+    ap.add_argument("--txrx-noise-in", action="store_true",
+                    help="with --txrx: let the muted receiver's silence into the noise estimate "
+                         "(the device keeps it out)")
     ap.add_argument("--fresh", action="store_true",
                     help="a new decoder for every scene (state carried from earlier transmissions left out)")
     a = ap.parse_args()
@@ -63,12 +71,33 @@ def main() -> None:
                        decoder_kw=dict(replay_chunks=a.replay, onset=Onset(a.onset_ratio) if a.onset else None))
             ch = e.set_single(float(man["pitch"]))
             t_base = sc["offset_s"]
-        f0 = next((t["f0"] for t in sc["txs"] if t["target"]), man["pitch"])
+        tg = [t for t in sc["txs"] if t["target"]]
+        f0 = tg[0]["f0"] if tg else man["pitch"]
         if not a.at_pitch:
             ch.st.f = float(f0)            # Steer retunes phase-continuously
         i0, i1 = round(sc["offset_s"] * 3200), round((sc["offset_s"] + sc["dur_s"]) * 3200)
-        for k in range(i0, min(i1, len(y)), step):
-            e.push(y[k:min(k + step, i1)])
+        moves = sorted((t["t0"] - 0.5, float(t["f0"])) for t in tg)
+        ours = sc.get("tx", [])
+        if len({t["f0"] for t in tg}) <= 1 and not (a.txrx and ours):
+            for k in range(i0, min(i1, len(y)), step):
+                e.push(y[k:min(k + step, i1)])
+            continue
+        was_tx = False
+        for k in range(i0, min(i1, len(y)), 320):
+            ts = (k - i0) / 3200
+            while moves and moves[0][0] <= ts:
+                if not a.at_pitch:
+                    ch.st.f = moves[0][1]
+                moves.pop(0)
+            if a.txrx:
+                tx = any(t0 <= ts < t1 for t0, t1 in ours)
+                ch.dec.hold_noise = tx and not a.txrx_noise_in
+                if tx:
+                    was_tx = True
+                elif was_tx:
+                    ch.dec.restart()
+                    was_tx = False
+            e.push(y[k:min(k + 320, i1)])
     e.push(np.zeros(5 * 3200, np.float32))
     e.flush()
     lines += [(t + t_base, s) for t, s in ch.lines]

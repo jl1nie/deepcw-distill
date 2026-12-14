@@ -5,7 +5,7 @@
 //! Sans-IO like the client: [`FakeRadio::handle`] takes a packet and appends the replies,
 //! [`FakeRadio::poll`] runs the radio's timers (its pings, and a 20 ms audio packet whenever
 //! the stream is open, with samples from the caller). It answers what the client asks
-//! (login, stream request, CI-V reads of frequency, mode and CW pitch) and ignores the rest,
+//! (login, stream request, CI-V reads of frequency, mode, CW pitch and transmit state) and ignores the rest,
 //! where `tests/mock.rs` asserts on every byte; a client that comes back after a reset starts
 //! a new session.
 
@@ -56,6 +56,9 @@ pub struct FakeRadio {
     /// how many sessions the client has opened (a reset starts a new one)
     pub sessions: u32,
     pub log: Vec<String>,
+    /// transmitting: what CI-V 1C 00 reports (the caller sets it; the audio it sends while
+    /// transmitting is its own to choose, as the radio mutes its receiver)
+    pub tx: bool,
 }
 
 fn bcd(v: u32) -> u8 {
@@ -82,6 +85,7 @@ impl FakeRadio {
             lose_every: 0,
             sessions: 0,
             log: Vec::new(),
+            tx: false,
         }
     }
 
@@ -218,6 +222,7 @@ impl FakeRadio {
                         reply.extend_from_slice(&[0x14, 0x09]);
                         reply.extend_from_slice(&self.pitch_level());
                     }
+                    0x1C if f[5] == 0x00 => reply.extend_from_slice(&[0x1C, 0x00, self.tx as u8]),
                     // anything else (and every write): NG, the radio stays as it is
                     _ => reply.push(0xFA),
                 }

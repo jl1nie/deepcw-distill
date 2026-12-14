@@ -11,6 +11,8 @@ struct Run {
     mode: Option<(u8, u8)>,
     pitch: Option<f64>,
     failed: Option<&'static str>,
+    /// the transmit state as CI-V gave it: (ms, transmitting) at each change
+    tx: Vec<(u64, bool)>,
 }
 
 /// A known signal that is never 0: a lost, doubled or reordered packet shows.
@@ -19,14 +21,20 @@ fn sample(n: u64) -> i16 {
 }
 
 fn simulate(radio: &mut FakeRadio, ms: u64) -> Run {
+    simulate_tx(radio, ms, &|_| false)
+}
+
+/// As `simulate`, with the radio transmitting whenever `tx(ms)` says so.
+fn simulate_tx(radio: &mut FakeRadio, ms: u64, tx: &dyn Fn(u64) -> bool) -> Run {
     let cfg = Config { user: radio.cfg.user.clone(), pass: radio.cfg.pass.clone(), name: "DistillCW".into() };
     let local = [40001u16, 40002, 40003];
     let mut c = Client::new(cfg, [192, 168, 1, 77], local, 0, 99);
-    let mut run = Run { pcm: Vec::new(), freq: None, mode: None, pitch: None, failed: None };
+    let mut run = Run { pcm: Vec::new(), freq: None, mode: None, pitch: None, failed: None, tx: Vec::new() };
     let (mut to_radio, mut to_client) = (Vec::new(), Vec::new());
     let mut n = 0u64;
     let mut now = 0;
     while now <= ms {
+        radio.tx = tx(now);
         c.poll(now, &mut to_radio);
         for (p, b) in to_radio.drain(..) {
             if c.remote_port(p) != 0 {
@@ -52,6 +60,7 @@ fn simulate(radio: &mut FakeRadio, ms: u64) -> Run {
                 Event::Freq(f) => run.freq = Some(f),
                 Event::Mode { mode, filter } => run.mode = Some((mode, filter)),
                 Event::Pitch(p) => run.pitch = Some(p),
+                Event::Tx(t) if run.tx.last().map(|x| x.1) != Some(t) => run.tx.push((now, t)),
                 Event::Failed(w) => run.failed = Some(w),
                 _ => {}
             }
@@ -217,4 +226,16 @@ fn over_udp() {
     for (k, &v) in pcm.iter().enumerate() {
         assert_eq!(v, sample(k as u64), "sample {k}");
     }
+}
+
+#[test]
+fn transmit_state_follows_within_a_read() {
+    // receiving, transmitting from 6.0 to 9.5 s, receiving again
+    let mut radio = FakeRadio::new(SimConfig::default());
+    let r = simulate_tx(&mut radio, 12_000, &|ms| (6_000..9_500).contains(&ms));
+    assert!(r.failed.is_none(), "{:?}", r.failed);
+    assert_eq!(r.tx.iter().map(|x| x.1).collect::<Vec<_>>(), [false, true, false], "{:?}", r.tx);
+    // each change is seen within a read (100 ms) and a round trip
+    assert!((6_000..6_200).contains(&r.tx[1].0), "{:?}", r.tx);
+    assert!((9_500..9_700).contains(&r.tx[2].0), "{:?}", r.tx);
 }

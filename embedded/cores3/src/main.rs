@@ -41,6 +41,10 @@ const DECODE_PRIO: u8 = 2;
 const WORKER_STACK: usize = 8 * 1024;
 /// The decode task's stack, bytes.
 const DECODE_STACK: usize = 48 * 1024;
+/// Start the decoder afresh, near the pitch, each time our own transmission ends (the radio
+/// reports it over CI-V): in a CQ run the answer is a new station.
+const TXRX: bool = true;
+
 /// The receiver's CW pitch, Hz: a station within 100 Hz of it is the one tuned in.
 const PITCH: f64 = 700.0;
 
@@ -267,6 +271,8 @@ enum Msg {
     Cycle,
     /// the receiver's CW pitch changed (read from the radio), Hz
     Pitch(f64),
+    /// our transmitter went on or off (read from the radio)
+    Tx(bool),
     /// the clip is over: report when all audio sent is decoded
     Finish,
 }
@@ -310,6 +316,7 @@ fn decode_task(model: &Model, rx: Receiver<Msg>, shared: &Mutex<Shared>) {
                 *shared.lock().unwrap() = Shared::default();
             }
             Msg::Pitch(p) => s.cfg.pitch = Some(p),
+            Msg::Tx(on) => s.set_tx(on),
             Msg::Cycle => match s.cycle() {
                 Some(g) => log::info!("[touch] holding the station at {g:.0} Hz"),
                 None => log::info!("[touch] no other station heard"),
@@ -694,6 +701,7 @@ impl Ui<'_> {
         self.screen.clear_text();
         let mut v = View::new();
         let (mut line, mut pitch) = (String::new(), None);
+        let mut on_air = false;
         let mut t_line = Instant::now();
         let (mut t_text, mut logged) = (Instant::now(), 0usize);
         loop {
@@ -708,6 +716,14 @@ impl Ui<'_> {
                     (sh.f, sh.worst_ms)
                 };
                 log::info!("[text] {new:?} (lock {f:?}, worst chunk {worst:.0} ms; behind {:.1} s, at most {:.1})", v.behind, v.worst_behind);
+            }
+            // our own transmission over: whoever answers is a new station (Single::set_tx)
+            if TXRX {
+                let now = status.lock().unwrap().tx;
+                if now != on_air {
+                    on_air = now;
+                    self.tx.send(Msg::Tx(now)).ok();
+                }
             }
             match blocks.recv_timeout(std::time::Duration::from_millis(20)) {
                 Ok(b) => self.block(&mut v, &b),

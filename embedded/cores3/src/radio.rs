@@ -1,6 +1,6 @@
 //! The IC-705 over Wi-Fi: join the network, keep a network-remote session going, resample the
 //! receive audio to 3200 Hz and hand it on in 0.1 s blocks; the frequency, mode and CW pitch
-//! read over CI-V go to [`Status`].
+//! read over CI-V go to [`Status`], and so does whether we are transmitting.
 
 use std::net::Ipv4Addr;
 use std::sync::mpsc::SyncSender;
@@ -26,6 +26,8 @@ pub struct Status {
     pub dropped: usize,
     /// the audio is flowing
     pub live: bool,
+    /// our transmitter is on (CI-V 1C 00, read every 0.1 s)
+    pub tx: bool,
 }
 
 fn set(st: &Mutex<Status>, f: impl FnOnce(&mut Status)) {
@@ -130,6 +132,12 @@ fn session(addr: Ipv4Addr, s: &Settings, out: &SyncSender<Vec<f32>>, st: &Mutex<
                         log::info!("[radio] CW pitch {p} Hz");
                     }
                     x.pitch = Some(p)
+                }),
+                Event::Tx(on) => set(st, |x| {
+                    if x.tx != on {
+                        log::info!("[radio] {}", if on { "transmitting" } else { "receiving" });
+                    }
+                    x.tx = on
                 }),
                 Event::CivAck(_) => {}
                 Event::Failed(w) => {

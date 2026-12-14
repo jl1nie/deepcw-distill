@@ -5,12 +5,16 @@
 //! device's own log it shows what the board adds (lag, dropped blocks); against
 //! `scripts/decode_wifi_eval.py` (float, ONNX) what int8 and the device front end cost.
 //!
-//!     cargo run --release -p distillcw-tiny --example decode_stream -- stream.wav [--blob export/st120la.dcwt] [--pitch 700] [--float] [--reset S] [--replay N] [--onset] > host_int8.log
+//!     cargo run --release -p distillcw-tiny --example decode_stream -- stream.wav [--blob export/st120la.dcwt] [--pitch 700] [--float] [--reset S] [--replay N] [--onset] [--txrx FILE] > host_int8.log
 //!
 //! The pitch is the receiver's CW pitch the device reads over CI-V (the fake radio's --pitch).
 //! `--reset S` changes the decoder's idle reset (4 s on the device; 0: never), and `--replay N`
 //! the chunks it runs again (2), for experiments. `--onset` also resets at the start of each
-//! transmission (`Onset::default()`; `--onset-ratio R` changes its threshold).
+//! transmission (`Onset::default()`; `--onset-ratio R` changes its threshold). `--txrx FILE`
+//! gives our own transmissions (`txrx.txt` from `make_wifi_eval.py --cq`: one "start end" in
+//! seconds of the stream a line), as the device reads them from the radio over CI-V: the front
+//! end lets go of its lock when we stop transmitting
+//! (`Single::set_tx`).
 
 use std::path::Path;
 
@@ -66,6 +70,19 @@ fn main() {
         o
     });
 
+    let txrx: Vec<(f64, f64)> = opt("--txrx")
+        .map(|p| {
+            std::fs::read_to_string(&p)
+                .unwrap_or_else(|e| panic!("{p}: {e}"))
+                .lines()
+                .filter_map(|l| {
+                    let v: Vec<f64> = l.split_whitespace().filter_map(|w| w.parse().ok()).collect();
+                    (v.len() >= 2).then(|| (v[0], v[1]))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
     distillcw_tiny::set_par2(par_threads);
     let b = std::fs::read(&blob_path).unwrap_or_else(|e| panic!("{}: {e} (scripts/export_tiny.py writes it)", blob_path.display()));
     let mut w = vec![0u128; b.len().div_ceil(16)];
@@ -92,7 +109,16 @@ fn main() {
     let mut t_line = 0.0;
     let t0 = std::time::Instant::now();
     let tail = [0i16; 160 * 250]; // 5 s of silence: the last words come out
-    for pkt in pcm.chunks(160).chain(tail.chunks(160)) {
+    let mut k_tx = 0;
+    for (ip, pkt) in pcm.chunks(160).chain(tail.chunks(160)).enumerate() {
+        // stream time
+        let ts = ip as f64 * 160.0 / 8000.0;
+        while k_tx < txrx.len() && txrx[k_tx].1 <= ts {
+            k_tx += 1;
+        }
+        if !txrx.is_empty() {
+            s.set_tx(k_tx < txrx.len() && txrx[k_tx].0 <= ts);
+        }
         x.clear();
         x.extend(pkt.iter().map(|&v| v as f32 / 32768.0));
         rs.process(&x, &mut y);
@@ -104,15 +130,23 @@ fn main() {
             line.push(if c == b'\n' { '/' } else { c as char });
         }
         // a line every 10 s of stream, as the device logs
-        if s.t() >= t_line + 10.0 {
+        if ts >= t_line + 10.0 {
             if !line.is_empty() {
-                println!("{:9.2} [text] {:?} (lock {:?})", s.t(), std::mem::take(&mut line), s.f.map(|f| f.round()));
+                println!("{:9.2} [text] {:?} (lock {:?})", ts, std::mem::take(&mut line), s.f.map(|f| f.round()));
             }
-            t_line = s.t();
+            t_line = ts;
         }
     }
     if !line.is_empty() {
-        println!("{:9.2} [text] {:?}", s.t(), line);
+        println!("{:9.2} [text] {:?}", pcm.len() as f64 / 8000.0, line);
     }
-    eprintln!("{:.1} min of audio in {:.1} s; {} locks; {} resets, {} onsets", pcm.len() as f64 / 8000.0 / 60.0, t0.elapsed().as_secs_f64(), s.locks, s.dec.resets, s.dec.onsets);
+    eprintln!(
+        "{:.1} min of audio in {:.1} s; {} locks; {} resets, {} onsets, {} ends of our transmissions",
+        pcm.len() as f64 / 8000.0 / 60.0,
+        t0.elapsed().as_secs_f64(),
+        s.locks,
+        s.dec.resets,
+        s.dec.onsets,
+        s.tx_ends
+    );
 }
