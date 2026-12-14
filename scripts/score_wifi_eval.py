@@ -149,6 +149,8 @@ def main() -> None:
     ap.add_argument("manifest")
     ap.add_argument("logs", nargs="+", help="logs with [text] lines (device serial capture or host runs)")
     ap.add_argument("--json", help="write every figure here")
+    ap.add_argument("--by-set", action="store_true",
+                    help="one row per scene \"set\" (folders from scripts/make_cross_eval.py), not per scene")
     a = ap.parse_args()
     man = json.loads(Path(a.manifest).read_text())
     results = []
@@ -161,11 +163,17 @@ def main() -> None:
     names = [Path(r["log"]).name[:18] for r in results]
     print(f"{'scene':22s}" + "".join(f"{n:>26s}" for n in names))
     print(f"{'':22s}" + "".join(f"{'CER%  miss  calls  extra':>26s}" for _ in names))
+    groups: dict = {}
     for i, sc in enumerate(man["scenes"]):
-        line = f"{sc['name']:22s}"
+        groups.setdefault(sc.get("set", sc["name"]) if a.by_set else sc["name"], []).append(i)
+    for name, idx in groups.items():
+        line = f"{name:22s}"
         for r in results:
-            x = r["scenes"][i]
-            line += f"{100 * x['cer']:9.1f}{x['missed']:3d}/{x['txs']:<2d}{x['calls_ok']:4d}/{x['calls']:<3d}{x['extra']:5d}"
+            xs = [r["scenes"][i] for i in idx]
+            n = sum(x["n"] for x in xs)
+            cer = sum(x["cer"] * x["n"] for x in xs) / max(n, 1)
+            k = {f: sum(x[f] for x in xs) for f in ("missed", "txs", "calls_ok", "calls", "extra")}
+            line += f"{100 * cer:9.1f}{k['missed']:3d}/{k['txs']:<2d}{k['calls_ok']:4d}/{k['calls']:<3d}{k['extra']:5d}"
         print(line)
     line = f"{'all':22s}"
     for r in results:
