@@ -2,6 +2,9 @@ __pycache__/
 *.pyc
 .venv/
 .venv-gui/
+.venv-tiny/
+# local settings and credentials (Wi-Fi for the CoreS3)
+.env
 third_party/
 runs/
 export/

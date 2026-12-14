@@ -10,7 +10,7 @@ use alloc::vec::Vec;
 use libm::{cosf, expf, logf, sinf, sqrtf};
 
 use crate::blob::{Blob, Config, Error};
-use crate::ops::{as_f32, as_i8, as_i8_mut, dot, dot_i8_fn, exp, layer_norm, layer_norm_to, linear, log_softmax, par2, quantize_row, round_i8, absmax, sigmoid, silu, QLin, Shared, A16, A16q};
+use crate::ops::{as_f32, as_i8, as_i8_mut, dot, dot_i8_rows, exp, layer_norm, layer_norm_to, linear, log_softmax, par2, quantize_row, round_i8, absmax, sigmoid, silu, QLin, Shared, A16, A16q};
 use crate::prof::{self, Part};
 use crate::{BLANK, N42};
 
@@ -685,7 +685,6 @@ impl<'a> Model<'a> {
                 dst[dh - 1] = src[dh - 1];
             }
         };
-        let dot8 = dot_i8_fn();
         let mut out = vec![0.0f32; rows * d];
         let kp0 = *kpos;
         let outp = Shared(out.as_mut_ptr());
@@ -743,6 +742,8 @@ impl<'a> Model<'a> {
             let mut sc = vec![0.0f32; nk];
             let mut pc = vec![0.0f32; l];
             let mut pn = vec![0.0f32; nn];
+            let (mut acc_c, mut acc_n) = (vec![0i32; l], vec![0i32; nn]);
+            let (mut acc_vc, mut acc_vn) = (vec![0i32; dh], vec![0i32; dh]);
             for t in 0..rows {
                 let ta = prof::now();
                 let qof = t * 3 * d + hh * dh;
@@ -752,15 +753,18 @@ impl<'a> Model<'a> {
                 }
                 let sq = quantize_row(&tmp, as_i8_mut(&mut qb));
                 let qq = as_i8(&qb);
+                // the query against every cached key (in slot order) and every new key at once
+                dot_i8_rows(qq, dk, kc, dk, &mut acc_c);
+                dot_i8_rows(qq, dk, kn, dk, &mut acc_n);
                 let mut m = f32::NEG_INFINITY;
                 for s in 0..nk {
                     if kv_valid[s] > 0.5 {
                         sc[s] = if s < l {
                             let ps = (kp0 + s) % l;
-                            sq * ks[ps] * dot8(&qq[..dk], &kc[ps * dk..(ps + 1) * dk]) as f32
+                            sq * ks[ps] * acc_c[ps] as f32
                         } else {
                             let j = s - l;
-                            sq * ksn[j] * dot8(&qq[..dk], &kn[j * dk..(j + 1) * dk]) as f32
+                            sq * ksn[j] * acc_n[j] as f32
                         };
                         if sc[s] > m {
                             m = sc[s];
@@ -798,8 +802,11 @@ impl<'a> Model<'a> {
                 let (pq, nq) = (as_i8(&pcb), as_i8(&pnb));
                 let tb = prof::now();
                 t_sc += tb - ta;
+                // the weights against every value row (one per dimension e) at once
+                dot_i8_rows(pq, l, vc, l, &mut acc_vc);
+                dot_i8_rows(nq, nn, vn, nn, &mut acc_vn);
                 for e in 0..dh {
-                    let a = dot8(&pq[..l], &vc[e * l..(e + 1) * l]) + dot8(&nq[..nn], &vn[e * nn..(e + 1) * nn]);
+                    let a = acc_vc[e] + acc_vn[e];
                     // SAFETY: t·d + hh·dh + e < rows·d; heads write disjoint columns
                     unsafe { *outp.get().add(t * d + hh * dh + e) = sp * a as f32 };
                 }

@@ -93,6 +93,13 @@ classes, look-ahead), then named float32 tensors, each 4-byte aligned. Batch nor
 folded into the convolution before them at export, so the engine has no batch norm. The
 firmware embeds the blob and reads the tensors in place.
 
+Without the checkpoint (a fresh clone has no `runs/` and needs no torch),
+`scripts/onnx_to_tiny.py` writes the same blob from a streaming ONNX and its `.json`
+(onnx and numpy only): the exporter has already folded the batch norms, and each anonymous
+MatMul weight is named after the bias added right after it. From the app's model,
+`python scripts/onnx_to_tiny.py apps/distillcw/models/model_stream.onnx --out
+export/st120la.dcwt`; `vs_onnx` then checks it against the ONNX.
+
 ### The engine (per 0.48 s chunk)
 
 1. Front end: three causal 3×3 convolutions (time stride 2, then 1; frequency stride 2),
@@ -205,9 +212,44 @@ over Wi-Fi, stored in NVS), never compiled in.
   about 90 s to let an old session go). On the air the lock wandered between stations as
   they took turns: a station is now let go after 15 s without it (a held one never), and
   stations stay candidates for 15 s. The footer shows how far the decoder is behind, and
-  that showed the open problem: **on the air the decoder does not keep up**. It falls behind
-  by about 0.2 s every second (80 s after 6 minutes; 5 of about 17,000 packets lost, none
-  dropped), so the text comes late and stale. With the demo clips it kept up; the network
-  and Wi-Fi tasks on core 0 are the first suspects. To fix before anything else.
+  that showed the problem: on the air the decoder did not keep up. It fell behind by about
+  0.2 s every second (80 s after 6 minutes), so the text came late and stale.
+
+  Fixed (2026-12-14), measured with the fake IC-705 of `docs/ja/wifi_eval.md`: the delay
+  now settles at 0.2–1.8 s (3.6 s at most in 6 minutes, after a run of resets), with no
+  packet lost. `cores3/src/diag.rs` logs, every 20 s of audio, each task's share of each
+  core (FreeRTOS run-time stats), the decoder's parts (`tiny::prof`), the model steps per
+  chunk and the time core 0 waits on core 1. What it showed: core 0 had no idle time (the
+  decoder 77 %, the screen 11 %, the network task 8 %, Wi-Fi 5 %), and the decoder needed
+  about 1.0 s of CPU per second of audio, against a model step of about 330 ms alone (not
+  stage 1's 244 ms: the demo clips and partial attention contexts flattered that figure).
+  The changes, all with the same numbers as before:
+  - The network task moved to core 1, below the core-1 worker (9 against 10). The worker
+    used to spin between jobs and would have starved it; it now sleeps on a FreeRTOS task
+    notification after about 50 µs without work, and `par2` gives the notification (a job
+    it has not taken in time, core 0 runs itself). Above the worker (11) the network task
+    stopped jobs halfway and core 0 waited 59 ms per second of audio; below, 8 ms.
+  - `tiny::ops::dot_i8_rows`: one int8 vector against many rows in one call (a weight row
+    against the chunk's 16 frames; a query against every cached key; the attention weights
+    against every value row), in place of one call per dot product, about 60 of whose
+    79 cycles (32 bytes) were the call. A 16×120→240 linear layer went from 1.49 to about
+    1.1 ms. `tests/rows.rs` checks it gives bit for bit the per-row results. The firmware's
+    kernel keeps `pie_dot_i8`'s branch loop: esp-dsp's loop (zero-overhead, the multiply-add
+    fused with a load) is 2–4 % faster, but in one check of six runs on two cores it gave
+    different numbers every run, as esp-dsp's own product did, and the branch loop never.
+  - int8 quantization without branches, four values at a time (an in-order core overlaps
+    their latencies): 48 cycles a value to 28 (`ops::quant_tests` checks the same output).
+  - The channel filter and the lock's spectrum split between the two cores; the waterfall
+    computes only the frames it shows (`Frames::push_every`).
+
+  Two traps on the way. A fresh clone's first build fails to find `partitions.csv`
+  (esp-idf-sys builds before `build.rs` writes `sdkconfig.gen.defaults`): write that file
+  once by hand (`CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="<absolute path>/partitions.csv"`).
+  And plain `espflash flash` writes its own bootloader with DIO at 40 MHz; flash with
+  esp-idf's bootloader (`--bootloader target/.../esp-idf-sys-*/out/build/bootloader/bootloader.bin
+  --flash-mode dio --flash-freq 80mhz --partition-table partitions.csv`), which switches to
+  QIO itself (`--flash-mode qio` boot-loops: the ROM cannot load the bootloader so). The
+  flash mode did not change the speed. `DCW_EXP=bench` (build-time) logs micro-benchmarks
+  at boot, `DCW_EXP=check` runs the determinism check, `DCW_EXP=demo` boots to the demo.
 - Stage 4, first plan: the IC-705 client is tested on the host against a simulated radio, then against
   the IC-705.

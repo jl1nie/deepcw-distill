@@ -45,12 +45,24 @@ impl Frames {
     }
 
     /// Append audio; `f` gets each new frame (65 magnitudes) in order.
-    pub fn push(&mut self, x: &[f32], mut f: impl FnMut(&[f32; BINS])) {
+    pub fn push(&mut self, x: &[f32], f: impl FnMut(&[f32; BINS])) {
+        self.push_every(x, 1, f);
+    }
+
+    /// As [`Frames::push`], but only frames whose index is a multiple of `every` are made and
+    /// given to `f` (the others are skipped, not computed): for a display that shows one
+    /// frame in `every`.
+    pub fn push_every(&mut self, x: &[f32], every: usize, mut f: impl FnMut(&[f32; BINS])) {
+        let every = every.max(1) as i64;
         self.buf.extend_from_slice(x);
         let mut re = [0.0f32; FFT];
         let mut im = [0.0f32; FFT];
         let t0 = crate::prof::now();
         while self.next * HOP as i64 + (FFT / 2) as i64 <= self.off + self.buf.len() as i64 {
+            if self.next % every != 0 {
+                self.next += 1;
+                continue;
+            }
             let st = (self.next * HOP as i64 - (FFT / 2) as i64 - self.off) as usize;
             // radix-2 FFT of the windowed frame, input in bit-reversed order
             for k in 0..FFT {

@@ -47,6 +47,7 @@ pub const NAMES: [&str; 17] = ["spectrogram", "front-end patches", "linear layer
 static CLOCK: AtomicUsize = AtomicUsize::new(0);
 // microseconds, wrapping after 71 minutes: take() them often
 static TOTAL: [AtomicU32; 17] = [const { AtomicU32::new(0) }; 17];
+static COUNT: [AtomicU32; 17] = [const { AtomicU32::new(0) }; 17];
 
 /// A clock in microseconds.
 pub fn set_clock(f: fn() -> u64) {
@@ -68,10 +69,16 @@ pub fn now() -> u64 {
 pub fn add(p: Part, since: u64) {
     if CLOCK.load(Relaxed) != 0 {
         TOTAL[p as usize].fetch_add((now() - since) as u32, Relaxed);
+        COUNT[p as usize].fetch_add(1, Relaxed);
     }
 }
 
 /// Microseconds spent in each part since the last call, in [`NAMES`] order; resets them.
 pub fn take() -> [u64; 17] {
     core::array::from_fn(|i| TOTAL[i].swap(0, Relaxed) as u64)
+}
+
+/// How many times each part was timed since the last call, in [`NAMES`] order; resets them.
+pub fn take_counts() -> [u32; 17] {
+    core::array::from_fn(|i| COUNT[i].swap(0, Relaxed))
 }

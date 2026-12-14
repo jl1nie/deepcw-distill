@@ -33,9 +33,19 @@ pub const CHARS: &[u8; 41] = b",./0123456789?ABCDEFGHIJKLMNOPQRSTUVWXYZ ";
 pub const BLANK: usize = 41;
 pub const N42: usize = 42;
 
-pub use ops::{dot_i8_plain, set_dot, set_dot_i8, set_par2, Par2};
+pub use ops::{dot_i8_plain, set_dot, set_dot_i8, clear_dot_i8_rows, set_dot_i8_rows, set_par2, DotRows, Par2};
 
 /// The dot product the model's matrix multiplies use (for device benchmarks).
+/// For device benchmarks only.
+#[doc(hidden)]
+pub use ops::{exp as bench_exp, QLin};
+
+/// For device benchmarks only: symmetric int8 of `x` into `q`, returns the scale.
+#[doc(hidden)]
+pub fn bench_quantize(x: &[f32], q: &mut [i8]) -> f32 {
+    ops::quantize_row(x, q)
+}
+
 pub fn bench_dot(a: &[f32], b: &[f32]) -> f32 {
     ops::dot(a, b)
 }

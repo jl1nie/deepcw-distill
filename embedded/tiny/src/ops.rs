@@ -100,25 +100,100 @@ pub struct QLin {
 
 /// Symmetric int8 of `x` into `q` (zeros after x.len()); returns the scale.
 /// The largest |x| (plain comparisons: `f32::max` can be a library call on small cores).
+/// Without branches: |v| is v's bits without the sign, and non-negative floats order as their
+/// bits do, so the largest is an integer maximum (the same value as comparing the floats, for
+/// any input but NaN). A chain of float compares and branches cost ~20 cycles a value on the
+/// ESP32-S3; this is a load, an and and a max.
 #[inline]
 pub(crate) fn absmax(x: &[f32]) -> f32 {
-    let mut m = 0.0f32;
-    for &v in x {
-        let a = if v < 0.0 { -v } else { v };
-        if a > m {
-            m = a;
+    // four running maxima, so an in-order core overlaps the loads
+    let mut m = [0u32; 4];
+    let mut it = x.chunks_exact(4);
+    for c in &mut it {
+        for j in 0..4 {
+            m[j] = m[j].max(c[j].to_bits() & 0x7fff_ffff);
         }
     }
-    m
+    for &v in it.remainder() {
+        m[0] = m[0].max(v.to_bits() & 0x7fff_ffff);
+    }
+    f32::from_bits(m[0].max(m[1]).max(m[2].max(m[3])))
 }
 
-/// `y` (|y| <= 127.5) rounded half away from zero, as i8.
+/// `y` (|y| <= 127.5) rounded half away from zero, as i8: y + 0.5 with y's sign, truncated
+/// (no branch; the same as testing y >= 0 for any y but NaN: -0.0 gives 0 either way).
 #[inline]
 pub(crate) fn round_i8(y: f32) -> i8 {
-    let r = if y >= 0.0 { y + 0.5 } else { y - 0.5 };
+    let half = f32::from_bits(0x3f00_0000 | (y.to_bits() & 0x8000_0000));
+    let r = y + half;
     debug_assert!(r.abs() < 128.5);
     // SAFETY: |r| < 128.5 is finite and in range of i32 (and of i8 after truncation)
     unsafe { r.to_int_unchecked::<i32>() as i8 }
+}
+
+#[cfg(test)]
+mod quant_tests {
+    use super::*;
+    use alloc::vec;
+    use alloc::vec::Vec;
+
+    fn absmax_ref(x: &[f32]) -> f32 {
+        let mut m = 0.0f32;
+        for &v in x {
+            let a = if v < 0.0 { -v } else { v };
+            if a > m {
+                m = a;
+            }
+        }
+        m
+    }
+
+    fn round_ref(y: f32) -> i8 {
+        let r = if y >= 0.0 { y + 0.5 } else { y - 0.5 };
+        r as i32 as i8
+    }
+
+    #[test]
+    fn branchless_quantization_is_unchanged() {
+        let mut seed = 0x9e37_79b9u32;
+        let mut rnd = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        // every half-integer and its neighbours, signed zeros, then random values
+        let mut ys: Vec<f32> = vec![0.0, -0.0, 127.5, -127.5, 127.49, -127.49];
+        for k in -255..=255 {
+            let h = k as f32 * 0.5;
+            ys.extend([h, f32::from_bits(h.to_bits().wrapping_add(1)), f32::from_bits(h.to_bits().wrapping_sub(1))]);
+        }
+        for _ in 0..200_000 {
+            ys.push((rnd() as f32 / u32::MAX as f32 - 0.5) * 255.0);
+        }
+        for &y in ys.iter().filter(|y| y.abs() <= 127.5) {
+            assert_eq!(round_i8(y), round_ref(y), "{y} ({:#x})", y.to_bits());
+        }
+        for _ in 0..2000 {
+            let n = 1 + rnd() as usize % 300;
+            let x: Vec<f32> = (0..n).map(|_| f32::from_bits(rnd() & 0xbfff_ffff)).filter(|v| v.is_finite()).collect();
+            assert_eq!(absmax(&x).to_bits(), absmax_ref(&x).to_bits());
+        }
+        assert_eq!(absmax(&[-0.0, 0.0]).to_bits(), 0);
+        // quantize_row against the plain loop, for lengths with every remainder
+        for n in 1..70 {
+            let x: Vec<f32> = (0..n).map(|_| (rnd() as f32 / u32::MAX as f32 - 0.5) * 7.0).collect();
+            let mut q = vec![0i8; n + 16];
+            let s = quantize_row(&x, &mut q);
+            let m = absmax_ref(&x);
+            let inv = 1.0 / (m / 127.0);
+            assert_eq!(s.to_bits(), (m / 127.0).to_bits());
+            for i in 0..n {
+                assert_eq!(q[i], round_ref(x[i] * inv), "n {n}, i {i}");
+            }
+            assert!(q[n..].iter().all(|&v| v == 0));
+        }
+    }
 }
 
 pub(crate) fn quantize_row(x: &[f32], q: &mut [i8]) -> f32 {
@@ -129,10 +204,20 @@ pub(crate) fn quantize_row(x: &[f32], q: &mut [i8]) -> f32 {
     }
     let s = m / 127.0;
     let inv = 1.0 / s;
-    for (qv, v) in q.iter_mut().zip(x) {
-        // |v·inv| <= 127 by the choice of s; round half away from zero
-        let y = v * inv;
-        *qv = round_i8(y);
+    // |v·inv| <= 127 by the choice of s; round half away from zero. Four at a time, so an
+    // in-order core overlaps one value's multiply, add and conversion with the others'.
+    let n4 = x.len() / 4 * 4;
+    for (qc, xc) in q[..n4].chunks_exact_mut(4).zip(x[..n4].chunks_exact(4)) {
+        let y = [xc[0] * inv, xc[1] * inv, xc[2] * inv, xc[3] * inv];
+        let h = y.map(|v| f32::from_bits(0x3f00_0000 | (v.to_bits() & 0x8000_0000)));
+        let r = [y[0] + h[0], y[1] + h[1], y[2] + h[2], y[3] + h[3]];
+        for j in 0..4 {
+            // SAFETY: |r| < 128.5, finite (as round_i8)
+            qc[j] = unsafe { r[j].to_int_unchecked::<i32>() } as i8;
+        }
+    }
+    for (qv, v) in q[n4..x.len()].iter_mut().zip(&x[n4..]) {
+        *qv = round_i8(v * inv);
     }
     q[x.len()..].fill(0);
     s
@@ -179,7 +264,6 @@ impl QLin {
         }
         let xq = as_i8(&xa);
         let wq = as_i8(&self.w);
-        let f = dot_i8_fn();
         assert!(y.len() >= rows * dout && b.len() >= dout);
         // the jobs' output, copied into y afterwards (see par2)
         let mut out = alloc::vec![0.0f32; rows * dout];
@@ -191,11 +275,15 @@ impl QLin {
         // the output rows split in two halves, one per job
         par2(&move |k| {
             let (o0, o1) = if k == 0 { (0, mid) } else { (mid, dout) };
+            // a weight row against every input row at once (sums per row in `acc`)
+            let mut acc = alloc::vec![0i32; rows];
             for o in o0..o1 {
-                let wr = &wq[o * dp..(o + 1) * dp];
+                // the row and the 16 bytes after it (the next row, or the buffer's spare block)
+                let wr = &wq[o * dp..(o + 1) * dp + 16];
                 let so = self.s[o];
+                dot_i8_rows(wr, dp, xq, dp, &mut acc);
                 for t in 0..rows {
-                    let v = b[o] + so * sx[t] * f(wr, &xq[t * dp..(t + 1) * dp]) as f32;
+                    let v = b[o] + so * sx[t] * acc[t] as f32;
                     let v = if act_silu { silu(v) } else { v };
                     // SAFETY: t·dout + o < rows·dout = out.len(); the halves write disjoint o
                     unsafe { *yp.get().add(t * dout + o) = v };
@@ -222,6 +310,51 @@ pub(crate) fn dot_i8_fn() -> fn(&[i8], &[i8]) -> i32 {
         unsafe { core::mem::transmute::<usize, fn(&[i8], &[i8]) -> i32>(f) }
     } else {
         dot_i8_plain
+    }
+}
+
+/// One int8 vector against many rows: `out[t] = a · b[t·stride..t·stride + a.len()]`. A
+/// device may install a faster one ([`set_dot_i8_rows`]); it is called only when `a.len()`
+/// and `stride` are multiples of 16, `a` and `b` are 16-aligned, `out` is not empty, and 16
+/// bytes are readable after `a` and after the last row.
+pub type DotRows = fn(&[i8], &[i8], usize, &mut [i32]);
+
+static DOT_I8_ROWS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+pub fn set_dot_i8_rows(f: DotRows) {
+    DOT_I8_ROWS.store(f as usize, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// Back to one [`set_dot_i8`] product per row.
+pub fn clear_dot_i8_rows() {
+    DOT_I8_ROWS.store(0, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// `out[t] = a · b[t·stride..]` (see [`DotRows`]); the same sums whichever way they are made.
+/// `a` must have 16 readable bytes after its `a.len()` for the fast path: pass a slice that
+/// includes them (`a_ext`), with `n` the vector's length.
+pub(crate) fn dot_i8_rows(a_ext: &[i8], n: usize, b: &[i8], stride: usize, out: &mut [i32]) {
+    let rows = out.len();
+    if rows == 0 {
+        return;
+    }
+    let f = DOT_I8_ROWS.load(core::sync::atomic::Ordering::Relaxed);
+    let fast = f != 0
+        && n > 0
+        && n % 16 == 0
+        && stride % 16 == 0
+        && a_ext.len() >= n + 16
+        && b.len() >= (rows - 1) * stride + n + 16
+        && (a_ext.as_ptr() as usize | b.as_ptr() as usize) % 16 == 0;
+    if fast {
+        // SAFETY: only set_dot_i8_rows stores here, from a DotRows
+        let f: DotRows = unsafe { core::mem::transmute(f) };
+        f(&a_ext[..n], b, stride, out);
+    } else {
+        let d = dot_i8_fn();
+        for (t, o) in out.iter_mut().enumerate() {
+            *o = d(&a_ext[..n], &b[t * stride..t * stride + n]);
+        }
     }
 }
 

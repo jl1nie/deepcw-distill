@@ -96,9 +96,27 @@ impl Steer {
         let w_out = 2.0 * PI * OUT_PITCH / FS as f64;
         let r_out = (cos(w_out) as f32, sin(w_out) as f32);
         let (mut or, mut oi) = self.p_out;
-        for i in 0..x.len() {
-            let yr = ops::dot(&self.re[i..i + taps], &self.hr);
-            let yi = ops::dot(&self.im[i..i + taps], &self.hr);
+        // the filter's output samples split between the two cores (each its own sums, so the
+        // same numbers as one core); into buffers made here (see ops::par2)
+        let n = x.len();
+        let (mut fr, mut fi) = (vec![0.0f32; n], vec![0.0f32; n]);
+        {
+            let (pr, pi) = (ops::Shared(fr.as_mut_ptr()), ops::Shared(fi.as_mut_ptr()));
+            let (re, im, hr) = (&self.re, &self.im, &self.hr);
+            let half = n / 2;
+            ops::par2(&move |k| {
+                let (i0, i1) = if k == 0 { (0, half) } else { (half, n) };
+                for i in i0..i1 {
+                    // SAFETY: i < n = fr.len() = fi.len(); the jobs take disjoint i
+                    unsafe {
+                        *pr.get().add(i) = ops::dot(&re[i..i + taps], hr);
+                        *pi.get().add(i) = ops::dot(&im[i..i + taps], hr);
+                    }
+                }
+            });
+        }
+        for i in 0..n {
+            let (yr, yi) = (fr[i], fi[i]);
             let (a, b) = (or * r_out.0 - oi * r_out.1, or * r_out.1 + oi * r_out.0);
             or = a;
             oi = b;
@@ -302,20 +320,33 @@ impl<'a> Single<'a> {
         for (k, s) in seg.iter_mut().enumerate() {
             *s = x[k] * self.win[k];
         }
-        let mut p = if self.segs.len() == 3 * FS / 2 / SEG { self.segs.pop_front().unwrap() } else { vec![0.0; nk] };
-        for (j, pj) in p.iter_mut().enumerate() {
-            let k = kb + j;
-            let (mut a, mut b) = (0.0f32, 0.0f32);
-            let mut idx = 0usize;
-            for &s in seg.iter() {
-                a += s * self.cs[idx];
-                b += s * self.sn[idx];
-                idx += k;
-                if idx >= SEG {
-                    idx -= SEG;
+        if self.segs.len() == 3 * FS / 2 / SEG {
+            self.segs.pop_front();
+        }
+        // the bins split between the two cores, into a buffer made here (see ops::par2)
+        let mut p = vec![0.0f32; nk];
+        {
+            let pp = ops::Shared(p.as_mut_ptr());
+            let (seg, cs, sn) = (&seg, &self.cs, &self.sn);
+            let half = nk / 2;
+            ops::par2(&move |q| {
+                let (j0, j1) = if q == 0 { (0, half) } else { (half, nk) };
+                for j in j0..j1 {
+                    let k = kb + j;
+                    let (mut a, mut b) = (0.0f32, 0.0f32);
+                    let mut idx = 0usize;
+                    for &s in seg.iter() {
+                        a += s * cs[idx];
+                        b += s * sn[idx];
+                        idx += k;
+                        if idx >= SEG {
+                            idx -= SEG;
+                        }
+                    }
+                    // SAFETY: j < nk = p.len(); the jobs take disjoint j
+                    unsafe { *pp.get().add(j) = a * a + b * b };
                 }
-            }
-            *pj = a * a + b * b;
+            });
         }
         self.segs.push_back(p);
         crate::prof::add(crate::prof::Part::Lock, t0);

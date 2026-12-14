@@ -22,6 +22,7 @@ use esp_idf_svc::sys;
 
 mod audio;
 mod board;
+mod diag;
 mod display;
 mod radio;
 mod settings;
@@ -33,6 +34,9 @@ const SPEAKER: bool = false;
 /// At boot, run the model over the same input several times, on two cores and on one, and log
 /// whether every run gave the same numbers (instead of the demo).
 const CHECK_DETERMINISM: bool = false;
+fn check_determinism_on() -> bool {
+    CHECK_DETERMINISM || exp("check")
+}
 /// Use esp-dsp's SIMD (PIE) dot products.
 const PIE: bool = true;
 /// The decode task's priority: below the screen task (5), which then runs on time.
@@ -44,6 +48,14 @@ const DECODE_STACK: usize = 48 * 1024;
 /// Start the decoder afresh, near the pitch, each time our own transmission ends (the radio
 /// reports it over CI-V): in a CQ run the answer is a new station.
 const TXRX: bool = true;
+
+/// Build-time switches (DCW_EXP, comma-separated): `demo` boots into the demo even when the
+/// IC-705 is set up; `bench` logs micro-benchmarks of the decoder's building blocks at boot;
+/// `check` runs the determinism check (`CHECK_DETERMINISM`).
+const EXP: &str = match option_env!("DCW_EXP") { Some(s) => s, None => "" };
+fn exp(name: &str) -> bool {
+    EXP.split(',').any(|e| e == name)
+}
 
 /// The receiver's CW pitch, Hz: a station within 100 Hz of it is the one tuned in.
 const PITCH: f64 = 700.0;
@@ -88,6 +100,85 @@ fn pie_dot_i8(a: &[i8], b: &[i8]) -> i32 {
         );
     }
     out
+}
+
+/// One int8 vector against many rows (`distillcw_tiny::DotRows`): `out[t] = a · b[t·stride..]`.
+/// tiny calls it only with whole 16-byte blocks, 16-aligned, and one block readable past `a`
+/// and past the last row, which the loop reads (it loads one block ahead). The inner loop is
+/// esp-dsp's (`dsps_dp_s8_aes3`): a zero-overhead loop of the multiply-add fused with the next
+/// load of one operand, then the load of the other. All rows run in one asm block, so no loop
+/// of the compiler's encloses the zero-overhead one.
+/// Builds a many-rows kernel from the asm of its inner loop over one row's blocks (`{n}` of
+/// them, from `{pa}` and `{pb}`, into ACCX; q0 and q1 already hold the first blocks).
+macro_rules! rows_kernel {
+    ($name:ident, $sect:literal, $($inner:literal),+) => {
+        #[inline(never)]
+        #[link_section = $sect]
+        fn $name(a: &[i8], b: &[i8], stride: usize, out: &mut [i32]) {
+            let n = a.len() / 16;
+            let rows = out.len();
+            debug_assert!(n > 0 && rows > 0 && a.len() % 16 == 0 && stride % 16 == 0);
+            debug_assert!(b.len() >= (rows - 1) * stride + a.len() + 16);
+            // SAFETY: the preconditions above, which distillcw_tiny::dot_i8_rows checks before
+            // the call; q0..q3, ACCX and the loop registers belong to this block
+            unsafe {
+                core::arch::asm!(
+                    "2:",
+                    "mov {pa}, {a0}",
+                    "mov {pb}, {b0}",
+                    "mov {k}, {n}",
+                    "movi {t}, 0",
+                    "wur.accx_0 {t}",
+                    "wur.accx_1 {t}",
+                    "ee.vld.128.ip q0, {pa}, 16",
+                    "ee.vld.128.ip q1, {pb}, 16",
+                    $($inner),+,
+                    "rur.accx_0 {t}",
+                    "s32i {t}, {po}, 0",
+                    "addi {po}, {po}, 4",
+                    "add {b0}, {b0}, {stride}",
+                    "addi {rows}, {rows}, -1",
+                    "bnez {rows}, 2b",
+                    a0 = in(reg) a.as_ptr(),
+                    b0 = inout(reg) b.as_ptr() => _,
+                    po = inout(reg) out.as_mut_ptr() => _,
+                    rows = inout(reg) rows => _,
+                    n = in(reg) n,
+                    stride = in(reg) stride,
+                    pa = out(reg) _,
+                    pb = out(reg) _,
+                    k = out(reg) _,
+                    t = out(reg) _,
+                );
+            }
+        }
+    };
+}
+
+// One int8 vector against many rows (distillcw_tiny::DotRows): out[t] = a · b[t·stride..].
+// tiny calls these only with whole 16-byte blocks, 16-aligned, and one block readable past
+// `a` and past the last row (the loops load one block ahead). All rows run in one asm block.
+// esp-dsp's loop (dsps_dp_s8_aes3): a zero-overhead loop of the multiply-add fused with a load
+rows_kernel!(rows_dsp, ".iram1.distillcw_rows_dsp",
+    "loopnez {k}, 1f",
+    "ee.vmulas.s8.accx.ld.ip q1, {pb}, 16, q0, q1",
+    "ee.vld.128.ip q0, {pa}, 16",
+    "1:");
+// pie_dot_i8's own branch loop (plain loads and multiply-add)
+rows_kernel!(rows_branch, ".iram1.distillcw_rows_b",
+    "1:",
+    "ee.vmulas.s8.accx q0, q1",
+    "ee.vld.128.ip q0, {pa}, 16",
+    "ee.vld.128.ip q1, {pb}, 16",
+    "addi {k}, {k}, -1",
+    "bnez {k}, 1b");
+
+/// The many-rows kernel in use: the branch loop. esp-dsp's loop is a few % faster, but its
+/// fused load + multiply-add (in esp-dsp's own int8 product, and once in rows_dsp) gave
+/// numbers that differed from run to run with both cores at work, which the branch loop
+/// never has (see check_determinism).
+fn pie_dot_i8_rows(a: &[i8], b: &[i8], stride: usize, out: &mut [i32]) {
+    rows_branch(a, b, stride, out)
 }
 
 /// The float dot product: whole blocks of 4 of 16-aligned rows (4 partial sums, as esp-dsp's),
@@ -148,12 +239,11 @@ fn set_internal_limit(limit: usize) {
 /// The second core: a worker pinned to core 1 runs `job(1)` while the caller runs `job(0)`.
 /// The hand-over is a few atomics, polled: a channel costs ~90 us a call, and a decoder
 /// step makes ~200 calls. If the worker has not taken `job(1)` by the time the caller is
-/// done with `job(0)`, the caller runs it too. An idle worker sleeps one tick at a time.
-mod core1 {
+/// done with `job(0)`, the caller runs it too. After ~50 us without work the worker sleeps on
+/// a task notification, which par2 gives, so core 1's other tasks (the network task, below
+/// the worker) run in the gaps between jobs instead of preempting a job halfway.
+pub(crate) mod core1 {
     use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::*};
-    use std::sync::OnceLock;
-    use std::thread::Thread;
-
     use esp_idf_svc::hal::cpu::Core;
     use esp_idf_svc::hal::task::thread::ThreadSpawnConfiguration;
 
@@ -167,9 +257,21 @@ mod core1 {
     static STATE: AtomicU32 = AtomicU32::new(IDLE);
     /// the job's fat pointer, in two words
     static JOB: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
-    /// the worker is parked (idle for a while); par2 unparks it
+    /// the worker is asleep (idle for a while); par2 wakes it with a task notification
     static SLEEPING: AtomicBool = AtomicBool::new(false);
-    static WORKER: OnceLock<Thread> = OnceLock::new();
+    /// the worker's FreeRTOS task, for the notification
+    static WORKER: AtomicUsize = AtomicUsize::new(0);
+    /// polls (~0.25 us each) without work before the worker sleeps: ~50 us, so a gap between
+    /// a step's jobs leaves core 1 to lower-priority tasks (the network task) instead of
+    /// spinning; waking costs a cross-core notification, and par2 runs a job the worker has
+    /// not taken in time itself
+    const SPIN: u32 = 200;
+    /// for the [cpu] log: calls the worker took, calls it never took, calls core 0 waited for
+    /// the worker to finish, and the microseconds it waited
+    pub static CALLS: AtomicU32 = AtomicU32::new(0);
+    pub static UNTAKEN: AtomicU32 = AtomicU32::new(0);
+    pub static WAITS: AtomicU32 = AtomicU32::new(0);
+    pub static WAIT_US: AtomicU32 = AtomicU32::new(0);
 
     fn load_job() -> Job {
         let w = [JOB[0].load(Acquire), JOB[1].load(Acquire)];
@@ -189,6 +291,8 @@ mod core1 {
         .expect("thread config");
         // the size given here too: std otherwise passes pthread its own default, ~4 KB
         let h = std::thread::Builder::new().stack_size(crate::WORKER_STACK).spawn(|| {
+            // SAFETY: a plain query of the calling task
+            WORKER.store(unsafe { esp_idf_svc::sys::xTaskGetCurrentTaskHandle() } as usize, SeqCst);
             let mut idle = 0u32;
             loop {
                 if STATE.load(Acquire) == POSTED && STATE.compare_exchange(POSTED, TAKEN, AcqRel, Acquire).is_ok() {
@@ -197,11 +301,13 @@ mod core1 {
                     idle = 0;
                 } else {
                     idle += 1;
-                    if idle > 200_000 {
-                        // nothing for ~50 ms (between chunks): park until par2 wakes us
+                    if idle > SPIN {
+                        // nothing for a while: sleep until par2 notifies us (a notification
+                        // given before we sleep is kept, so none is lost)
                         SLEEPING.store(true, SeqCst);
                         if STATE.load(SeqCst) != POSTED {
-                            std::thread::park_timeout(std::time::Duration::from_millis(100));
+                            // SAFETY: waits on this task's own notification (index 0), 100 ms at most
+                            unsafe { esp_idf_svc::sys::ulTaskGenericNotifyTake(0, 1, 10) };
                         }
                         SLEEPING.store(false, SeqCst);
                         idle = 0;
@@ -216,7 +322,10 @@ mod core1 {
             }
         })
         .expect("core-1 worker");
-        WORKER.set(h.thread().clone()).ok();
+        drop(h);
+        while WORKER.load(SeqCst) == 0 {
+            std::thread::yield_now();
+        }
         ThreadSpawnConfiguration::default().set().expect("thread config");
     }
 
@@ -228,21 +337,87 @@ mod core1 {
         JOB[1].store(w[1], Release);
         STATE.store(POSTED, SeqCst);
         if SLEEPING.load(SeqCst) {
-            if let Some(w) = WORKER.get() {
-                w.unpark();
-            }
+            // SAFETY: the worker's task handle, set once at start; gives notification 0
+            unsafe {
+                esp_idf_svc::sys::xTaskGenericNotify(WORKER.load(Relaxed) as esp_idf_svc::sys::TaskHandle_t, 0, 0, esp_idf_svc::sys::eNotifyAction_eIncrement, core::ptr::null_mut())
+            };
         }
         job(0);
         if STATE.compare_exchange(POSTED, IDLE, AcqRel, Acquire).is_ok() {
             // the worker never took it
+            UNTAKEN.fetch_add(1, Relaxed);
             job(1);
             return;
         }
+        let t0 = if STATE.load(Acquire) != DONE { distillcw_tiny::prof::now() } else { 0 };
         while STATE.load(Acquire) != DONE {
             core::hint::spin_loop();
         }
+        if t0 != 0 {
+            WAIT_US.fetch_add((distillcw_tiny::prof::now() - t0) as u32, Relaxed);
+            WAITS.fetch_add(1, Relaxed);
+        }
+        CALLS.fetch_add(1, Relaxed);
         STATE.store(IDLE, Release);
     }
+}
+
+/// Micro-benchmarks of the decoder's building blocks (DCW_EXP=bench), on core 0.
+fn bench() {
+    use std::hint::black_box;
+    #[repr(align(16))]
+    struct A([i8; 256]);
+    let (a, b) = (A([3; 256]), A([-2; 256]));
+    let cyc = |us: f64, n: usize| us * 240.0 / n as f64;
+    for len in [32usize, 128, 240] {
+        let n = 100_000;
+        let t = Instant::now();
+        let mut acc = 0i32;
+        for _ in 0..n {
+            acc = acc.wrapping_add(pie_dot_i8(black_box(&a.0[..len]), black_box(&b.0[..len])));
+        }
+        let us = t.elapsed().as_micros() as f64;
+        log::info!("[bench] pie_dot_i8 len {len}: {:.0} cycles a call ({acc})", cyc(us, n));
+    }
+    let x: Vec<f32> = (0..240).map(|i| (i as f32 * 0.37).sin()).collect();
+    let mut q = A([0; 256]);
+    let n = 20_000;
+    let t = Instant::now();
+    for _ in 0..n {
+        black_box(distillcw_tiny::bench_quantize(black_box(&x), &mut q.0[..240]));
+    }
+    log::info!("[bench] quantize 240 floats: {:.0} cycles", cyc(t.elapsed().as_micros() as f64, n));
+    let n = 100_000;
+    let t = Instant::now();
+    let mut s = 0.0f32;
+    for i in 0..n {
+        s += distillcw_tiny::bench_exp(black_box(-((i % 50) as f32) * 0.1));
+    }
+    log::info!("[bench] exp: {:.0} cycles ({s})", cyc(t.elapsed().as_micros() as f64, n));
+    let n = 20_000;
+    let t = Instant::now();
+    for _ in 0..n {
+        core1::par2(&|_k| {});
+    }
+    log::info!("[bench] par2, empty jobs: {:.0} cycles", cyc(t.elapsed().as_micros() as f64, n));
+    // a linear layer as the model's: 16 rows, 120 -> 240, weights in PSRAM then internal
+    for (label, limit) in [("PSRAM", 0usize), ("internal", 1 << 20)] {
+        set_internal_limit(limit);
+        let w: Vec<f32> = (0..120 * 240).map(|i| ((i * 7919) % 255) as f32 / 255.0 - 0.5).collect();
+        let lin = distillcw_tiny::QLin::new(&w, 120, 240);
+        set_internal_limit(64 * 1024);
+        let xin: Vec<f32> = (0..16 * 120).map(|i| (i as f32 * 0.11).cos()).collect();
+        let bias = vec![0.0f32; 240];
+        let mut y = vec![0.0f32; 16 * 240];
+        let n = 300;
+        let t = Instant::now();
+        for _ in 0..n {
+            lin.run(&bias, black_box(&xin), 16, 120, 240, &mut y, false);
+        }
+        let us = t.elapsed().as_micros() as f64 / n as f64;
+        log::info!("[bench] linear 16x120->240, weights in {label}: {us:.0} us a call ({:.2} MAC a cycle)", 16.0 * 120.0 * 240.0 / (us * 240.0));
+    }
+    set_internal_limit(0);
 }
 
 fn heap(label: &str) {
@@ -361,7 +536,7 @@ fn decode_task(model: &Model, rx: Receiver<Msg>, shared: &Mutex<Shared>) {
 /// from the first. Every run should give the same numbers, and two cores the same as one.
 fn check_determinism(model: &Model) {
     use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
-    const RUNS: usize = 6;
+    const RUNS: usize = 12;
     let c = model.cfg;
     let mut seed = 0x1234_5678u32;
     set_internal_limit(0);
@@ -408,14 +583,21 @@ fn check_determinism(model: &Model) {
             .spawn_scoped(sc, move || {
                 let mut first = None;
                 type Dot = fn(&[i8], &[i8]) -> i32;
-                let cases: [(&str, distillcw_tiny::Par2, Dot); 3] = [
-                    ("two cores", core1::par2, pie_dot_i8),
-                    ("two cores, esp-dsp's int8 product", core1::par2, dsp_dot_i8),
-                    ("one core", here, pie_dot_i8),
+                type Rows = Option<distillcw_tiny::DotRows>;
+                let cases: [(&str, distillcw_tiny::Par2, Dot, Rows); 5] = [
+                    ("one core, a call per row (reference)", here, pie_dot_i8, None),
+                    ("two cores, a call per row", core1::par2, pie_dot_i8, None),
+                    ("two cores, rows: branch loop (in use)", core1::par2, pie_dot_i8, Some(rows_branch)),
+                    ("two cores, rows: esp-dsp's loop", core1::par2, pie_dot_i8, Some(rows_dsp)),
+                    ("two cores, esp-dsp's int8 product per row", core1::par2, dsp_dot_i8, None),
                 ];
-                for (name, par, dot) in cases {
+                for (name, par, dot, rows) in cases {
                     distillcw_tiny::set_par2(par);
                     distillcw_tiny::set_dot_i8(dot);
+                    match rows {
+                        Some(f) => distillcw_tiny::set_dot_i8_rows(f),
+                        None => distillcw_tiny::clear_dot_i8_rows(),
+                    }
                     let r = run();
                     let t = Instant::now();
                     let differ = (0..RUNS).filter(|_| run() != r).count();
@@ -432,6 +614,7 @@ fn check_determinism(model: &Model) {
                 }
                 distillcw_tiny::set_par2(core1::par2);
                 distillcw_tiny::set_dot_i8(pie_dot_i8);
+                distillcw_tiny::set_dot_i8_rows(pie_dot_i8_rows);
                 STOP.store(true, SeqCst);
             })
             .expect("check task");
@@ -459,7 +642,13 @@ fn main() {
     core1::start();
     distillcw_tiny::set_par2(core1::par2);
     distillcw_tiny::set_dot_i8(if PIE { pie_dot_i8 } else { distillcw_tiny::dot_i8_plain });
+    if PIE {
+        distillcw_tiny::set_dot_i8_rows(pie_dot_i8_rows);
+    }
     // the float32 weights stay in flash (norms, depthwise convs); the int8 copies go to PSRAM
+    if exp("bench") {
+        bench();
+    }
     let blob = Blob::parse(&BLOB.0).expect("model blob");
     // weights and decoder state to PSRAM; later, working buffers up to 64 KB to internal RAM
     set_internal_limit(0);
@@ -480,7 +669,7 @@ fn main() {
         t0.elapsed().as_millis()
     );
     heap("model");
-    if CHECK_DETERMINISM {
+    if check_determinism_on() {
         check_determinism(&model);
     }
 
@@ -542,12 +731,14 @@ fn main() {
 
         let mut ui = Ui { screen, tp, i2c, tx: &tx, shared };
         if source == Source::Radio {
-            // the network task: above the decoder and the screen (it only moves packets), on
-            // core 0 (core 1 is the decoder's second core, which spins while it works)
+            // the network task on core 1, below the decoder's worker there (10): it never
+            // stops a job halfway (core 0 would wait for it), and runs whenever the worker
+            // sleeps (it does after ~50 us without work). Core 0 is left to the decoder and the
+            // screen. Its packets and resampling take under 10% of a core, in short bursts.
             let (btx, brx) = sync_channel::<Vec<f32>>(64);
             let w = wifi::new(p.modem, sysloop, nvs).expect("wifi");
             let status = &status;
-            ThreadSpawnConfiguration { name: Some(c"radio"), stack_size: 16 * 1024, priority: 6, pin_to_core: Some(Core::Core0), ..Default::default() }
+            ThreadSpawnConfiguration { name: Some(c"radio"), stack_size: 16 * 1024, priority: 9, pin_to_core: Some(Core::Core1), ..Default::default() }
                 .set()
                 .expect("thread config");
             std::thread::Builder::new().stack_size(16 * 1024).spawn_scoped(sc, move || radio::run(w, cfg, btx, status)).expect("radio task");
@@ -571,7 +762,7 @@ enum Source {
 /// The boot menu: a tap on a line chooses; with no tap in 5 s, the IC-705 if it is set up,
 /// else the demo.
 fn menu(screen: &mut display::Screen, tp: &mut Option<touch::Touch>, i2c: &mut I2cDriver<'static>, configured: bool) -> Source {
-    let default = if configured { Source::Radio } else { Source::Demo };
+    let default = if configured && !exp("demo") { Source::Radio } else { Source::Demo };
     // three wide bands: the top of the screen down to the first gap, the middle, the bottom
     screen.lines(&[
         if configured { "> IC-705 over Wi-Fi" } else { "  IC-705 (needs Setup)" },
@@ -655,17 +846,17 @@ impl Ui<'_> {
     fn block(&mut self, v: &mut View, blk: &[f32]) {
         self.tx.send(Msg::Audio(blk.to_vec())).ok();
         let mut cols: Vec<[f32; 65]> = Vec::new();
-        // the waterfall: the input's own spectrogram, scaled by a running 90 % level
+        // the waterfall: the input's own spectrogram, every second frame (the ones it shows;
+        // the others are not computed), scaled by a running 90 % level (its time constant as
+        // when it followed every frame at 0.97)
         let (noise, k) = (&mut v.noise, &mut v.k);
-        v.frames.push(blk, |r| {
+        v.frames.push_every(blk, 2, |r| {
             let mut s = *r;
             s.sort_by(|a, b| a.total_cmp(b));
             let q = s[58];
-            *noise = if *noise == 0.0 { q } else { 0.97 * *noise + 0.03 * q };
-            if *k % 2 == 0 {
-                let nz = noise.max(1e-9);
-                cols.push(core::array::from_fn(|i| libm_log1p(r[i] / nz) / 3.0));
-            }
+            *noise = if *noise == 0.0 { q } else { 0.9409 * *noise + 0.0591 * q };
+            let nz = noise.max(1e-9);
+            cols.push(core::array::from_fn(|i| libm_log1p(r[i] / nz) / 3.0));
             *k += 1;
         });
         let (f, pinned, last_ms, worst, cands, done) = {
@@ -704,6 +895,8 @@ impl Ui<'_> {
         let mut on_air = false;
         let mut t_line = Instant::now();
         let (mut t_text, mut logged) = (Instant::now(), 0usize);
+        let mut dg = diag::Diag::new();
+        let mut done_last = 0usize;
         loop {
             self.touch();
             // the new text to the log every 10 s
@@ -726,7 +919,16 @@ impl Ui<'_> {
                 }
             }
             match blocks.recv_timeout(std::time::Duration::from_millis(20)) {
-                Ok(b) => self.block(&mut v, &b),
+                Ok(b) => {
+                    let t = Instant::now();
+                    self.block(&mut v, &b);
+                    dg.ui_us += t.elapsed().as_micros() as u64;
+                    if v.blocks % diag::EVERY == 0 {
+                        let done = self.shared.lock().unwrap().blocks;
+                        dg.report((done - done_last) as f64 * 0.1);
+                        done_last = done;
+                    }
+                }
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
                 Err(_) => loop {
                     std::thread::sleep(std::time::Duration::from_secs(60));
@@ -774,6 +976,8 @@ impl Ui<'_> {
         let silence = vec![0.0f32; 4800];
         // the demo clips put the wanted station at 700 Hz
         self.tx.send(Msg::Pitch(PITCH)).ok();
+        let mut dg = diag::Diag::new();
+        let mut fed = 0usize;
         loop {
         for (name, audio) in clips.iter() {
             self.tx.send(Msg::Start).ok();
@@ -800,7 +1004,15 @@ impl Ui<'_> {
                         None => break,
                     }
                 }
+                let t = Instant::now();
                 self.block(&mut v, blk);
+                dg.ui_us += t.elapsed().as_micros() as u64;
+                fed += 1;
+                if fed % diag::EVERY == 0 {
+                    // fed in real time: 20 s of audio (the decoder may lag a little)
+                    dg.report(diag::EVERY as f64 * 0.1);
+                    log::info!("[demo] behind {:.1} s", v.behind);
+                }
             }
             // let the decoder catch up, then show the rest
             self.tx.send(Msg::Finish).ok();
