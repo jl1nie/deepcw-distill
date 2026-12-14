@@ -41,6 +41,12 @@ pub fn set_par2(f: Par2) {
 }
 
 /// Run `job(0)` and `job(1)`, at once if a [`set_par2`] runner is installed.
+///
+/// The jobs write only into buffers allocated in the same call, never into ones handed in or
+/// kept between steps (the model's state), which on the CoreS3 can sit in PSRAM. This rule
+/// dates from the hunt for wrong numbers with both cores at work there; the cause turned out
+/// to be esp-dsp's int8 product (cores3/src/main.rs), but with its outputs in internal RAM it
+/// went wrong less, and the rule costs little, so it stays.
 pub fn par2(job: &(dyn Fn(usize) + Sync)) {
     let f = PAR2.load(core::sync::atomic::Ordering::Relaxed);
     if f != 0 {
@@ -175,7 +181,9 @@ impl QLin {
         let wq = as_i8(&self.w);
         let f = dot_i8_fn();
         assert!(y.len() >= rows * dout && b.len() >= dout);
-        let yp = Shared(y.as_mut_ptr());
+        // the jobs' output, copied into y afterwards (see par2)
+        let mut out = alloc::vec![0.0f32; rows * dout];
+        let yp = Shared(out.as_mut_ptr());
         let sx = &sx;
         let mid = dout / 2;
         crate::prof::add(crate::prof::Part::LinQuant, tq);
@@ -189,11 +197,12 @@ impl QLin {
                 for t in 0..rows {
                     let v = b[o] + so * sx[t] * f(wr, &xq[t * dp..(t + 1) * dp]) as f32;
                     let v = if act_silu { silu(v) } else { v };
-                    // SAFETY: t·dout + o < rows·dout <= y.len(); the halves write disjoint o
+                    // SAFETY: t·dout + o < rows·dout = out.len(); the halves write disjoint o
                     unsafe { *yp.get().add(t * dout + o) = v };
                 }
             }
         });
+        y[..rows * dout].copy_from_slice(&out);
         crate::prof::add(crate::prof::Part::LinDot, td);
     }
 }

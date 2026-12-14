@@ -1,0 +1,10 @@
+[package]
+name = "distillcw-icom"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "A receive-only client of Icom's network remote (IC-705 over LAN / WLAN): login, the RX audio stream, CI-V reads of frequency and mode."
+
+[dependencies]

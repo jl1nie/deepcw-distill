@@ -16,9 +16,11 @@ extern crate alloc;
 
 pub mod blob;
 pub mod decoder;
+pub mod front;
 pub mod model;
 mod ops;
 pub mod prof;
+pub mod resample;
 pub mod spec;
 pub mod testsig;
 

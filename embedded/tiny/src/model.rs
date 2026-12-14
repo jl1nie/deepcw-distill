@@ -523,8 +523,8 @@ impl<'a> Model<'a> {
         let mut out = vec![0.0f32; rows * d];
         let kp0 = *kpos;
         let outp = Shared(out.as_mut_ptr());
-        let (kcp, vcp) = (Shared(kc.as_mut_ptr()), Shared(vc.as_mut_ptr()));
         assert!(kc.len() >= nh * l * dh && vc.len() >= nh * l * dh);
+        let (kca, vca) = (&kc[..], &vc[..]);
         let rope = |src: &[f32], pos_idx: usize, dst: &mut [f32]| {
             let cs = &self.rope_cos[pos_idx * half..(pos_idx + 1) * half];
             let sn = &self.rope_sin[pos_idx * half..(pos_idx + 1) * half];
@@ -538,10 +538,10 @@ impl<'a> Model<'a> {
             }
         };
         let head = |hh: usize| {
-            // SAFETY: head hh reads and writes only its own [hh·L·dh, (hh+1)·L·dh) of the
-            // caches and its own columns of out
-            let kh = unsafe { core::slice::from_raw_parts_mut(kcp.get().add(hh * l * dh), l * dh) };
-            let vh = unsafe { core::slice::from_raw_parts_mut(vcp.get().add(hh * l * dh), l * dh) };
+            // head hh reads its own [hh·L·dh, (hh+1)·L·dh) of the caches (updated after the
+            // jobs: see par2) and writes its own columns of out
+            let kh = &kca[hh * l * dh..(hh + 1) * l * dh];
+            let vh = &vca[hh * l * dh..(hh + 1) * l * dh];
             let tg = prof::now();
             let mut kb = vec![A16([0.0; 4]); nk * dp / 4];
             let mut vb = vec![A16([0.0; 4]); dh * nkp / 4];
@@ -611,18 +611,6 @@ impl<'a> Model<'a> {
             }
             prof::add(Part::AttScore, prof::now() - t_sc);
             prof::add(Part::AttSum, prof::now() - t_sum);
-            if update {
-                // cache <- last L of (cache, first new block), unrotated: the new rows take
-                // the slots of the oldest
-                let blk = kv_new[0];
-                for t in 0..rows {
-                    let s = (kp0 + t) % l;
-                    let kof = t * 3 * d + d + hh * dh;
-                    let vof = t * 3 * d + 2 * d + hh * dh;
-                    kh[s * dh..(s + 1) * dh].copy_from_slice(&blk[kof..kof + dh]);
-                    vh[s * dh..(s + 1) * dh].copy_from_slice(&blk[vof..vof + dh]);
-                }
-            }
         };
         // the heads split between the two jobs
         par2(&|k| {
@@ -631,6 +619,18 @@ impl<'a> Model<'a> {
             }
         });
         if update {
+            // cache <- last L of (cache, first new block), unrotated: the new rows take the
+            // slots of the oldest
+            let blk = kv_new[0];
+            for hh in 0..nh {
+                for t in 0..rows {
+                    let s = (kp0 + t) % l;
+                    let kof = t * 3 * d + d + hh * dh;
+                    let vof = t * 3 * d + 2 * d + hh * dh;
+                    kc[(hh * l + s) * dh..(hh * l + s + 1) * dh].copy_from_slice(&blk[kof..kof + dh]);
+                    vc[(hh * l + s) * dh..(hh * l + s + 1) * dh].copy_from_slice(&blk[vof..vof + dh]);
+                }
+            }
             *kpos = (*kpos + rows) % l;
         }
         prof::add(Part::Attend, t0);
@@ -689,29 +689,36 @@ impl<'a> Model<'a> {
         let mut out = vec![0.0f32; rows * d];
         let kp0 = *kpos;
         let outp = Shared(out.as_mut_ptr());
-        let (kp, ksp, vp, vsp) = (Shared(qc.k.as_mut_ptr()), Shared(qc.ks.as_mut_ptr()), Shared(qc.v.as_mut_ptr()), Shared(qc.vs.as_mut_ptr()));
-        assert!(qc.k.len() * 16 >= nh * l * dk && qc.v.len() * 16 >= nh * dh * l && qc.ks.len() >= nh * l && qc.vs.len() >= nh * l);
+        assert!(qc.k.len() * 16 >= nh * l * dk + 16 && qc.v.len() * 16 >= nh * dh * l + 16 && qc.ks.len() >= nh * l && qc.vs.len() >= nh * l);
+        let (kca, kcs, vca, vcs) = (as_i8(&qc.k), &qc.ks[..], as_i8(&qc.v), &qc.vs[..]);
+        // the new keys and values of every head, for the cache update after the jobs
+        let (kst, vst) = (nn * dk / 16 + 1, (dh * nn).div_ceil(16) + 1);
+        let mut knb_all = vec![A16q([0; 16]); nh * kst];
+        let mut vnb_all = vec![A16q([0; 16]); nh * vst];
+        let mut ksn_all = vec![0.0f32; nh * nn];
+        let mut vsn_all = vec![0.0f32; nh * nn];
+        let (knp, vnp, ksnp, vsnp) = (Shared(knb_all.as_mut_ptr()), Shared(vnb_all.as_mut_ptr()), Shared(ksn_all.as_mut_ptr()), Shared(vsn_all.as_mut_ptr()));
         let head = |hh: usize| {
-            // SAFETY: head hh touches only its own region of each cache
-            let (kc, ks, vc, vs) = unsafe {
+            // head hh's part of each cache, read only here (16 more bytes readable after each)
+            let (kc, ks, vc, vs) = (&kca[hh * l * dk..(hh + 1) * l * dk + 16], &kcs[hh * l..(hh + 1) * l], &vca[hh * dh * l..(hh + 1) * dh * l + 16], &vcs[hh * l..(hh + 1) * l]);
+            let tg = prof::now();
+            // the new keys (rotated) and values, int8: keys [nn][dk], values transposed [dh][nn],
+            // in this head's part of the buffers made for them (the cache is updated from them
+            // after both jobs: see par2)
+            // SAFETY: head hh's own parts
+            let (knb, vnb, ksn, vsn) = unsafe {
                 (
-                    core::slice::from_raw_parts_mut((kp.get() as *mut i8).add(hh * l * dk), l * dk + 16),
-                    core::slice::from_raw_parts_mut(ksp.get().add(hh * l), l),
-                    core::slice::from_raw_parts_mut((vp.get() as *mut i8).add(hh * dh * l), dh * l + 16),
-                    core::slice::from_raw_parts_mut(vsp.get().add(hh * l), l),
+                    core::slice::from_raw_parts_mut(knp.get().add(hh * kst), kst),
+                    core::slice::from_raw_parts_mut(vnp.get().add(hh * vst), vst),
+                    core::slice::from_raw_parts_mut(ksnp.get().add(hh * nn), nn),
+                    core::slice::from_raw_parts_mut(vsnp.get().add(hh * nn), nn),
                 )
             };
-            let tg = prof::now();
-            // the new keys (rotated) and values, int8: keys [nn][dk], values transposed [dh][nn]
-            let mut knb = vec![A16q([0; 16]); nn * dk / 16 + 1];
-            let mut vnb = vec![A16q([0; 16]); (dh * nn).div_ceil(16) + 1];
-            let mut ksn = vec![0.0f32; nn];
-            let mut vsn = vec![0.0f32; nn];
             let mut tmp = vec![0.0f32; dh];
             let mut vrow = [0i8; 64];
             {
-                let kn = as_i8_mut(&mut knb);
-                let vn = as_i8_mut(&mut vnb);
+                let kn = as_i8_mut(knb);
+                let vn = as_i8_mut(vnb);
                 for (bi, blk) in kv_new.iter().enumerate() {
                     for t in 0..rows {
                         let j = bi * rows + t;
@@ -726,8 +733,8 @@ impl<'a> Model<'a> {
                     }
                 }
             }
-            let kn = as_i8(&knb);
-            let vn = as_i8(&vnb);
+            let kn = as_i8(knb);
+            let vn = as_i8(vnb);
             prof::add(Part::AttGather, tg);
             let (mut t_sc, mut t_sum) = (0u64, 0u64);
             let mut qb = vec![A16q([0; 16]); dk / 16 + 1];
@@ -800,22 +807,31 @@ impl<'a> Model<'a> {
             }
             prof::add(Part::AttScore, prof::now() - t_sc);
             prof::add(Part::AttSum, prof::now() - t_sum);
-            // the cache: the first block's rows take the slots of the oldest
-            for t in 0..rows {
-                let s = (kp0 + t) % l;
-                kc[s * dk..(s + 1) * dk].copy_from_slice(&kn[t * dk..(t + 1) * dk]);
-                ks[s] = ksn[t];
-                for e in 0..dh {
-                    vc[e * l + s] = vn[e * nn + t];
-                }
-                vs[s] = vsn[t];
-            }
         };
         par2(&|k| {
             for hh in (k..nh).step_by(2) {
                 head(hh);
             }
         });
+        // the cache: the first block's rows take the slots of the oldest
+        for hh in 0..nh {
+            let kn = as_i8(&knb_all[hh * kst..(hh + 1) * kst]);
+            let vn = as_i8(&vnb_all[hh * vst..(hh + 1) * vst]);
+            let (kc, ks) = (&mut as_i8_mut(&mut qc.k)[hh * l * dk..(hh + 1) * l * dk], &mut qc.ks[hh * l..(hh + 1) * l]);
+            for t in 0..rows {
+                let s = (kp0 + t) % l;
+                kc[s * dk..(s + 1) * dk].copy_from_slice(&kn[t * dk..(t + 1) * dk]);
+                ks[s] = ksn_all[hh * nn + t];
+            }
+            let (vc, vs) = (&mut as_i8_mut(&mut qc.v)[hh * dh * l..(hh + 1) * dh * l], &mut qc.vs[hh * l..(hh + 1) * l]);
+            for t in 0..rows {
+                let s = (kp0 + t) % l;
+                for e in 0..dh {
+                    vc[e * l + s] = vn[e * nn + t];
+                }
+                vs[s] = vsn_all[hh * nn + t];
+            }
+        }
         *kpos = (kp0 + rows) % l;
         prof::add(Part::Attend, t0);
         out

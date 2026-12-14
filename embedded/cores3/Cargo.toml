@@ -11,10 +11,14 @@ name = "distillcw-cores3"
 harness = false
 
 [dependencies]
+distillcw-icom = { path = "../icom" }
 distillcw-tiny = { path = "../tiny" }
 esp-idf-svc = "0.52"
 esp-idf-sys = "0.37"
 log = "0.4"
+anyhow = "1"
+embedded-graphics = "0.8"
+mipidsi = "0.9"
 
 [build-dependencies]
 embuild = "0.33"

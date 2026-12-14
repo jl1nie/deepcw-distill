@@ -2,8 +2,10 @@
 
 [日本語](../ja/esp32.md)
 
-Status (December 2026): stages 0–2 done. On the CoreS3, st120la decodes the built-in clips
-with the host's text in a median 244 ms per 0.48 s chunk (section 7). Next: stage 3, the demo.
+Status (December 2026): stages 0–3 done, stage 4 under way. On the CoreS3, st120la decodes
+the built-in clips with the host's text (section 7); the demo shows the waterfall and the
+text, and a tap moves to the next station. The CoreS3 receives the IC-705 over Wi-Fi and
+decodes live CW (first runs on 7003 kHz, 2026-12-14); the USB path is not started.
 
 A stand-alone CW decoder on an M5Stack CoreS3 that copies the one station tuned on an
 IC-705 and shows the text on the CoreS3's screen. Two uses:
@@ -70,7 +72,7 @@ The front end and the decoding logic are those of DistillCW's Rust core (`distil
 the same resampler, channel filter, spectrogram, noise estimate, greedy CTC, confidence and
 reset, so the CoreS3 copies what the desktop app copies. Single mode on the desktop is the
 model for the lock: lock onto the strongest keyed signal, follow it, let go after 5 s
-without it; a touch on the waterfall pins a frequency.
+without it; a tap moves to the next station heard and holds it.
 
 ### Crates (all MIT)
 
@@ -123,7 +125,11 @@ over Wi-Fi, stored in NVS), never compiled in.
 - Top: a waterfall of the passband with the locked frequency.
 - Middle: the decoded text, large; characters below 60% confidence faint.
 - Bottom: source, frequency and mode (CI-V), SNR, time per chunk, free memory.
-- Touch: pin a frequency on the waterfall; in the demo, next clip.
+- Touch: a tap anywhere moves to the next station heard in the last 4 s, up in frequency
+  (round to the lowest after the highest), and holds it. A strip right of the waterfall marks
+  those stations (yellow; the locked one red). The waterfall shows 400-1200 Hz, the band the
+  stations are looked for in.
+  With only one station heard, a tap changes nothing.
 
 ## 6. Stages
 
@@ -170,5 +176,38 @@ over Wi-Fi, stored in NVS), never compiled in.
   `tiny/tests/int8.rs` (`DISTILLCW_TINY_SWEEP=1`) checks int8 against float32 over 196
   synthetic clips: no added errors from +30 to 0 dB, the same error rates at −10 and
   −12 dB.
-- Stage 4: the IC-705 client is tested on the host against a simulated radio, then against
+- Stage 3: the demo decodes in its own task (priority 2) below the screen task (5), so the
+  waterfall keeps moving while a chunk is computed. Five clips (40m +3 dB with QSB and QRM,
+  15m DX at −10 dB, +1, −10, −5 dB with a gap), three cycles: the host's text every time.
+  With the screen task preempting it, a chunk takes about 420 ms (a lock that replays the
+  buffer, up to 1.1 s). `CHECK_DETERMINISM` in `cores3/src/main.rs` runs the model over
+  fixed input six times on two cores and on one and logs whether every run gave the same
+  numbers. Two pitfalls found on the way:
+  - esp-dsp's int8 SIMD product (`dsps_dp_s8_aes3`) gave wrong products now and then once
+    another task shared core 0 with the decoder and both cores worked: 4 to 6 runs of 6
+    differed, and the text with them. The same instructions in our own code give the same
+    numbers every time; the cause in esp-dsp's copy is not known. The firmware now uses its
+    own SIMD products (int8 and float32, inline assembly in IRAM).
+  - `std::thread::spawn` ignores the stack size in esp-idf-hal's spawn configuration: the
+    core-1 worker had about 4 KB. Spawn with `std::thread::Builder::stack_size`.
+- Stage 4 (2026-12-14): `embedded/icom` (`distillcw-icom`) is the network-remote client, a
+  protocol state machine with no sockets plus a UDP driver; `cargo test -p distillcw-icom`
+  runs it against a simulated radio (login, two minutes of audio with the radio wanting our
+  pings, CI-V reads, wrong password, refused stream, a radio holding an old session or its
+  CI-V, lost packets filled with silence, and once over UDP). `examples/listen.rs` takes the
+  real radio's audio on the host (and can set frequency and mode for a test; the CoreS3 only
+  reads). The CoreS3 boots to a menu (IC-705, demo, setup); settings live in NVS, entered on
+  a page the CoreS3 serves as an access point. `tiny/src/resample.rs` ports the desktop
+  resampler (8 and 48 kHz to 3200 Hz, bit-identical). Found on the board: a sleep shorter
+  than one FreeRTOS tick (10 ms) is a busy wait on esp-idf, and the network task above the
+  decoder starved it and the screen; after a reset mid-session the IC-705 kept CI-V for the
+  old session (the client starts again after 15 s of audio without CI-V; the radio takes
+  about 90 s to let an old session go). On the air the lock wandered between stations as
+  they took turns: a station is now let go after 15 s without it (a held one never), and
+  stations stay candidates for 15 s. The footer shows how far the decoder is behind, and
+  that showed the open problem: **on the air the decoder does not keep up**. It falls behind
+  by about 0.2 s every second (80 s after 6 minutes; 5 of about 17,000 packets lost, none
+  dropped), so the text comes late and stale. With the demo clips it kept up; the network
+  and Wi-Fi tasks on core 0 are the first suspects. To fix before anything else.
+- Stage 4, first plan: the IC-705 client is tested on the host against a simulated radio, then against
   the IC-705.

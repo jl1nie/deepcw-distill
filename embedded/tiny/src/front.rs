@@ -1,0 +1,566 @@
+//! The front end of DistillCW's single mode (port of `distillcw_core::steer` and the single
+//! mode of `distillcw_core::engine`): find the station, follow it, filter it to 800 Hz.
+//!
+//! - [`Steer`]: mix the station at `f` to 0 Hz, linear-phase FIR low-pass of half-width `bw`
+//!   (a band-pass of 2 bw around it), mix up to 800 Hz. Phase-continuous, so `f` may be
+//!   retuned between blocks (AFC). The mixers rotate an f32 phasor instead of calling
+//!   cos/sin per sample (no double-precision hardware on the ESP32-S3).
+//! - [`Single`]: every 0.5 s a Welch spectrum of the last 1.5 s (10 Hz bins) finds peaks at
+//!   least `thresh_db` over the median of `lo..hi`; a peak counts once it is seen twice. With
+//!   no station, lock onto the one nearest the receiver's CW pitch when one is within
+//!   `pitch_hz` of it (the operator tuned it in), else onto the strongest; with one, follow
+//!   it (AFC) and let go after `release` s without it. A new lock catches up on the last 3 s,
+//!   after a lead of the channel's own noise (see `lock`).
+//!   [`Single::candidates`] lists the stations heard lately; [`Single::cycle`] holds the next
+//!   of them up in frequency (a tap on the waterfall), [`Single::pick`] the one nearest a
+//!   frequency, [`Single::pin`] any frequency;
+//!   [`Single::next`] lets go and keeps off that frequency for a while (a touch on the text).
+//!   A held station is still followed (AFC) but never let go of or replaced by itself.
+
+use alloc::vec;
+use alloc::collections::VecDeque;
+use alloc::vec::Vec;
+use core::f64::consts::PI;
+use libm::{cos, sin};
+
+use crate::decoder::Decoder;
+use crate::ops;
+use crate::FS;
+
+pub const OUT_PITCH: f64 = 800.0;
+
+pub struct Steer {
+    pub f: f64,
+    /// taps, reversed (y[i] = sum_k z[i+k] hr[k])
+    hr: Vec<f32>,
+    /// mixed-down input: the last taps-1 samples, then the block
+    re: Vec<f32>,
+    im: Vec<f32>,
+    /// e^{-i ph_in} and e^{i ph_out}
+    p_in: (f32, f32),
+    p_out: (f32, f32),
+}
+
+fn sinc(x: f64) -> f64 {
+    if x == 0.0 {
+        1.0
+    } else {
+        sin(PI * x) / (PI * x)
+    }
+}
+
+impl Steer {
+    pub fn new(f: f64, bw: f64) -> Self {
+        let taps = 63.max(((4.0 * FS as f64 / (2.0 * bw)) as usize) | 1);
+        let m = (taps - 1) as f64;
+        let mut h: Vec<f64> = (0..taps)
+            .map(|n| {
+                let k = n as f64 - m / 2.0;
+                let w = 0.54 - 0.46 * cos(2.0 * PI * n as f64 / m);
+                sinc(2.0 * bw / FS as f64 * k) * w
+            })
+            .collect();
+        let s: f64 = h.iter().sum();
+        h.iter_mut().for_each(|v| *v /= s);
+        Self {
+            f,
+            hr: h.iter().rev().map(|&v| v as f32).collect(),
+            re: vec![0.0; taps - 1],
+            im: vec![0.0; taps - 1],
+            p_in: (1.0, 0.0),
+            p_out: (1.0, 0.0),
+        }
+    }
+
+    /// Group delay of the filter, s.
+    pub fn delay(&self) -> f64 {
+        (self.hr.len() - 1) as f64 / 2.0 / FS as f64
+    }
+
+    /// Steer a block; appends to `out`.
+    pub fn process(&mut self, x: &[f32], out: &mut Vec<f32>) {
+        let taps = self.hr.len();
+        let w_in = 2.0 * PI * self.f / FS as f64;
+        let r_in = (cos(w_in) as f32, -sin(w_in) as f32);
+        let (mut cr, mut ci) = self.p_in;
+        for &v in x {
+            // advance first: sample i is mixed with e^{-i(ph + w(i+1))}, as the reference
+            let (a, b) = (cr * r_in.0 - ci * r_in.1, cr * r_in.1 + ci * r_in.0);
+            cr = a;
+            ci = b;
+            self.re.push(v * cr);
+            self.im.push(v * ci);
+        }
+        let g = 1.0 / libm::sqrtf(cr * cr + ci * ci);
+        self.p_in = (cr * g, ci * g);
+        let w_out = 2.0 * PI * OUT_PITCH / FS as f64;
+        let r_out = (cos(w_out) as f32, sin(w_out) as f32);
+        let (mut or, mut oi) = self.p_out;
+        for i in 0..x.len() {
+            let yr = ops::dot(&self.re[i..i + taps], &self.hr);
+            let yi = ops::dot(&self.im[i..i + taps], &self.hr);
+            let (a, b) = (or * r_out.0 - oi * r_out.1, or * r_out.1 + oi * r_out.0);
+            or = a;
+            oi = b;
+            out.push(yr * or - yi * oi);
+        }
+        let g = 1.0 / libm::sqrtf(or * or + oi * oi);
+        self.p_out = (or * g, oi * g);
+        let n = self.re.len();
+        self.re.drain(..n - (taps - 1));
+        self.im.drain(..n - (taps - 1));
+    }
+}
+
+pub struct Config {
+    pub bw: f64,
+    pub lo: f64,
+    pub hi: f64,
+    pub thresh_db: f64,
+    pub release: f64,
+    pub afc: f64,
+    /// the receiver's CW pitch (Hz), and how far from it a signal counts as tuned in
+    pub pitch: Option<f64>,
+    pub pitch_hz: f64,
+    /// how long a station stays a candidate after it was last heard, s
+    pub keep: f64,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self { bw: 50.0, lo: 400.0, hi: 1200.0, thresh_db: 6.0, release: 5.0, afc: 0.3, pitch: None, pitch_hz: 100.0, keep: 4.0 }
+    }
+}
+
+const SEG: usize = 320;
+const HIST: usize = 3 * FS;
+
+/// One station, found and followed by itself; decoded by `dec`.
+pub struct Single<'a> {
+    pub cfg: Config,
+    pub dec: Decoder<'a>,
+    /// the locked station: frequency (Hz)
+    pub f: Option<f64>,
+    pub pinned: bool,
+    steer: Steer,
+    seen: f64,
+    /// the last 3 s, a ring
+    hist: Vec<f32>,
+    n: usize,
+    next_det: f64,
+    prev_peaks: Vec<f64>,
+    win: Vec<f32>,
+    cs: Vec<f32>,
+    sn: Vec<f32>,
+    y: Vec<f32>,
+    /// power spectra (bins kb..kb+nk) of the last 320-sample segments, newest last
+    segs: VecDeque<Vec<f32>>,
+    /// the last character's time (s) and the spacings between characters within words
+    last_char: Option<f64>,
+    /// the last character put in `out` (which the caller drains)
+    last_out: u8,
+    spacings: VecDeque<f64>,
+    /// stations heard lately: (Hz, last heard, s)
+    cands: Vec<(f64, f64)>,
+    /// frequencies not to lock onto again before a time: (Hz, s)
+    avoid: Vec<(f64, f64)>,
+    /// no new lock before this time, s
+    wait: f64,
+    /// locks so far
+    pub locks: usize,
+    /// characters as they come, (ASCII, confidence), across locks: b'\n' starts each new
+    /// station (the caller drains it; the decoder's own `chars` are moved here)
+    pub out: Vec<(u8, f32)>,
+}
+
+impl<'a> Single<'a> {
+    pub fn new(dec: Decoder<'a>, cfg: Config) -> Self {
+        let win = (0..SEG).map(|k| (0.5 - 0.5 * cos(2.0 * PI * k as f64 / (SEG - 1) as f64)) as f32).collect();
+        let cs = (0..SEG).map(|k| cos(2.0 * PI * k as f64 / SEG as f64) as f32).collect();
+        let sn = (0..SEG).map(|k| sin(2.0 * PI * k as f64 / SEG as f64) as f32).collect();
+        let steer = Steer::new(0.0, cfg.bw / 2.0);
+        Self {
+            cfg,
+            dec,
+            f: None,
+            pinned: false,
+            steer,
+            seen: 0.0,
+            hist: vec![0.0; HIST],
+            n: 0,
+            next_det: 0.5,
+            prev_peaks: Vec::new(),
+            win,
+            cs,
+            sn,
+            y: Vec::new(),
+            segs: VecDeque::new(),
+            avoid: Vec::new(),
+            cands: Vec::new(),
+            wait: 0.0,
+            last_char: None,
+            last_out: b'\n',
+            spacings: VecDeque::new(),
+            locks: 0,
+            out: Vec::new(),
+        }
+    }
+
+    /// Stream time, s.
+    pub fn t(&self) -> f64 {
+        self.n as f64 / FS as f64
+    }
+
+    /// The last `n` samples (up to 3 s).
+    fn recent(&self, n: usize) -> Vec<f32> {
+        let n = n.min(self.n).min(HIST);
+        let i = self.n % HIST;
+        let mut v = Vec::with_capacity(n);
+        if n > i {
+            v.extend_from_slice(&self.hist[HIST - (n - i)..]);
+            v.extend_from_slice(&self.hist[..i]);
+        } else {
+            v.extend_from_slice(&self.hist[i - n..i]);
+        }
+        v
+    }
+
+    /// Feed audio at 3200 Hz, any block size.
+    pub fn push(&mut self, x: &[f32]) {
+        for b in x.chunks(320) {
+            self.step(b);
+        }
+    }
+
+    fn step(&mut self, x: &[f32]) {
+        for &v in x {
+            self.hist[self.n % HIST] = v;
+            self.n += 1;
+        }
+        if self.n % SEG == 0 {
+            self.segment();
+        }
+        let t = self.t();
+        if t >= self.next_det {
+            self.next_det = t + 0.5;
+            self.track(x.len());
+        }
+        if self.f.is_some() {
+            self.feed(x);
+            if !self.pinned && t - self.seen > self.cfg.release {
+                self.f = None;
+            }
+        }
+    }
+
+    fn feed(&mut self, x: &[f32]) {
+        let mut y = core::mem::take(&mut self.y);
+        y.clear();
+        let t0 = crate::prof::now();
+        self.steer.process(x, &mut y);
+        crate::prof::add(crate::prof::Part::Steer, t0);
+        self.dec.push(&y);
+        self.y = y;
+        self.drain();
+    }
+
+    /// The decoder's new characters to `out`.
+    fn drain(&mut self) {
+        let chars: Vec<_> = self.dec.chars.drain(..).collect();
+        for c in chars {
+            self.add_char(c.ch, c.prob, c.time_s());
+        }
+    }
+
+    /// The band's bins: (first computed bin, count), one either side of lo..=hi.
+    fn bins(&self) -> (usize, usize, usize, usize) {
+        let df = FS as f64 / SEG as f64;
+        let k0 = (libm::ceil(self.cfg.lo / df) as usize).max(1);
+        let k1 = ((self.cfg.hi / df) as usize).min(SEG / 2 - 1);
+        (k0, k1, k0 - 1, k1 + 2 - (k0 - 1))
+    }
+
+    /// The power spectrum of the newest 320 samples (Hann window), kept for the next 1.5 s.
+    fn segment(&mut self) {
+        let t0 = crate::prof::now();
+        let (_, _, kb, nk) = self.bins();
+        let x = self.recent(SEG);
+        let mut seg = [0.0f32; SEG];
+        for (k, s) in seg.iter_mut().enumerate() {
+            *s = x[k] * self.win[k];
+        }
+        let mut p = if self.segs.len() == 3 * FS / 2 / SEG { self.segs.pop_front().unwrap() } else { vec![0.0; nk] };
+        for (j, pj) in p.iter_mut().enumerate() {
+            let k = kb + j;
+            let (mut a, mut b) = (0.0f32, 0.0f32);
+            let mut idx = 0usize;
+            for &s in seg.iter() {
+                a += s * self.cs[idx];
+                b += s * self.sn[idx];
+                idx += k;
+                if idx >= SEG {
+                    idx -= SEG;
+                }
+            }
+            *pj = a * a + b * b;
+        }
+        self.segs.push_back(p);
+        crate::prof::add(crate::prof::Part::Lock, t0);
+    }
+
+    /// Signals in the band now: (frequency, power).
+    fn detect(&mut self) -> Vec<(f64, f64)> {
+        let t0 = crate::prof::now();
+        let m = self.segs.len();
+        if m < 2 {
+            return Vec::new();
+        }
+        let df = FS as f64 / SEG as f64;
+        let (k0, k1, kb, nk) = self.bins();
+        let mut p = vec![0.0f64; nk];
+        for sg in &self.segs {
+            for (a, &b) in p.iter_mut().zip(sg) {
+                *a += b as f64;
+            }
+        }
+        p.iter_mut().for_each(|v| *v /= m as f64);
+        let mut band: Vec<f64> = (k0..=k1).map(|k| p[k - kb]).collect();
+        band.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let nb = band.len();
+        let floor = if nb % 2 == 1 { band[nb / 2] } else { 0.5 * (band[nb / 2 - 1] + band[nb / 2]) } + 1e-20;
+        let mut peaks: Vec<(f64, f64)> = Vec::new();
+        for k in k0..=k1 {
+            let (pm, pk, pp) = (p[k - 1 - kb], p[k - kb], p[k + 1 - kb]);
+            if pk >= pm && pk > pp && 10.0 * libm::log10(pk / floor) >= self.cfg.thresh_db {
+                let (a, b, c) = (libm::log(pm + 1e-20), libm::log(pk + 1e-20), libm::log(pp + 1e-20));
+                let den = a - 2.0 * b + c;
+                let off = if den != 0.0 { 0.5 * (a - c) / den } else { 0.0 };
+                peaks.push((k as f64 * df + off * df, pk));
+            }
+        }
+        let strong = libm::pow(10.0, 1.5);
+        let peaks: Vec<(f64, f64)> = peaks
+            .iter()
+            .copied()
+            .filter(|&(fk, pk)| !peaks.iter().any(|&(fj, pj)| (fj - fk).abs() <= 60.0 && pj > pk * strong))
+            .collect();
+        let prev = core::mem::replace(&mut self.prev_peaks, peaks.iter().map(|p| p.0).collect());
+        let cur = self.f;
+        let out = peaks
+            .into_iter()
+            .filter(|&(fk, _)| cur.is_some_and(|f| (fk - f).abs() <= 20.0) || prev.iter().any(|g| (fk - g).abs() <= 15.0))
+            .collect();
+        crate::prof::add(crate::prof::Part::Lock, t0);
+        out
+    }
+
+    /// The pause after which a space goes in, s: 3.5 times the median spacing of characters
+    /// lately (the sender's speed), within 2..4 s. Word gaps themselves are the model's job;
+    /// this only keeps text from running on after a pause.
+    pub fn gap_s(&self) -> f64 {
+        if self.spacings.len() < 4 {
+            return 2.0;
+        }
+        let mut v: Vec<f64> = self.spacings.iter().copied().collect();
+        v.sort_by(|a, b| a.total_cmp(b));
+        (3.5 * v[v.len() / 2]).clamp(2.0, 4.0)
+    }
+
+    /// A character to `out`, with a space before it when the sender paused for longer than a
+    /// word gap and the model gave none (the model sometimes runs words together).
+    fn add_char(&mut self, ch: u8, prob: f32, t: f64) {
+        if ch == b' ' {
+            self.last_char = None;
+            if self.last_out != b' ' && self.last_out != b'\n' {
+                self.out.push((b' ', prob));
+                self.last_out = b' ';
+            }
+            return;
+        }
+        if let Some(prev) = self.last_char {
+            let dt = t - prev;
+            if dt > self.gap_s() {
+                if self.last_out != b' ' && self.last_out != b'\n' {
+                    self.out.push((b' ', 1.0));
+                }
+            } else {
+                self.spacings.push_back(dt);
+                if self.spacings.len() > 16 {
+                    self.spacings.pop_front();
+                }
+            }
+        }
+        self.last_char = Some(t);
+        self.last_out = ch;
+        self.out.push((ch, prob));
+    }
+
+    /// Follow the station we have, or lock onto the strongest. `cur` samples of the newest
+    /// block are not fed yet (step feeds them).
+    fn track(&mut self, cur: usize) {
+        let t = self.t();
+        let peaks = self.detect();
+        // candidates: a peak within 20 Hz of one updates it (AFC-like); kept 4 s after last heard
+        for &(fk, _) in &peaks {
+            match self.cands.iter_mut().find(|c| (c.0 - fk).abs() <= 20.0) {
+                Some(c) => *c = (fk, t),
+                None => self.cands.push((fk, t)),
+            }
+        }
+        let keep = self.cfg.keep;
+        self.cands.retain(|c| t - c.1 <= keep);
+        // a station at the pitch takes over from one off it (the operator tuned it in)
+        let tuned = |s: &Self, peaks: &[(f64, f64)]| -> Option<f64> {
+            let pt = s.cfg.pitch?;
+            peaks
+                .iter()
+                .filter(|p| (p.0 - pt).abs() <= s.cfg.pitch_hz && !s.avoid.iter().any(|a| (a.0 - p.0).abs() <= 30.0))
+                .min_by(|a, b| (a.0 - pt).abs().total_cmp(&(b.0 - pt).abs()))
+                .map(|p| p.0)
+        };
+        if let (Some(f), false, Some(pt)) = (self.f, self.pinned, self.cfg.pitch) {
+            if (f - pt).abs() > self.cfg.pitch_hz && t >= self.wait {
+                if let Some(g) = tuned(self, &peaks) {
+                    self.lock(g, false, cur);
+                    return;
+                }
+            }
+        }
+        if let Some(f) = self.f {
+            let near = peaks.iter().map(|p| p.0).min_by(|a, b| (a - f).abs().total_cmp(&(b - f).abs()));
+            if let Some(g) = near.filter(|g| (g - f).abs() <= 20.0) {
+                self.seen = t;
+                let nf = f + self.cfg.afc * (g - f);
+                self.f = Some(nf);
+                self.steer.f = nf;
+            }
+            return;
+        }
+        if t < self.wait {
+            return;
+        }
+        self.avoid.retain(|a| a.1 > t);
+        let peaks: Vec<(f64, f64)> = peaks.into_iter().filter(|p| !self.avoid.iter().any(|a| (a.0 - p.0).abs() <= 30.0)).collect();
+        if let Some(f) = tuned(self, &peaks).or_else(|| peaks.iter().max_by(|a, b| a.1.total_cmp(&b.1)).map(|p| p.0)) {
+            self.lock(f, false, cur);
+        }
+    }
+
+    /// Lock onto f (Hz), from now on (pinned: it stays until replaced); catches up on the
+    /// last 3 s except the `cur` newest samples.
+    fn lock(&mut self, f: f64, pinned: bool, cur: usize) {
+        self.f = Some(f);
+        self.pinned = pinned;
+        self.seen = self.t();
+        if self.locks > 0 {
+            self.out.push((b'\n', 1.0));
+            self.last_out = b'\n';
+        }
+        self.locks += 1;
+        self.last_char = None;
+        self.steer = Steer::new(f, self.cfg.bw / 2.0);
+        self.dec.restart();
+        let mut h = self.recent(HIST);
+        h.truncate(h.len().saturating_sub(cur));
+        // The model was only ever taught clips that open with noise; started in the middle of
+        // a transmission it can stay silent for good (its resets replay from the middle
+        // again). So 0.5 s of white noise at the channel's own noise level goes in first.
+        // On the 40m clip, a lock onto the 880 Hz station at 3.5-6.5 s read nothing at 8
+        // start times of 8 without a lead and all 8 with one. (A lead of silence works too
+        // but drags the noise estimate down and costs elsewhere; the quietest 0.5 s of the
+        // catch-up still holds keying when the station sends without a pause.)
+        let t0 = crate::prof::now();
+        let mut y = Vec::with_capacity(h.len());
+        for b in h.chunks(320) {
+            self.steer.process(b, &mut y);
+        }
+        crate::prof::add(crate::prof::Part::Steer, t0);
+        if y.len() >= FS {
+            // the noise: the 25th percentile of 10 ms powers (the gaps between elements)
+            let mut e: Vec<f32> = y.chunks(32).map(|c| c.iter().map(|v| v * v).sum::<f32>() / c.len() as f32).collect();
+            e.sort_by(|a, b| a.total_cmp(b));
+            let target = e[e.len() / 4];
+            let mut st = Steer::new(self.steer.f, self.cfg.bw / 2.0);
+            let mut rng = 0x2545_F491_4F6C_DD1Du64;
+            let mut gauss = || {
+                // sum of 12 uniforms - 6: close enough to a normal deviate
+                let mut s = -6.0f32;
+                for _ in 0..12 {
+                    rng ^= rng << 13;
+                    rng ^= rng >> 7;
+                    rng ^= rng << 17;
+                    s += (rng >> 40) as f32 / (1u64 << 24) as f32;
+                }
+                s
+            };
+            let n: Vec<f32> = (0..FS).map(|_| gauss()).collect();
+            let mut lead = Vec::with_capacity(FS);
+            for b in n.chunks(320) {
+                st.process(b, &mut lead);
+            }
+            // the second half: the filter has settled
+            let lead = &lead[FS / 2..];
+            let p = lead.iter().map(|v| v * v).sum::<f32>() / lead.len() as f32;
+            let g = libm::sqrtf(target / p.max(1e-20));
+            let lead: Vec<f32> = lead.iter().map(|v| v * g).collect();
+            for b in lead.chunks(320) {
+                self.dec.push(b);
+            }
+        }
+        for b in y.chunks(320) {
+            self.dec.push(b);
+        }
+        self.drain();
+    }
+
+    /// Pin a frequency; it stays until replaced.
+    pub fn pin(&mut self, f: f64) {
+        self.lock(f, true, 0);
+    }
+
+    /// The stations heard in the last few seconds, Hz.
+    pub fn candidates(&self) -> Vec<f64> {
+        self.cands.iter().map(|c| c.0).collect()
+    }
+
+    /// Hold the next station heard lately above the one locked (by frequency, wrapping
+    /// round to the lowest; with none locked, the lowest); returns its frequency, or None
+    /// with no other station heard.
+    pub fn cycle(&mut self) -> Option<f64> {
+        let mut c: Vec<f64> = self.candidates();
+        c.sort_by(|a, b| a.total_cmp(b));
+        let g = match self.f {
+            Some(cur) => {
+                let others: Vec<f64> = c.iter().copied().filter(|g| (g - cur).abs() > 20.0).collect();
+                *others.iter().find(|&&g| g > cur).or(others.first())?
+            }
+            None => *c.first()?,
+        };
+        self.lock(g, true, 0);
+        Some(g)
+    }
+
+    /// Hold the station heard lately nearest `f` (a touch on the waterfall), if one is within
+    /// `tol` Hz; returns its frequency. The station already locked is only made to stay.
+    pub fn pick(&mut self, f: f64, tol: f64) -> Option<f64> {
+        let g = self.cands.iter().map(|c| c.0).filter(|g| (g - f).abs() <= tol).min_by(|a, b| (a - f).abs().total_cmp(&(b - f).abs()))?;
+        match self.f {
+            Some(cur) if (cur - g).abs() <= 20.0 => self.pinned = true,
+            _ => self.lock(g, true, 0),
+        }
+        Some(g)
+    }
+
+    /// Let go of the station and keep off its frequency for `avoid_s`; lock onto the next one,
+    /// but not before `wait_s` (the detector's 1.5 s look then holds only what came after).
+    pub fn next(&mut self, avoid_s: f64, wait_s: f64) {
+        let t = self.t();
+        if let Some(f) = self.f {
+            self.avoid.push((f, t + avoid_s));
+        }
+        self.wait = t + wait_s;
+        self.f = None;
+        self.pinned = false;
+        self.prev_peaks.clear();
+    }
+}

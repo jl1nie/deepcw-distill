@@ -36,13 +36,17 @@ pub enum Part {
     Noise,
     /// greedy CTC and the rest of a decoder step outside the model
     Emit,
+    /// the channel filter (front end)
+    Steer,
+    /// finding and following the station (front end)
+    Lock,
 }
 
-pub const NAMES: [&str; 15] = ["spectrogram", "front-end patches", "linear layers", "attention", "GLU + depthwise", "layer norms", "model step", "  attention: gather (both cores)", "  attention: scores (both cores)", "  attention: sums (both cores)", "  linear: inputs to int8", "  linear: dot products", "feed-forward SiLU", "noise estimate + log1p", "CTC emit"];
+pub const NAMES: [&str; 17] = ["spectrogram", "front-end patches", "linear layers", "attention", "GLU + depthwise", "layer norms", "model step", "  attention: gather (both cores)", "  attention: scores (both cores)", "  attention: sums (both cores)", "  linear: inputs to int8", "  linear: dot products", "feed-forward SiLU", "noise estimate + log1p", "CTC emit", "channel filter", "lock"];
 
 static CLOCK: AtomicUsize = AtomicUsize::new(0);
 // microseconds, wrapping after 71 minutes: take() them often
-static TOTAL: [AtomicU32; 15] = [const { AtomicU32::new(0) }; 15];
+static TOTAL: [AtomicU32; 17] = [const { AtomicU32::new(0) }; 17];
 
 /// A clock in microseconds.
 pub fn set_clock(f: fn() -> u64) {
@@ -68,6 +72,6 @@ pub fn add(p: Part, since: u64) {
 }
 
 /// Microseconds spent in each part since the last call, in [`NAMES`] order; resets them.
-pub fn take() -> [u64; 15] {
+pub fn take() -> [u64; 17] {
     core::array::from_fn(|i| TOTAL[i].swap(0, Relaxed) as u64)
 }

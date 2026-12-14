@@ -2,7 +2,7 @@
 # needs the ESP toolchain and is not a member.
 [workspace]
 resolver = "3"
-members = ["tiny"]
+members = ["tiny", "icom"]
 exclude = ["cores3"]
 
 [workspace.package]

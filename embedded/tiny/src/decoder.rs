@@ -60,6 +60,11 @@ pub struct Decoder<'a> {
     pub resets: usize,
     /// every output row (42 log-probs) emitted, for tests; off unless set to `Some`
     pub record_logp: Option<Vec<f32>>,
+    /// every spectrogram frame (65 magnitudes, 400-1200 Hz), for a waterfall; off unless
+    /// set to `Some` (the caller drains it)
+    pub record_rows: Option<Vec<[f32; BINS]>>,
+    /// the noise level of the last step (the spectrogram is divided by it)
+    pub noise_level: f32,
     out: Vec<f32>,
 }
 
@@ -82,6 +87,8 @@ impl<'a> Decoder<'a> {
             frames_out: 0,
             resets: 0,
             record_logp: None,
+            record_rows: None,
+            noise_level: 1.0,
             out: vec![0.0; model.cfg.chunk * N42],
             model,
         }
@@ -98,6 +105,9 @@ impl<'a> Decoder<'a> {
         let mut rows = Vec::new();
         self.frames.push(x, |row| rows.push(*row));
         for row in rows {
+            if let Some(r) = &mut self.record_rows {
+                r.push(row);
+            }
             self.raw.push(row);
             if self.raw.len() == self.model.input_frames() {
                 self.step();
@@ -168,6 +178,7 @@ impl<'a> Decoder<'a> {
     fn run(&mut self, raw: &[[f32; BINS]]) {
         let tn = crate::prof::now();
         let noise = self.noise();
+        self.noise_level = noise;
         let spec: Vec<f32> = raw.iter().flat_map(|r| r.iter().map(move |v| log1pf(v / noise))).collect();
         crate::prof::add(crate::prof::Part::Noise, tn);
         let mut out = core::mem::take(&mut self.out);
@@ -207,6 +218,28 @@ impl<'a> Decoder<'a> {
         }
         self.frames_out += (lp.len() / N42) as i64;
         any
+    }
+
+    /// The model.
+    pub fn model(&self) -> &'a Model<'a> {
+        self.model
+    }
+
+    /// Start over as a new decoder would (a new station), keeping the allocations.
+    pub fn restart(&mut self) {
+        self.state.clear();
+        self.frames = Frames::new();
+        self.raw.clear();
+        self.hpos = 0;
+        self.hlen = 0;
+        self.recent.clear();
+        self.prev = -1;
+        self.skip = self.model.cfg.lookahead_chunks;
+        self.idle_frames = 0;
+        self.text.clear();
+        self.chars.clear();
+        self.frames_out = 0;
+        self.noise_level = 1.0;
     }
 
     /// Fresh model state, then the last chunks again (their frames are rewound so
