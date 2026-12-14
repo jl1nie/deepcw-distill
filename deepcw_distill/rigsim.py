@@ -40,6 +40,8 @@ FACTORS: dict[str, list] = {
     "qrm": ["none", "weaker", "stronger"],
     "filter": [500, 1000],
     "start": ["clean", "mid"],
+    # the wanted station off the receiver's pitch (Hz, either side): not zero-beat
+    "detune": [0, 30, 60, 100],
 }
 BASELINE = {k: v[0] for k, v in FACTORS.items()}
 
@@ -349,7 +351,10 @@ def make_scene(r: np.random.Generator, cond: dict, dur: float = 90.0, pitch: flo
     sigma = 1.0                               # band noise std at full scale before the filter
     fading = cond["fading"]
     fd = FADING.get(fading, (0.0, 0.0))
-    stations = [_Station(0, synth.callsign(r), pitch + float(r.normal(0, 8)), float(cond["snr"]),
+    det = float(cond.get("detune", 0))
+    if det:
+        det *= float(r.choice([-1.0, 1.0]))
+    stations = [_Station(0, synth.callsign(r), pitch + det + float(r.normal(0, 8)), float(cond["snr"]),
                          draw_fist(r, cond["keying"], float(r.uniform(*WPM[cond["keying"]]))),
                          fd, True)]
     other = synth.callsign(r)

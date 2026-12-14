@@ -134,7 +134,7 @@ def by_factor(manifest: dict, summ: list[dict]) -> dict:
     for sc, r in zip(manifest["scenes"], summ):
         if not sc["name"].startswith("random"):
             continue
-        for k in ("agc", "fading", "keying", "noise", "qrm", "filter", "start"):
+        for k in ("agc", "fading", "keying", "noise", "qrm", "filter", "start", "detune"):
             a = acc[(k, str(sc["cond"][k]))]
             a[0] += r["n"]
             a[1] += r["cer"] * r["n"]

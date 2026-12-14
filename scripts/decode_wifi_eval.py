@@ -32,6 +32,8 @@ def main() -> None:
                     help="streaming ONNX (default: the app's st120la)")
     ap.add_argument("--out", required=True)
     ap.add_argument("--at-pitch", action="store_true", help="hold the channel at the pitch, not on each station")
+    ap.add_argument("--reset-after", type=float, default=4.0,
+                    help="the decoder's idle reset, s (0: never; the app and the device use 4)")
     ap.add_argument("--fresh", action="store_true",
                     help="a new decoder for every scene (state carried from earlier transmissions left out)")
     a = ap.parse_args()
@@ -52,7 +54,7 @@ def main() -> None:
                 e.flush()
                 lines += [(t + t_base, s) for t, s in ch.lines]
                 cpu += e.cpu_s
-            e = Engine(a.model)
+            e = Engine(a.model, reset_after=a.reset_after or None)
             ch = e.set_single(float(man["pitch"]))
             t_base = sc["offset_s"]
         f0 = next((t["f0"] for t in sc["txs"] if t["target"]), man["pitch"])

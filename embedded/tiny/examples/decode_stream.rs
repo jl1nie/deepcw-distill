@@ -5,9 +5,10 @@
 //! device's own log it shows what the board adds (lag, dropped blocks); against
 //! `scripts/decode_wifi_eval.py` (float, ONNX) what int8 and the device front end cost.
 //!
-//!     cargo run --release -p distillcw-tiny --example decode_stream -- stream.wav [--blob export/st120la.dcwt] [--pitch 700] [--float] > host_int8.log
+//!     cargo run --release -p distillcw-tiny --example decode_stream -- stream.wav [--blob export/st120la.dcwt] [--pitch 700] [--float] [--reset S] > host_int8.log
 //!
 //! The pitch is the receiver's CW pitch the device reads over CI-V (the fake radio's --pitch).
+//! `--reset S` changes the decoder's idle reset (4 s on the device; 0: never), for experiments.
 
 use std::path::Path;
 
@@ -53,6 +54,7 @@ fn main() {
     let blob_path = opt("--blob").map(Into::into).unwrap_or(root.join("export/st120la.dcwt"));
     let pitch: f64 = opt("--pitch").map(|s| s.parse().expect("--pitch")).unwrap_or(700.0);
     let float = a.iter().any(|x| x == "--float");
+    let reset: f64 = opt("--reset").map(|s| s.parse().expect("--reset")).unwrap_or(4.0);
 
     distillcw_tiny::set_par2(par_threads);
     let b = std::fs::read(&blob_path).unwrap_or_else(|e| panic!("{}: {e} (scripts/export_tiny.py writes it)", blob_path.display()));
@@ -70,7 +72,7 @@ fn main() {
 
     let pcm = read_wav(&wav);
     eprintln!("{wav}: {:.1} min; {}; pitch {pitch} Hz; {}", pcm.len() as f64 / 8000.0 / 60.0, blob_path.display(), if float { "float" } else { "int8" });
-    let mut s = Single::new(Decoder::new(&m, Some(4.0)), Config { pitch: Some(pitch), release: 15.0, keep: 15.0, ..Config::default() });
+    let mut s = Single::new(Decoder::new(&m, (reset > 0.0).then_some(reset)), Config { pitch: Some(pitch), release: 15.0, keep: 15.0, ..Config::default() });
     let mut rs = Resampler::new(8000.0);
     let (mut x, mut y) = (Vec::new(), Vec::<f32>::new());
     let mut line = String::new();
