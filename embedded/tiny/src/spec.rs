@@ -12,6 +12,8 @@ pub const BIN0: usize = 32;
 pub const BINS: usize = 65;
 
 pub struct Frames {
+    /// the first bin given (`BIN0` for the model; a display may look elsewhere)
+    bin0: usize,
     buf: Vec<f32>,
     /// stream index of buf[0]
     off: i64,
@@ -34,6 +36,7 @@ impl Frames {
     pub fn new() -> Self {
         let tau = 2.0 * core::f64::consts::PI;
         Self {
+            bin0: BIN0,
             buf: vec![0.0; FFT / 2],
             off: -(FFT as i64) / 2,
             next: 0,
@@ -42,6 +45,12 @@ impl Frames {
             tw_im: (0..FFT / 2).map(|m| -sin(tau * m as f64 / FFT as f64) as f32).collect(),
             rev: (0..FFT).map(|i| (i as u8).reverse_bits()).collect(),
         }
+    }
+
+    /// Frames of bins `bin0..bin0 + BINS` (12.5 Hz each) instead of the model's 400-1200 Hz:
+    /// for a display centred elsewhere.
+    pub fn with_bin0(bin0: usize) -> Self {
+        Self { bin0: bin0.min(FFT / 2 - BINS), ..Self::new() }
     }
 
     /// Append audio; `f` gets each new frame (65 magnitudes) in order.
@@ -90,7 +99,7 @@ impl Frames {
             }
             let mut row = [0.0f32; BINS];
             for (b, r) in row.iter_mut().enumerate() {
-                let k = BIN0 + b;
+                let k = self.bin0 + b;
                 *r = sqrtf(re[k] * re[k] + im[k] * im[k]);
             }
             self.next += 1;

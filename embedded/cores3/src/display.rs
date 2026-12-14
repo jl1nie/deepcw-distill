@@ -27,20 +27,37 @@ pub const H: usize = 240;
 const STATUS_H: usize = 14;
 const WF_Y: usize = STATUS_H;
 pub const WF_H: usize = 80;
-/// The waterfall's band, Hz: the model's input band (bin k of a column is 400 + 12.5 k Hz),
-/// 10 Hz a row, the highest at the top.
-const WF_LO: f64 = 400.0;
-const WF_HI: f64 = 1200.0;
+/// The waterfall's band: 800 Hz from `wf_lo()` (bin k of a column is wf_lo + 12.5 k Hz),
+/// 10 Hz a row, the highest at the top. It moves with the pitch as the detector's band does
+/// (`band_lo`): 400-1200 Hz at 700 Hz.
+const WF_SPAN: f64 = 800.0;
+/// wf_lo in Hz, set by `set_band` (the screen task is its only user)
+static WF_LO_HZ: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(400);
+
+fn wf_lo() -> f64 {
+    WF_LO_HZ.load(core::sync::atomic::Ordering::Relaxed) as f64
+}
+
+/// The waterfall's lowest frequency for a CW pitch: 300 Hz below it, on a 12.5 Hz bin (the
+/// band must end below 1600 Hz, the 3200 Hz input's limit).
+pub fn band_lo(pitch: f64) -> f64 {
+    (((pitch - 300.0) / 12.5).floor() * 12.5).clamp(0.0, 787.5)
+}
+
+/// Show `lo..lo + 800` Hz from now on (the columns must come from the same bins).
+pub fn set_band(lo: f64) {
+    WF_LO_HZ.store(lo as u32, core::sync::atomic::Ordering::Relaxed);
+}
 
 /// The waterfall row of a frequency (may lie off the waterfall).
 fn row_of(f: f64) -> i32 {
-    ((WF_HI - f) / (WF_HI - WF_LO) * WF_H as f64 - 0.5).round() as i32
+    ((wf_lo() + WF_SPAN - f) / WF_SPAN * WF_H as f64 - 0.5).round() as i32
 }
 
 /// The column bin shown on a waterfall row.
 fn bin_of(y: usize) -> usize {
-    let f = WF_HI - (y as f64 + 0.5) * (WF_HI - WF_LO) / WF_H as f64;
-    (((f - 400.0) / 12.5).round() as usize).min(64)
+    let f = wf_lo() + WF_SPAN - (y as f64 + 0.5) * WF_SPAN / WF_H as f64;
+    (((f - wf_lo()) / 12.5).round() as usize).min(64)
 }
 /// The strip right of the waterfall where the stations heard lately are marked, px.
 const MARK_W: usize = 12;
@@ -173,10 +190,15 @@ impl Screen {
     /// left to right and the trace sweeps across: each column is drawn at the cursor, so
     /// a signal shows as dashes; 400-1200 Hz is shown.
     /// `lock`: the locked station's frequency, marked in red; `cands`: the stations heard
-    /// lately, marked in the strip on the right (the ones a touch can choose).
-    pub fn waterfall(&mut self, cols: &[[f32; 65]], lock: Option<f64>, cands: &[f64]) {
-        self.marks(lock, cands);
-        let mark = lock.map(row_of).filter(|y| (0..WF_H as i32).contains(y)).map(|y| y as usize);
+    /// lately, marked in the strip on the right (the ones a touch can choose); `window`:
+    /// (pitch, half width), where the operator tunes the wanted station in: the pitch a dotted
+    /// cyan line, the window's edges sparser dots, and the window shaded in the strip.
+    pub fn waterfall(&mut self, cols: &[[f32; 65]], lock: Option<f64>, cands: &[f64], window: Option<(f64, f64)>) {
+        self.marks(lock, cands, window);
+        let on = |f: f64| Some(row_of(f)).filter(|y| (0..WF_H as i32).contains(y)).map(|y| y as usize);
+        let mark = lock.and_then(on);
+        let pitch = window.and_then(|w| on(w.0));
+        let edges = window.map_or([None, None], |w| [on(w.0 + w.1), on(w.0 - w.1)]);
         let bins: [usize; WF_H] = core::array::from_fn(bin_of);
         let mut i = 0;
         while i < cols.len() {
@@ -188,6 +210,14 @@ impl Screen {
             for (j, col) in cols[i..i + n].iter().enumerate() {
                 for y in 0..WF_H {
                     img[y * wide + j] = self.palette[((col[bins[y]].clamp(0.0, 1.0)) * 63.0) as usize];
+                }
+                // dots fixed to the screen's columns, so they stand still as the trace sweeps
+                let x = x0 + j;
+                if let Some(y) = pitch.filter(|_| x % 3 == 0) {
+                    img[y * wide + j] = Rgb565::CYAN;
+                }
+                for y in edges.iter().flatten().filter(|_| x % 6 == 0) {
+                    img[y * wide + j] = Rgb565::new(0, 40, 20);
                 }
                 if let Some(y) = mark {
                     img[y * wide + j] = Rgb565::RED;
@@ -208,8 +238,17 @@ impl Screen {
     /// The strip right of the waterfall: a triangle pointing at each station heard lately,
     /// yellow, the locked one red; one above or below the waterfall's range is drawn at its
     /// edge, half size.
-    fn marks(&mut self, lock: Option<f64>, cands: &[f64]) {
+    fn marks(&mut self, lock: Option<f64>, cands: &[f64], window: Option<(f64, f64)>) {
         let mut c = Canvas::new(MARK_W, WF_H, Rgb565::new(2, 6, 4));
+        if let Some((p, hw)) = window {
+            let (y0, y1) = (row_of(p + hw).max(0), row_of(p - hw).min(WF_H as i32 - 1));
+            for y in y0..=y1 {
+                let col = if y == row_of(p) { Rgb565::CYAN } else { Rgb565::new(4, 16, 12) };
+                for x in 0..MARK_W {
+                    c.px[y as usize * MARK_W + x] = col;
+                }
+            }
+        }
         let y_of = row_of;
         let mut draw = |f: f64, col: Rgb565| {
             let y = y_of(f);

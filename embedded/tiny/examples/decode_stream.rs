@@ -54,6 +54,14 @@ fn par_threads(job: &(dyn Fn(usize) + Sync)) {
 }
 
 fn main() {
+    {
+        static T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        T0.get_or_init(std::time::Instant::now);
+        fn clock() -> u64 {
+            T0.get().unwrap().elapsed().as_micros() as u64
+        }
+        distillcw_tiny::prof::set_clock(clock);
+    }
     let a: Vec<String> = std::env::args().collect();
     let opt = |k: &str| a.iter().position(|x| x == k).map(|i| a[i + 1].clone());
     let wav = a.get(1).filter(|s| !s.starts_with("--")).cloned().expect("usage: decode_stream STREAM.wav [--blob FILE.dcwt] [--pitch HZ] [--float]");
@@ -118,7 +126,20 @@ fn main() {
     let mut dec = Decoder::new(&m, (reset > 0.0).then_some(reset));
     dec.replay_chunks = replay;
     dec.onset = onset;
-    let mut s = Single::new(dec, Config { pitch: Some(pitch), release: 15.0, keep: 15.0, ..Config::default() });
+    let strong_db: f64 = opt("--strong-db").map(|s| s.parse().expect("--strong-db")).unwrap_or(10.0);
+    let mut s = Single::new(dec, Config { pitch: Some(pitch), release: 15.0, keep: 15.0, strong_db,
+                                          strong_cq: !a.iter().any(|x| x == "--strong-anywhere"),
+                                          window_only: !a.iter().any(|x| x == "--anywhere"),
+                                          hurry_s: opt("--hurry").map(|s| s.parse().expect("--hurry")).unwrap_or(1.5),
+                                          shed_s: opt("--shed").map(|s| s.parse().expect("--shed")).unwrap_or(4.0),
+                                          tx_tail_s: opt("--tx-tail").map(|s| s.parse().expect("--tx-tail")).unwrap_or(1.5),
+                                          reselect_s: opt("--reselect").map(|s| s.parse().expect("--reselect")).unwrap_or(3.0),
+                                          keep_partner: a.iter().any(|x| x == "--partner"),
+                                          strongest: a.iter().any(|x| x == "--strongest"),
+                                          accumulate: a.iter().any(|x| x == "--accumulate"),
+                                          decide_after_s: opt("--decide").map(|s| s.parse().expect("--decide")).unwrap_or(0.0),
+                                          ..Config::default() });
+    s.set_pitch(pitch); // a pitch away from 700 Hz widens the band searched, as on the device
     let mut rs = Resampler::new(8000.0);
     let (mut x, mut y) = (Vec::new(), Vec::<f32>::new());
     let mut line = String::new();
@@ -126,6 +147,9 @@ fn main() {
     let t0 = std::time::Instant::now();
     let tail = [0i16; 160 * 250]; // 5 s of silence: the last words come out
     let mut k_tx = 0;
+    let trace = a.iter().any(|x| x == "--trace");
+    let mut traced = (0usize, None::<i64>);
+    let mut traced_det = 0usize;
     for (ip, pkt) in pcm.chunks(160).chain(tail.chunks(160)).enumerate() {
         // stream time
         let ts = ip as f64 * 160.0 / 8000.0;
@@ -153,6 +177,22 @@ fn main() {
             let blk: Vec<f32> = y.drain(..320).collect();
             s.push(&blk);
         }
+        // --trace: each lock and release, for analysis (scripts/score_wifi_eval.py ignores them)
+        if trace {
+            let now = (s.locks, s.f.map(|f| f.round() as i64));
+            if now.0 != traced.0 || now.1.is_none() != traced.1.is_none() {
+                match now.1 {
+                    Some(f) => println!("{:9.2} [lock] {} Hz (lock {})", ts, f, now.0),
+                    None => println!("{:9.2} [lock] released", ts),
+                }
+            }
+            traced = now;
+            if s.detections != traced_det {
+                traced_det = s.detections;
+                let pk: Vec<String> = s.last_peaks.iter().map(|p| format!("{:.0}:{:.1}", p.0, 10.0 * p.1.log10())).collect();
+                println!("{:9.2} [peaks] {}", ts, pk.join(" "));
+            }
+        }
         for (c, _) in s.out.drain(..) {
             line.push(if c == b'\n' { '/' } else { c as char });
         }
@@ -167,6 +207,7 @@ fn main() {
     if !line.is_empty() {
         println!("{:9.2} [text] {:?}", pcm.len() as f64 / 8000.0, line);
     }
+    eprintln!("{} model steps", distillcw_tiny::prof::take_counts()[distillcw_tiny::prof::Part::Step as usize]);
     eprintln!(
         "{:.1} min of audio in {:.1} s; {} locks; {} resets, {} onsets, {} ends of our transmissions, {} dial moves",
         pcm.len() as f64 / 8000.0 / 60.0,

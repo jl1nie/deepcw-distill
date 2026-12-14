@@ -454,6 +454,10 @@ enum Msg {
     Finish,
 }
 
+/// 0.1 s blocks handed to the decode task so far (the screen task counts; the decode task
+/// compares with what it has done to know how far behind it is)
+static SENT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
 /// What the decode task tells the screen task.
 #[derive(Default)]
 struct Shared {
@@ -463,6 +467,8 @@ struct Shared {
     pinned: bool,
     /// the stations heard lately, Hz
     cands: Vec<f64>,
+    /// where a station counts as tuned in: (pitch, half width), Hz; marked on the waterfall
+    window: Option<(f64, f64)>,
     locks: usize,
     /// time of the last model step and the worst this clip, ms
     last_ms: f64,
@@ -492,7 +498,7 @@ fn decode_task(model: &Model, rx: Receiver<Msg>, shared: &Mutex<Shared>) {
                 s = new();
                 *shared.lock().unwrap() = Shared::default();
             }
-            Msg::Pitch(p) => s.cfg.pitch = Some(p),
+            Msg::Pitch(p) => s.set_pitch(p),
             Msg::Tx(on) => s.set_tx(on),
             Msg::Dial(shift) => s.dial(shift),
             Msg::Cycle => match s.cycle() {
@@ -501,6 +507,9 @@ fn decode_task(model: &Model, rx: Receiver<Msg>, shared: &Mutex<Shared>) {
             },
             Msg::Audio(blk) => {
                 let t = Instant::now();
+                let done = shared.lock().unwrap().blocks;
+                let sent = SENT.load(core::sync::atomic::Ordering::Relaxed);
+                s.set_behind(sent.saturating_sub(done + 1) as f64 * 0.1);
                 let (before, locks) = (s.dec.frames_out, s.locks);
                 s.push(&blk);
                 let ms = t.elapsed().as_secs_f64() * 1000.0;
@@ -513,6 +522,7 @@ fn decode_task(model: &Model, rx: Receiver<Msg>, shared: &Mutex<Shared>) {
                 sh.f = s.f;
                 sh.pinned = s.pinned;
                 sh.cands = s.candidates();
+                sh.window = s.cfg.pitch.map(|p| (p, s.cfg.pitch_hz));
                 sh.locks = s.locks;
                 sh.blocks += 1;
             }
@@ -821,6 +831,8 @@ struct Ui<'a> {
 /// and the text so far.
 struct View {
     frames: Frames,
+    /// the waterfall's lowest frequency (display::band_lo of the pitch), Hz
+    band_lo: f64,
     noise: f32,
     k: usize,
     blocks: usize,
@@ -833,7 +845,7 @@ struct View {
 
 impl View {
     fn new() -> Self {
-        Self { frames: Frames::new(), noise: 0.0, k: 0, blocks: 0, text: Vec::new(), shown: usize::MAX, behind: 0.0, worst_behind: 0.0 }
+        Self { frames: Frames::new(), band_lo: 400.0, noise: 0.0, k: 0, blocks: 0, text: Vec::new(), shown: usize::MAX, behind: 0.0, worst_behind: 0.0 }
     }
 }
 
@@ -847,6 +859,7 @@ impl Ui<'_> {
 
     /// A 0.1 s block: to the decoder, the waterfall; then the text and the footer.
     fn block(&mut self, v: &mut View, blk: &[f32]) {
+        SENT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         self.tx.send(Msg::Audio(blk.to_vec())).ok();
         let mut cols: Vec<[f32; 65]> = Vec::new();
         // the waterfall: the input's own spectrogram, every second frame (the ones it shows;
@@ -862,15 +875,22 @@ impl Ui<'_> {
             cols.push(core::array::from_fn(|i| libm_log1p(r[i] / nz) / 3.0));
             *k += 1;
         });
-        let (f, pinned, last_ms, worst, cands, done) = {
+        let (f, pinned, last_ms, worst, cands, window, done) = {
             let mut sh = self.shared.lock().unwrap();
             v.text.append(&mut sh.out);
-            (sh.f, sh.pinned, sh.last_ms, sh.worst_ms, sh.cands.clone(), sh.blocks)
+            (sh.f, sh.pinned, sh.last_ms, sh.worst_ms, sh.cands.clone(), sh.window, sh.blocks)
         };
         // audio handed to the decoder and not yet decoded (this block included)
         v.behind = (v.blocks + 1).saturating_sub(done) as f64 * 0.1;
         v.worst_behind = v.worst_behind.max(v.behind);
-        self.screen.waterfall(&cols, f, &cands);
+        self.screen.waterfall(&cols, f, &cands, window);
+        // a new pitch (the operator's taste) may need the waterfall lower: from the next block
+        if let Some(lo) = window.map(|w| display::band_lo(w.0)).filter(|&lo| lo != v.band_lo) {
+            v.band_lo = lo;
+            v.frames = Frames::with_bin0((lo / 12.5) as usize);
+            v.noise = 0.0;
+            display::set_band(lo);
+        }
         if v.text.len() != v.shown {
             self.screen.text(&v.text[v.text.len().saturating_sub(400)..]);
             v.shown = v.text.len();
@@ -891,6 +911,7 @@ impl Ui<'_> {
 
     /// The IC-705: blocks as they come; the status line from the radio's state.
     fn radio(&mut self, blocks: Receiver<Vec<f32>>, status: &Mutex<radio::Status>) -> ! {
+        SENT.store(0, core::sync::atomic::Ordering::Relaxed); // the decode task zeroes its count at Start
         self.tx.send(Msg::Start).ok();
         self.screen.clear_text();
         let mut v = View::new();
@@ -995,6 +1016,7 @@ impl Ui<'_> {
         let mut fed = 0usize;
         loop {
         for (name, audio) in clips.iter() {
+            SENT.store(0, core::sync::atomic::Ordering::Relaxed); // the decode task zeroes its count at Start
             self.tx.send(Msg::Start).ok();
             self.tx.send(Msg::Pitch(PITCH)).ok();
             self.screen.status(&format!("DistillCW st120la  {name}"));

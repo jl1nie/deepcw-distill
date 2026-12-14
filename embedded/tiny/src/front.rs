@@ -142,6 +142,42 @@ pub struct Config {
     pub pitch_hz: f64,
     /// how long a station stays a candidate after it was last heard, s
     pub keep: f64,
+    /// a station this much stronger (dB) than the one nearest the pitch is taken instead
+    pub strong_db: f64,
+    /// `strong_db` only where it belongs: within `reselect_s` after our own transmission (the
+    /// callers of our CQ) and among stations within `pitch_hz` (they call near our frequency).
+    /// Otherwise the operator's dial says whom we want, and the station at the pitch stays.
+    pub strong_cq: bool,
+    /// with a pitch, lock only onto a station within `pitch_hz` of it (the band the screen
+    /// marks; the operator tunes a station into it): nothing there, nothing is decoded
+    pub window_only: bool,
+    /// for this long (s) after our own transmission, every detection chooses the station again
+    /// (the callers start one after another; the first heard need not be the one we answer)
+    pub reselect_s: f64,
+    /// back on receive, decode at once on the station held before our transmission (in a QSO
+    /// the other station stays put); `reselect_s` still moves to a caller found elsewhere
+    pub keep_partner: bool,
+    /// choose the strongest station within `pitch_hz` of the pitch (the one most likely to be
+    /// copied; callers answer a CQ within some 100 Hz), not the one nearest the pitch. The
+    /// snap after a dial move still takes the nearest (the operator tuned to it).
+    pub strongest: bool,
+    /// back on receive, choose no station before this long (s): by then every caller has
+    /// started; the catch-up still decodes from the first sample back on receive
+    pub decide_after_s: f64,
+    /// `strongest` compares the power each station has shown since we went back on receive
+    /// (summed over the detections), not one detection's: a single look catches one station
+    /// in a dah and another between characters
+    pub accumulate: bool,
+    /// while we transmit, the decoder runs this long (s) on the muted receiver, to finish the
+    /// last characters it heard, and then rests until we are back on receive (it starts
+    /// afresh then anyway): the device's CPU goes to catching up instead
+    pub tx_tail_s: f64,
+    /// the device this far behind the audio (s, `set_behind`): hurry. A lock catches up on
+    /// the last 1 s only (not 3), and an idle reset replays nothing
+    pub hurry_s: f64,
+    /// this far behind (s): shed. The decoder is not fed (its text is lost) until the device
+    /// has caught up below `hurry_s`; the lock and the detector go on
+    pub shed_s: f64,
     /// the dial moved this far (Hz) in all since the lock: the operator went to another station
     /// (the channel's width; less, the lock follows the station)
     pub nudge: f64,
@@ -149,7 +185,7 @@ pub struct Config {
 
 impl Default for Config {
     fn default() -> Self {
-        Self { bw: 50.0, lo: 400.0, hi: 1200.0, thresh_db: 6.0, release: 5.0, afc: 0.3, pitch: None, pitch_hz: 100.0, keep: 4.0, nudge: 50.0 }
+        Self { bw: 50.0, lo: 400.0, hi: 1200.0, thresh_db: 6.0, release: 5.0, afc: 0.3, pitch: None, pitch_hz: 100.0, keep: 4.0, nudge: 50.0, strong_db: 10.0, strong_cq: true, window_only: true, tx_tail_s: 1.5, hurry_s: 1.5, shed_s: 4.0, reselect_s: 3.0, keep_partner: false, strongest: false, decide_after_s: 0.0, accumulate: false }
     }
 }
 
@@ -195,6 +231,28 @@ pub struct Single<'a> {
     tx: bool,
     /// the sample count when we last went back to receive: nothing before it is looked at
     rx_from: usize,
+    /// when we went back on receive (s), for `reselect_s`
+    rx_at: Option<f64>,
+    /// the station held when our transmission began
+    partner: Option<f64>,
+    /// when our transmission began (s)
+    tx_at: f64,
+    /// behind by more than `hurry_s` / shedding (see `set_behind`)
+    hurry: bool,
+    shed: bool,
+    /// the decoder's own replay count, kept while hurrying
+    replay: usize,
+    /// blocks shed so far
+    pub shed_blocks: usize,
+    /// the lock is that remembered station, not yet seen to be gone
+    on_partner: bool,
+    /// power seen per station since back on receive: (Hz, summed power)
+    acc: Vec<(f64, f64)>,
+    /// the operator asked for the next station (`next`): it may lie outside the window
+    asked_next: bool,
+    /// the last detection's peaks (Hz, dB over the floor's 6 dB threshold not applied), for traces
+    pub last_peaks: Vec<(f64, f64)>,
+    pub detections: usize,
     /// transmit -> receive changes so far
     pub tx_ends: usize,
     /// dial moves so far
@@ -244,6 +302,18 @@ impl<'a> Single<'a> {
             locks: 0,
             tx: false,
             rx_from: 0,
+            rx_at: None,
+            partner: None,
+            tx_at: 0.0,
+            hurry: false,
+            shed: false,
+            replay: 0,
+            shed_blocks: 0,
+            on_partner: false,
+            acc: Vec::new(),
+            asked_next: false,
+            last_peaks: Vec::new(),
+            detections: 0,
             dials: 0,
             settle_at: None,
             settled: false,
@@ -302,7 +372,11 @@ impl<'a> Single<'a> {
             self.next_det = t + 0.5;
             self.track(x.len());
         }
-        if self.f.is_some() {
+        let resting = self.tx && t - self.tx_at > self.cfg.tx_tail_s;
+        if self.shed && self.f.is_some() {
+            self.shed_blocks += 1;
+        }
+        if self.f.is_some() && !resting && !self.shed {
             self.feed(x);
             if !self.pinned && t - self.seen > self.cfg.release {
                 self.f = None;
@@ -470,6 +544,8 @@ impl<'a> Single<'a> {
     fn track(&mut self, cur: usize) {
         let t = self.t();
         let peaks = self.detect();
+        self.last_peaks = peaks.clone();
+        self.detections += 1;
         // candidates: a peak within 20 Hz of one updates it (AFC-like); kept 4 s after last heard
         for &(fk, _) in &peaks {
             match self.cands.iter_mut().find(|c| (c.0 - fk).abs() <= 20.0) {
@@ -479,18 +555,75 @@ impl<'a> Single<'a> {
         }
         let keep = self.cfg.keep;
         self.cands.retain(|c| t - c.1 <= keep);
+        if self.cfg.accumulate {
+            for &(fk, pk) in &peaks {
+                match self.acc.iter_mut().find(|c| (c.0 - fk).abs() <= 10.0) {
+                    Some(c) => c.1 += pk,
+                    None => self.acc.push((fk, pk)),
+                }
+            }
+        }
         // a station at the pitch takes over from one off it (the operator tuned it in)
+        // ... unless another station is `strong_db` stronger: then that one (in a pileup the
+        // operator answers the loud caller, wherever it is)
         let tuned = |s: &Self, peaks: &[(f64, f64)]| -> Option<f64> {
             let pt = s.cfg.pitch?;
+            let free: Vec<&(f64, f64)> = peaks.iter().filter(|p| !s.avoid.iter().any(|a| (a.0 - p.0).abs() <= 30.0)).collect();
+            let near = free
+                .iter()
+                .filter(|p| (p.0 - pt).abs() <= s.cfg.pitch_hz)
+                .min_by(|a, b| (a.0 - pt).abs().total_cmp(&(b.0 - pt).abs()))?;
+            let cq = s.rx_at.is_some_and(|r| s.t() - r <= s.cfg.reselect_s);
+            if s.cfg.strong_cq && !cq {
+                return Some(near.0);
+            }
+            let loud = free
+                .iter()
+                .filter(|p| !s.cfg.strong_cq || (p.0 - pt).abs() <= s.cfg.pitch_hz)
+                .max_by(|a, b| a.1.total_cmp(&b.1))?;
+            Some(if loud.1 > near.1 * libm::pow(10.0, s.cfg.strong_db / 10.0) { loud.0 } else { near.0 })
+        };
+        let pick = |s: &Self, peaks: &[(f64, f64)]| -> Option<f64> {
+            if !s.cfg.strongest {
+                return tuned(s, peaks);
+            }
+            let pt = s.cfg.pitch?;
+            let power = |p: &(f64, f64)| -> f64 {
+                if s.cfg.accumulate {
+                    s.acc.iter().find(|c| (c.0 - p.0).abs() <= 10.0).map_or(p.1, |c| c.1)
+                } else {
+                    p.1
+                }
+            };
             peaks
                 .iter()
                 .filter(|p| (p.0 - pt).abs() <= s.cfg.pitch_hz && !s.avoid.iter().any(|a| (a.0 - p.0).abs() <= 30.0))
-                .min_by(|a, b| (a.0 - pt).abs().total_cmp(&(b.0 - pt).abs()))
+                .max_by(|a, b| power(a).total_cmp(&power(b)))
                 .map(|p| p.0)
         };
         if let (Some(f), false, Some(pt)) = (self.f, self.pinned, self.cfg.pitch) {
             if (f - pt).abs() > self.cfg.pitch_hz && t >= self.wait {
-                if let Some(g) = tuned(self, &peaks) {
+                if let Some(g) = pick(self, &peaks).filter(|g| (g - f).abs() > 20.0) {
+                    self.lock(g, false, cur);
+                    return;
+                }
+            }
+        }
+        if let (Some(f), false, Some(r)) = (self.f, self.pinned, self.rx_at) {
+            if t - r <= self.cfg.reselect_s && self.on_partner {
+                // the station of our QSO: it stays while it is there; gone (we called CQ and
+                // someone answered elsewhere, perhaps off our frequency), choose as from no lock
+                if peaks.iter().any(|p| (p.0 - f).abs() <= 20.0) {
+                    // there: kept (the AFC below follows it)
+                } else if let Some(g) = pick(self, &peaks)
+                    .or_else(|| self.anywhere(&peaks))
+                    .filter(|g| (g - f).abs() > 20.0)
+                {
+                    self.lock(g, false, cur);
+                    return;
+                }
+            } else if t - r <= self.cfg.reselect_s {
+                if let Some(g) = pick(self, &peaks).filter(|g| (g - f).abs() > 20.0) {
                     self.lock(g, false, cur);
                     return;
                 }
@@ -522,14 +655,75 @@ impl<'a> Single<'a> {
         }
         self.avoid.retain(|a| a.1 > t);
         let peaks: Vec<(f64, f64)> = peaks.into_iter().filter(|p| !self.avoid.iter().any(|a| (a.0 - p.0).abs() <= 30.0)).collect();
-        if let Some(f) = tuned(self, &peaks).or_else(|| peaks.iter().max_by(|a, b| a.1.total_cmp(&b.1)).map(|p| p.0)) {
+        if let Some(f) = pick(self, &peaks).or_else(|| self.anywhere(&peaks)) {
             self.lock(f, false, cur);
+        }
+    }
+
+    /// No station at the pitch: the strongest anywhere, unless `window_only`.
+    fn anywhere(&self, peaks: &[(f64, f64)]) -> Option<f64> {
+        if self.cfg.window_only && self.cfg.pitch.is_some() && !self.asked_next {
+            return None;
+        }
+        peaks.iter().max_by(|a, b| a.1.total_cmp(&b.1)).map(|p| p.0)
+    }
+
+    /// How far (s) the device is behind the audio it was given. Over `hurry_s` the catch-ups
+    /// shrink; over `shed_s` the decoder is not fed until the device is back under `hurry_s`.
+    /// Latency matters more on the air than every character.
+    pub fn set_behind(&mut self, behind: f64) {
+        let hurry = behind > self.cfg.hurry_s;
+        if hurry != self.hurry {
+            self.hurry = hurry;
+            if hurry {
+                self.replay = self.dec.replay_chunks;
+                self.dec.replay_chunks = 0;
+            } else {
+                self.dec.replay_chunks = self.replay;
+            }
+        }
+        if behind > self.cfg.shed_s {
+            self.shed = true;
+        } else if !hurry && self.shed {
+            // caught up: the decoder starts afresh on the station (a hurried catch-up)
+            self.shed = false;
+            self.hurry = true;
+            if let Some(f) = self.f {
+                let pinned = self.pinned;
+                self.lock(f, pinned, 0);
+            }
+            self.hurry = false;
+        }
+    }
+
+    /// The receiver's CW pitch changed (the operator's taste: the IC-705 sets 300-900 Hz). The
+    /// band searched moves with it, 300 Hz below to 500 Hz above (400-1200 Hz at 700 Hz): the
+    /// rig's CW filter moves with the pitch too, and the detector's floor (the band's median)
+    /// needs the same share of the band inside the filter. A band only widened (150-1200 Hz
+    /// at 400) is mostly outside the filter; the floor then sits under the noise in it, noise
+    /// peaks pass, and the AFC wanders off a station between its overs (pitch-400 sweep: 33 %
+    /// CER against 6 %). The detector's history is dropped when the band changes.
+    pub fn set_pitch(&mut self, p: f64) {
+        self.cfg.pitch = Some(p);
+        let (lo, hi) = ((p - 300.0).max(50.0), (p + 500.0).min(1550.0));
+        if (lo, hi) != (self.cfg.lo, self.cfg.hi) {
+            self.cfg.lo = lo;
+            self.cfg.hi = hi;
+            self.segs.clear();
+            self.prev_peaks.clear();
+            self.cands.clear();
+            self.acc.clear();
+        }
+        if self.f.is_some_and(|f| (f - p).abs() > self.cfg.pitch_hz) && !self.pinned {
+            self.f = None;
         }
     }
 
     /// Lock onto f (Hz), from now on (pinned: it stays until replaced); catches up on the
     /// last 3 s except the `cur` newest samples.
     fn lock(&mut self, f: f64, pinned: bool, cur: usize) {
+        self.asked_next = false;
+        self.on_partner = false;
         self.settled = false;
         self.dial_off = 0.0;
         self.f = Some(f);
@@ -551,7 +745,8 @@ impl<'a> Single<'a> {
         } else {
             self.dec.restart();
         }
-        let mut h = self.recent(HIST);
+        // hurried: 1.5 s, the least that still gives the noise lead below its 1 s to measure
+        let mut h = self.recent(if self.hurry { 3 * FS / 2 } else { HIST });
         h.truncate(h.len().saturating_sub(cur));
         // The model was only ever taught clips that open with noise; started in the middle of
         // a transmission it can stay silent for good (its resets replay from the middle
@@ -619,6 +814,10 @@ impl<'a> Single<'a> {
         }
         self.tx = on;
         self.dec.hold_noise = on;
+        if on {
+            self.partner = self.f;
+            self.tx_at = self.t();
+        }
         if !on {
             self.after_tx = true;
             self.tx_ends += 1;
@@ -628,9 +827,15 @@ impl<'a> Single<'a> {
             self.avoid.clear();
             self.prev_peaks.clear();
             self.segs.clear();
-            self.wait = 0.0;
+            self.wait = self.t() + self.cfg.decide_after_s;
+            self.rx_at = Some(self.t());
+            self.acc.clear();
             self.rx_from = self.n;
             self.next_det = self.t() + 0.5;
+            if let (true, Some(f)) = (self.cfg.keep_partner, self.partner.take()) {
+                self.lock(f, false, 0);
+                self.on_partner = true;
+            }
         }
     }
 
@@ -726,6 +931,7 @@ impl<'a> Single<'a> {
             self.avoid.push((f, t + avoid_s));
         }
         self.wait = t + wait_s;
+        self.asked_next = true;
         self.f = None;
         self.pinned = false;
         self.prev_peaks.clear();

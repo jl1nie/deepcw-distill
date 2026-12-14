@@ -21,9 +21,18 @@ only as a reference to confirm the protocol and the board's behaviour.
 
 ## 1. Scope
 
-- **One station.** The receiver's filter selects the station; the CoreS3 locks onto the
-  strongest keyed signal in the passband and follows it. No skimmer: every channel needs
-  its own model state, and the state is the scarce resource here.
+- **The use: SOTA/POTA activation.** Portable, one IC-705. Two situations:
+  - **Tuning:** the operator tunes a station into the window marked on the waterfall (the
+    CW pitch ± 100 Hz), by eye.
+  - **Calling CQ:** our frequency stays put. The only pileups are small ones after our CQ
+    (a few callers, mostly on 40 m).
+  
+  Dense skimmer pileups are not this device's job: they belong to a fixed station with CPU
+  to spare (the desktop app). The S3 model may be trained for these scenes alone
+  (`train.py --scene-mix s3`).
+- **One station.** The CoreS3 locks onto a keyed signal in the tuning window and follows
+  it. No skimmer: every channel needs its own model state, and the state is the scarce
+  resource here.
 - **Receive only.** No keying, no PTT. CI-V is read only, to show the frequency and mode.
 - **Model: st120la** (4 layers of width 120, one chunk of look-ahead). Its streaming state
   is 17% smaller than st96la_c's, and it is at least as accurate (see
@@ -134,8 +143,10 @@ over Wi-Fi, stored in NVS), never compiled in.
 - Bottom: source, frequency and mode (CI-V), SNR, time per chunk, free memory.
 - Touch: a tap anywhere moves to the next station heard in the last 4 s, up in frequency
   (round to the lowest after the highest), and holds it. A strip right of the waterfall marks
-  those stations (yellow; the locked one red). The waterfall shows 400-1200 Hz, the band the
-  stations are looked for in.
+  those stations (yellow; the locked one red). The waterfall shows the band the stations
+  are looked for in: 300 Hz below the CW pitch to 500 Hz above (400-1200 Hz at 700 Hz). A
+  dotted cyan line marks the pitch, sparser dots and a shaded strip mark the tuning window
+  (pitch ± 100 Hz).
   With only one station heard, a tap changes nothing.
 
 ## 6. Stages
@@ -251,6 +262,41 @@ over Wi-Fi, stored in NVS), never compiled in.
   QIO itself (`--flash-mode qio` boot-loops: the ROM cannot load the bootloader so). The
   flash mode did not change the speed. `DCW_EXP=bench` (build-time) logs micro-benchmarks
   at boot, `DCW_EXP=check` runs the determinism check, `DCW_EXP=demo` boots to the demo.
+- Stage 4, the S3's own scenarios (2026-12-15). The rules for choosing a station were
+  tuned on the host (`decode_stream`, the device's int8 path; `scripts/eval_wifi_model.sh`).
+  The device itself is used for what only it shows: lag, CPU, memory, task contention.
+  About a minute of the most demanding corpus shows the trend there.
+  - **Choosing the station.** A station 10 dB stronger than the one at the pitch was taken
+    from anywhere in the band. Now that happens only for 3 s after our own transmission,
+    and only within 100 Hz of the pitch (`strong_cq`). Otherwise the station at the pitch
+    stays, because the operator tuned it in. With nothing in the window, nothing is taken
+    (`window_only`), but the operator's "next station" may go outside the window. With the
+    150k model (host, int8): crowded band 51.2% → 45.4% CER, CQ unchanged at 18.8%, dial
+    10.2% → 11.1% (two scenes of 20).
+  - **The decoder rests while we transmit.** It runs 1.5 s after the transmission starts,
+    long enough to finish the last characters it heard, then stops until we are back on
+    receive (`tx_tail_s`). On the CQ corpus the model ran 44% fewer steps, with the same
+    text. Before this change, the device fell up to 9 s behind in CQ operation, with core 0
+    never idle.
+  - **A cap on the lag.** The app tells the decoder how far it is behind
+    (`Single::set_behind`). Over 1.5 s it hurries: a lock replays only the last 1.5 s, not
+    3 s, and an idle reset replays nothing. Over 4 s it sheds: the decoder is not fed (that
+    text is lost) until it has caught up. Latency matters more on the air than every
+    character.
+    
+    On the device, the first 100 s of the CQ corpus showed lag of 6–8 s before both changes
+    and 0.1–1.6 s after; core 0 is now 29–72% idle.
+    
+    This does not make room by itself. Steady reception still needs about 1.0 s of work per
+    second of audio: the model about 0.8 s, at 370–400 ms a chunk against 244 ms alone in
+    stage 1, and the front end about 0.2 s. Finding where the extra 50% goes is next.
+  - **The CW pitch** is the operator's choice (the IC-705's setting, 300–900 Hz, read over
+    CI-V). The band searched and the waterfall move with it (`Single::set_pitch`). Merely
+    widening the band (150–1200 Hz at a 400 Hz pitch) failed: the detector's floor, the
+    median over the band, fell below the noise inside the rig's filter, so noise peaks
+    passed. The AFC then drifted off the station between its overs: 32.6% CER on the
+    sweep at 400 Hz, against 6.0% at 700. With the band moving with the pitch it is 5.8%.
+    The model needs no change for this: the channel always moves the station to 800 Hz.
 - Stage 4, following the dial (2026-12-14). On the air the operator brings the station they
   want into the decoder's narrow channel with the IC-705's dial, so the CoreS3 reads the
   frequency every 0.2 s over CI-V (it was 1 s) and hands each change to the decoder
