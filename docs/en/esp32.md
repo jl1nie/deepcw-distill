@@ -280,7 +280,16 @@ over Wi-Fi, stored in NVS), never compiled in.
     answers) was dropped for a weaker one nearer the pitch. Calls copied: 142 → 162 of 246,
     CQ CER 18.2% → 14.3% (S3 model); the other corpora have no transmissions of ours and do
     not change. Making the loudest the rule everywhere (`--strongest`) gave the same in CQ
-    but cost the crowded band 45 → 50%.
+    but cost the crowded band 45 → 50%. While choosing again after our transmission, the
+    lock now moves only to a station 1 dB stronger than the locked one is (`switch_db`;
+    every move costs a catch-up): 163 calls, 369 locks instead of 379; 2 dB and more lost
+    calls. What is still lost is mostly a short call whose caller fades under one who keeps
+    sending, and callers of about the same strength within 20 Hz of each other.
+
+    The lag after going back on receive (up to 4.3 s once, in the second over after boot)
+    is the catch-up of the new lock: the audio since receive began, about 0.7 s of work per
+    second of it. On the host, waiting 0.5–2 s before choosing (`decide_after_s`) saved
+    under 2% of the model steps, so it stays off.
   - **The decoder rests while we transmit.** It runs 1.5 s after the transmission starts,
     long enough to finish the last characters it heard, then stops until we are back on
     receive (`tx_tail_s`). On the CQ corpus the model ran 44% fewer steps, with the same

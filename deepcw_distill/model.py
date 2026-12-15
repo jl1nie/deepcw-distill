@@ -84,6 +84,9 @@ PRESETS: dict[str, dict] = {
                     causal=True, frontend_norm="batch", pos="rope", chunk=16, left_chunks=10, lookahead_chunks=1),
     "st96la": dict(d_model=96, num_layers=6, num_heads=4, frontend_channels=(16, 32, 48), conv_kernel=15,
                    causal=True, frontend_norm="batch", pos="rope", chunk=16, left_chunks=10, lookahead_chunks=1),
+    # the fixed station's (a PC: the skimmer app): st128 with the look-ahead, about twice st120la
+    "st128la": dict(d_model=128, num_layers=6, num_heads=4, frontend_channels=(24, 48, 64), conv_kernel=15,
+                    causal=True, frontend_norm="batch", pos="rope", chunk=16, left_chunks=10, lookahead_chunks=1),
 }
 
 

@@ -138,6 +138,7 @@ fn main() {
                                           strongest: a.iter().any(|x| x == "--strongest"),
                                           accumulate: a.iter().any(|x| x == "--accumulate"),
                                           decide_after_s: opt("--decide").map(|s| s.parse().expect("--decide")).unwrap_or(0.0),
+                                          switch_db: opt("--switch").map(|s| s.parse().expect("--switch")).unwrap_or(Config::default().switch_db),
                                           ..Config::default() });
     s.set_pitch(pitch); // a pitch away from 700 Hz widens the band searched, as on the device
     let mut rs = Resampler::new(8000.0);

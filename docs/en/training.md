@@ -79,6 +79,7 @@ state, which `streaming.py` exports as a fixed-shape ONNX.
 | `st128`, `st96` | 128 / 96 | 6 | 4 | yes | 1.62 M / 0.92 M | chunk 0.48 s, 4.8 s of past |
 | **`st96la`** | 96 | 6 | 4 | yes, 1 chunk look-ahead | 0.92 M | **st96la_c is this preset** |
 | `st120la` | 120 | 4 | 4 | yes, 1 chunk look-ahead | 0.96 M | streaming state 17% smaller (for small devices); in trial |
+| `st128la` | 128 | 6 | 4 | yes, 1 chunk look-ahead | 1.62 M | for a fixed station (a PC: the skimmer); in training (`runs/st128la_fx`, skimmer scenes, about 8 it/s on the RTX 4060, now bound by the GPU) |
 
 Width and layers can also be set with `--d-model`, `--layers`, `--heads`; chunking with
 `--chunk` and `--left-chunks`. A new variant should normally be a new config field and

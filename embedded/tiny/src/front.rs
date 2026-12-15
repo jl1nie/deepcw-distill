@@ -167,6 +167,10 @@ pub struct Config {
     /// back on receive, choose no station before this long (s): by then every caller has
     /// started; the catch-up still decodes from the first sample back on receive
     pub decide_after_s: f64,
+    /// while choosing again after our transmission, leave the locked station only for one
+    /// this much (dB) stronger than it is now (each move costs a catch-up and the start of
+    /// the call). CQ corpus: 0 dB 162 calls of 246 and 379 locks, 1 dB 163 and 369, 2 dB 159.
+    pub switch_db: f64,
     /// `strongest` compares the power each station has shown since we went back on receive
     /// (summed over the detections), not one detection's: a single look catches one station
     /// in a dah and another between characters
@@ -188,7 +192,7 @@ pub struct Config {
 
 impl Default for Config {
     fn default() -> Self {
-        Self { bw: 50.0, lo: 400.0, hi: 1200.0, thresh_db: 6.0, release: 5.0, afc: 0.3, pitch: None, pitch_hz: 100.0, keep: 4.0, nudge: 50.0, strong_db: 0.0, strong_cq: true, window_only: true, tx_tail_s: 1.5, hurry_s: 1.5, shed_s: 4.0, reselect_s: 3.0, keep_partner: false, strongest: false, decide_after_s: 0.0, accumulate: false }
+        Self { bw: 50.0, lo: 400.0, hi: 1200.0, thresh_db: 6.0, release: 5.0, afc: 0.3, pitch: None, pitch_hz: 100.0, keep: 4.0, nudge: 50.0, strong_db: 0.0, strong_cq: true, window_only: true, tx_tail_s: 1.5, hurry_s: 1.5, shed_s: 4.0, reselect_s: 3.0, keep_partner: false, strongest: false, decide_after_s: 0.0, switch_db: 1.0, accumulate: false }
     }
 }
 
@@ -626,7 +630,10 @@ impl<'a> Single<'a> {
                     return;
                 }
             } else if t - r <= self.cfg.reselect_s {
-                if let Some(g) = pick(self, &peaks).filter(|g| (g - f).abs() > 20.0) {
+                let here = peaks.iter().filter(|p| (p.0 - f).abs() <= 20.0).map(|p| p.1).fold(0.0, f64::max);
+                let need = here * libm::pow(10.0, self.cfg.switch_db / 10.0);
+                let power = |g: f64| peaks.iter().find(|p| p.0 == g).map_or(0.0, |p| p.1);
+                if let Some(g) = pick(self, &peaks).filter(|g| (g - f).abs() > 20.0 && power(*g) > need) {
                     self.lock(g, false, cur);
                     return;
                 }
