@@ -105,6 +105,32 @@ def fast_agc(x: np.ndarray, r: np.random.Generator, knee: float,
     return (x * gs).astype(np.float32)
 
 
+def _fast_len(n: int) -> int:
+    """The smallest 2^a 3^b 5^c >= n (a quick FFT length)."""
+    best = 1 << (n - 1).bit_length()
+    p5 = 1
+    while p5 < best:
+        p35 = p5
+        while p35 < best:
+            m = p35
+            while m < n:
+                m *= 2
+            best = min(best, m)
+            p35 *= 3
+        p5 *= 5
+    return best
+
+
+def _convolve_same(z: np.ndarray, h: np.ndarray) -> np.ndarray:
+    """np.convolve(z, h, mode="same") through the FFT (the same up to rounding; a 320-tap
+    filter in the time domain took ~45 % of the training data's CPU time)."""
+    n, k = len(z), len(h)
+    m = _fast_len(n + k - 1)
+    y = np.fft.ifft(np.fft.fft(z, m) * np.fft.fft(h, m))
+    s = (k - 1) // 2
+    return y[s:s + n]
+
+
 def bandpass(x: np.ndarray, f0: float, bw: float) -> np.ndarray:
     """Linear-phase FIR band-pass of full width `bw` Hz around f0: the per-channel filter a
     multi-channel front end pulls onto each station (~4/bw s impulse response, so it rings
@@ -114,7 +140,7 @@ def bandpass(x: np.ndarray, f0: float, bw: float) -> np.ndarray:
     h = np.sinc(bw / FS * k) * np.hamming(taps)
     h /= h.sum()
     ph = np.exp(-2j * np.pi * f0 * np.arange(len(x)) / FS)
-    z = np.convolve(analytic(x.astype(np.float64)) * ph, h, mode="same")
+    z = _convolve_same(analytic(x.astype(np.float64)) * ph, h)
     return np.real(z * np.conj(ph)).astype(np.float32)
 
 

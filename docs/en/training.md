@@ -270,6 +270,9 @@ The GUI embeds the model at build time. `.venv-gui` is a small torch-free enviro
   gets the wanted station alone. Where two stations cannot be separated even in principle,
   that target asks the impossible; `--zb-no-kd` and the 10 Hz / 3 dB mask address it.
 - **Throughput** is often bound by CPU data generation: watch it/s and raise `--workers`.
+  The channel view's FIR now runs through the FFT and the keying envelope is built a word
+  at a time (2026-12-15): a batch of the S3 mix took 2.06 s in one process before and
+  0.80 s after, with the same clips (same draws; audio within 1e-11).
 
 ## 10. Proposing a new model
 

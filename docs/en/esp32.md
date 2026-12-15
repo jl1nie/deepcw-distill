@@ -290,6 +290,22 @@ over Wi-Fi, stored in NVS), never compiled in.
     This does not make room by itself. Steady reception still needs about 1.0 s of work per
     second of audio: the model about 0.8 s, at 370–400 ms a chunk against 244 ms alone in
     stage 1, and the front end about 0.2 s. Finding where the extra 50% goes is next.
+
+    Where it went (2026-12-15, finer `prof` parts; ms per second of audio, the sweep): the
+    model 846 = front end 171 + encoder layers 668 + output 8; spectrogram and noise
+    estimate 110, channel filter and lock 75, the screen 65 on core 0.
+    - The screen task moved to core 1 in radio mode (priority 8, below the network task and
+      the worker; 16 KB of stack, of which about 10 KB is used: 32 KB did not fit in
+      internal RAM once Wi-Fi was up). Core 1 had been half idle. A model step went from
+      371 to 347 ms (nothing else now competes on core 0), core 0 has 2–9% idle, and the
+      lag in the first 80 s of the sweep stays at 0.1–2.6 s.
+    - Not adopted: batching the front-end convolutions (all time steps in one `QLin` call).
+      Bit-identical, but slower on the device (front end 171 → 226 ms/s with 64 KB buffers,
+      ~219 with 32 KB): the larger buffers cost more than the calls saved.
+    - Not reduced: the model runs 1.06 steps per chunk on the sweep, almost all from the
+      idle resets' 2 replayed chunks. Dropping the replay (0 or 1 chunk) raised the sweep's
+      CER from 6.0% to 8.1–8.7%, and resetting after 6 s instead of 4 to 7.2%, so the 5%
+      stays. In CQ operation there is almost no replay to save.
   - **The CW pitch** is the operator's choice (the IC-705's setting, 300–900 Hz, read over
     CI-V). The band searched and the waterfall move with it (`Single::set_pitch`). Merely
     widening the band (150–1200 Hz at a 400 Hz pitch) failed: the detector's floor, the

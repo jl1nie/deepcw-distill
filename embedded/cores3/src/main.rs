@@ -45,6 +45,9 @@ const DECODE_PRIO: u8 = 2;
 const WORKER_STACK: usize = 8 * 1024;
 /// The decode task's stack, bytes.
 const DECODE_STACK: usize = 48 * 1024;
+/// The screen task's stack in radio mode, bytes (internal RAM; 32 KB did not fit once Wi-Fi
+/// was up).
+const SCREEN_STACK: usize = 16 * 1024;
 /// Start the decoder afresh, near the pitch, each time our own transmission ends (the radio
 /// reports it over CI-V): in a CQ run the answer is a new station.
 const TXRX: bool = true;
@@ -755,8 +758,17 @@ fn main() {
                 .set()
                 .expect("thread config");
             std::thread::Builder::new().stack_size(16 * 1024).spawn_scoped(sc, move || radio::run(w, cfg, btx, status)).expect("radio task");
+            // the screen on core 1 too, below the worker and the network task: core 0 is the
+            // decoder's alone (the screen took ~65 ms per second of audio there, with core 0
+            // already full). Core 1 was half idle: the worker ~40%, the network task ~9%.
+            ThreadSpawnConfiguration { name: Some(c"screen"), stack_size: SCREEN_STACK, priority: 8, pin_to_core: Some(Core::Core1), ..Default::default() }
+                .set()
+                .expect("thread config");
+            std::thread::Builder::new().stack_size(SCREEN_STACK).spawn_scoped(sc, move || ui.radio(brx, status)).expect("screen task");
             ThreadSpawnConfiguration::default().set().expect("thread config");
-            ui.radio(brx, status);
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(60));
+            }
         }
         ui.demo(&speaker);
     });
@@ -951,6 +963,9 @@ impl Ui<'_> {
                     if v.blocks % diag::EVERY == 0 {
                         let done = self.shared.lock().unwrap().blocks;
                         dg.report((done - done_last) as f64 * 0.1);
+                        // SAFETY: asks about the calling task
+                        let free = unsafe { sys::uxTaskGetStackHighWaterMark(core::ptr::null_mut()) };
+                        log::info!("[screen] stack never used: {free} bytes of {SCREEN_STACK}");
                         done_last = done;
                     }
                 }

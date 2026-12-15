@@ -109,38 +109,53 @@ def short_word_gaps(r: np.random.Generator, kp: KeyingParams) -> None:
 
 def keying_envelope(r: np.random.Generator, words: list[str], kp: KeyingParams) -> tuple[np.ndarray, list[int]]:
     """Return a 0/1-ish envelope and the sample index where each word ends."""
+    # Built a word at a time: the jitter of a word's elements is drawn in one call (the same
+    # numbers, in the same order, as one draw per element), and the envelope is one np.repeat.
     dit = 1.2 / kp.wpm
-    segs: list[tuple[float, float]] = []
+    levels: list[np.ndarray] = []
+    durs: list[np.ndarray] = []
     word_end_t: list[float] = []
     t = 0.0
     kp.spans = []
-
-    def add(level: float, dur: float):
-        nonlocal t
-        dur = max(dur * (1.0 + kp.jitter * r.standard_normal()), 0.3 * dit)
-        segs.append((level, dur))
-        t += dur
-
     for wi, w in enumerate(words):
+        lv: list[float] = []
+        base: list[float] = []
+        gap = None
         if wi:
-            add(0, 7 * dit * kp.word_stretch * max(0.5, 1.0 + kp.word_jitter * r.standard_normal()))
+            g = 7 * dit * kp.word_stretch * max(0.5, 1.0 + kp.word_jitter * r.standard_normal())
+            gap = max(g * (1.0 + kp.jitter * r.standard_normal()), 0.3 * dit)
+            t += gap
         codes = [MORSE[c] for c in w]
         t_word = t
-        if w in RUN_TOGETHER and r.random() < RUN_TOGETHER[w]:
+        run_together = w in RUN_TOGETHER and r.random() < RUN_TOGETHER[w]
+        if run_together:
             codes = ["".join(codes)]
-            kp.spans.append([t_word, None])
         for ci, code in enumerate(codes):
             if ci:
-                add(0, 3 * dit * kp.char_stretch)
+                lv.append(0.0)
+                base.append(3 * dit * kp.char_stretch)
             for si, s in enumerate(code):
                 if si:
-                    add(0, dit)
-                add(1, dit if s == "." else kp.dah_ratio * dit)
+                    lv.append(0.0)
+                    base.append(dit)
+                lv.append(1.0)
+                base.append(dit if s == "." else kp.dah_ratio * dit)
+        d = np.maximum(np.array(base) * (1.0 + kp.jitter * r.standard_normal(len(base))), 0.3 * dit)
+        for v in d.tolist():   # summed one by one, as before (np.sum rounds differently)
+            t += v
+        if gap is not None:
+            lv.insert(0, 0.0)
+            d = np.concatenate([[gap], d])
+        levels.append(np.array(lv, np.float32))
+        durs.append(d)
+        if run_together:
+            kp.spans.append([t_word, t])
         word_end_t.append(t)
-        if kp.spans and kp.spans[-1][1] is None:
-            kp.spans[-1][1] = t
-    n = [int(round(d * FS)) for _, d in segs]
-    env = np.concatenate([np.full(k, lv, np.float32) for (lv, _), k in zip(segs, n)]) if segs else np.zeros(0, np.float32)
+    if levels:
+        n = np.array([int(round(v * FS)) for v in np.concatenate(durs).tolist()])
+        env = np.repeat(np.concatenate(levels), n)
+    else:
+        env = np.zeros(0, np.float32)
     rise = max(1, int(kp.rise_ms * 1e-3 * FS))
     k = np.hanning(2 * rise + 1).astype(np.float32)
     k /= k.sum()

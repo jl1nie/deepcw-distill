@@ -354,6 +354,7 @@ impl<'a> Model<'a> {
         let t_step = prof::now();
 
         // --- front end: causal 3x3 convs, each fed the last 2 input frames of the last step
+        let t_front = prof::now();
         let mut x: Vec<f32> = spec.to_vec(); // [cin][t][f]
         let mut tin = 2 * cn;
         for i in 0..3 {
@@ -389,6 +390,7 @@ impl<'a> Model<'a> {
                 prof::add(Part::Patches, tp);
                 self.fe[i].run(&pat, fo, &mut z[t * fo * cout..(t + 1) * fo * cout]);
             }
+            let tr = prof::now();
             let mut y = vec![0.0f32; cout * tout * fo];
             for o in 0..cout {
                 for tq in 0..tout * fo {
@@ -397,9 +399,11 @@ impl<'a> Model<'a> {
             }
             x = y;
             tin = tout;
+            prof::add(Part::FrontReshape, tr);
         }
         debug_assert_eq!(tin, cn);
         let (c3, f3) = (self.chans[3], self.freqs[3]);
+        let tr = prof::now();
         let mut flat = vec![0.0f32; cn * c3 * f3]; // [t][c*F + f]
         for ch in 0..c3 {
             for t in 0..cn {
@@ -408,11 +412,14 @@ impl<'a> Model<'a> {
                 }
             }
         }
+        prof::add(Part::FrontReshape, tr);
         let mut h = vec![0.0f32; cn * d];
         self.in_proj.run(&flat, cn, &mut h);
         layer_norm(&mut h, cn, d, self.in_norm.g, self.in_norm.b);
+        prof::add(Part::ModelFront, t_front);
 
         // --- encoder
+        let t_layers = prof::now();
         let top = c.num_layers - 1;
         let l = self.left();
         let mut kv_valid = st.valid.clone();
@@ -442,8 +449,10 @@ impl<'a> Model<'a> {
             layer_norm(&mut h, cn, d, layer.final_norm.g, layer.final_norm.b);
         }
         st.valid.copy_from_slice(&kv_valid[kv_valid.len() - l..]);
+        prof::add(Part::Layers, t_layers);
 
         // --- output
+        let t_out = prof::now();
         let nc = c.num_classes;
         layer_norm(&mut h, cn, d, self.out_norm.g, self.out_norm.b);
         let mut lp = vec![0.0f32; cn * nc];
@@ -485,6 +494,7 @@ impl<'a> Model<'a> {
         if c.lookahead_chunks == 1 {
             st.pvalid = 1.0;
         }
+        prof::add(Part::Output, t_out);
         st.steps += 1;
         prof::add(Part::Step, t_step);
     }

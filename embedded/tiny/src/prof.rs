@@ -40,14 +40,22 @@ pub enum Part {
     Steer,
     /// finding and following the station (front end)
     Lock,
+    /// the model's front end as a whole (patches, convs, ReLU, reshapes, input projection)
+    ModelFront,
+    /// the encoder layers as a whole (everything between front end and output)
+    Layers,
+    /// the output as a whole (norm, classifier, log-softmax, prosign fold)
+    Output,
+    /// inside the model's front end: ReLU + transpose after each conv, the flatten, buffers
+    FrontReshape,
 }
 
-pub const NAMES: [&str; 17] = ["spectrogram", "front-end patches", "linear layers", "attention", "GLU + depthwise", "layer norms", "model step", "  attention: gather (both cores)", "  attention: scores (both cores)", "  attention: sums (both cores)", "  linear: inputs to int8", "  linear: dot products", "feed-forward SiLU", "noise estimate + log1p", "CTC emit", "channel filter", "lock"];
+pub const NAMES: [&str; 21] = ["spectrogram", "front-end patches", "linear layers", "attention", "GLU + depthwise", "layer norms", "model step", "  attention: gather (both cores)", "  attention: scores (both cores)", "  attention: sums (both cores)", "  linear: inputs to int8", "  linear: dot products", "feed-forward SiLU", "noise estimate + log1p", "CTC emit", "channel filter", "lock", "  step: front end (all)", "  step: encoder layers (all)", "  step: output (all)", "  front end: reshapes"];
 
 static CLOCK: AtomicUsize = AtomicUsize::new(0);
 // microseconds, wrapping after 71 minutes: take() them often
-static TOTAL: [AtomicU32; 17] = [const { AtomicU32::new(0) }; 17];
-static COUNT: [AtomicU32; 17] = [const { AtomicU32::new(0) }; 17];
+static TOTAL: [AtomicU32; 21] = [const { AtomicU32::new(0) }; 21];
+static COUNT: [AtomicU32; 21] = [const { AtomicU32::new(0) }; 21];
 
 /// A clock in microseconds.
 pub fn set_clock(f: fn() -> u64) {
@@ -74,11 +82,11 @@ pub fn add(p: Part, since: u64) {
 }
 
 /// Microseconds spent in each part since the last call, in [`NAMES`] order; resets them.
-pub fn take() -> [u64; 17] {
+pub fn take() -> [u64; 21] {
     core::array::from_fn(|i| TOTAL[i].swap(0, Relaxed) as u64)
 }
 
 /// How many times each part was timed since the last call, in [`NAMES`] order; resets them.
-pub fn take_counts() -> [u32; 17] {
+pub fn take_counts() -> [u32; 21] {
     core::array::from_fn(|i| COUNT[i].swap(0, Relaxed))
 }
