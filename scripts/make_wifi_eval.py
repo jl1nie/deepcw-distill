@@ -47,6 +47,10 @@ def main() -> None:
     ap.add_argument("--sweep", type=int, default=1, help="1: one scene per factor value (25 scenes)")
     ap.add_argument("--random", type=int, default=0, help="scenes with every factor drawn at random")
     ap.add_argument("--cq", type=int, default=0, help="running-CQ scenes: we call, stations answer")
+    ap.add_argument("--cq-family", default="base", choices=["base", "wide"],
+                    help="CQ scenes as first made, or with every guess widened (rigsim.make_cq_scene)")
+    ap.add_argument("--cq-policy", default="strongest", choices=["strongest", "first", "closest", "random", "mix"],
+                    help="whom we answer among several callers (rigsim.answer_by)")
     ap.add_argument("--hard", type=int, default=0,
                     help="hard scenes: a crowded band, bad conditions together, transmitter quirks")
     ap.add_argument("--tune", type=int, default=0, help="tuning scenes: the operator goes from station to station")
@@ -64,6 +68,9 @@ def main() -> None:
     plan = rigsim.sweep_conditions() if a.sweep else []
     plan += [(f"random{i:02d}", rigsim.random_conditions(r)) for i in range(a.random)]
     plan += [(f"cq{i:02d}", rigsim.cq_conditions(r)) for i in range(a.cq)]
+    for _, c in plan:
+        if "fading" in c and _.startswith("cq") and (a.cq_family != "base" or a.cq_policy != "strongest"):
+            c.update(family=a.cq_family, policy=a.cq_policy)
     plan += [(f"hard{i:02d}", rigsim.hard_conditions(r)) for i in range(a.hard)]
     plan += [(f"tune{i:02d}", rigsim.tune_conditions(r)) for i in range(a.tune)]
     parts, scenes, t = [], [], 0.0

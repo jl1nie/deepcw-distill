@@ -939,7 +939,7 @@ impl Ui<'_> {
             // the new text to the log every 10 s
             if t_text.elapsed().as_secs() >= 10 && v.text.len() > logged {
                 t_text = Instant::now();
-                let new: String = v.text[logged..].iter().map(|c| if c.0 == b'\n' { '/' } else { c.0 as char }).collect();
+                let new: String = v.text[logged..].iter().map(|c| if c.0 == b'\n' { '|' } else { c.0 as char }).collect();
                 logged = v.text.len();
                 let (f, worst) = {
                     let sh = self.shared.lock().unwrap();
@@ -1077,7 +1077,7 @@ impl Ui<'_> {
                 }
             };
             self.screen.text(&v.text[v.text.len().saturating_sub(400)..]);
-            let all: String = v.text.iter().map(|c| if c.0 == b'\n' { '/' } else { c.0 as char }).collect();
+            let all: String = v.text.iter().map(|c| if c.0 == b'\n' { '|' } else { c.0 as char }).collect();
             log::info!("[demo] {name}: {:?}; {} locks, now {:?}; worst chunk {:.0} ms", all, locks, f, worst);
             std::thread::sleep(std::time::Duration::from_secs(2));
         }

@@ -195,7 +195,7 @@ fn main() {
             }
         }
         for (c, _) in s.out.drain(..) {
-            line.push(if c == b'\n' { '/' } else { c as char });
+            line.push(if c == b'\n' { '|' } else { c as char });
         }
         // a line every 10 s of stream, as the device logs
         if ts >= t_line + 10.0 {

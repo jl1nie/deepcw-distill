@@ -519,6 +519,36 @@ def answered(snrs: list[float], offs: list[float]) -> int:
     return int(np.argmax(snrs))
 
 
+def caller_offset_wide(r: np.random.Generator) -> float:
+    """`caller_offset` widened (the `wide` CQ family): half pile onto our frequency, some call
+    off it, a few far off (a rig on RIT, a different pitch)."""
+    u = r.random()
+    if u < 0.5:
+        return float(r.uniform(-15, 15))
+    s = float(r.choice([-1.0, 1.0]))
+    return s * float(r.uniform(15, 60)) if u < 0.8 else s * float(r.uniform(60, 150))
+
+
+# Whom we answer (`policy` of a CQ scene). How activators choose is not known, so the eval
+# corpora are made with each of these: a rule of the front end that only works under one of
+# them only matches the simulator. Caller 0 is the first to call.
+CQ_POLICIES = ("strongest", "first", "closest", "random")
+
+
+def answer_by(policy: str, r: np.random.Generator, snrs: list[float], offs: list[float]) -> int:
+    if policy == "mix":
+        policy = str(r.choice(CQ_POLICIES))
+    if policy == "strongest":
+        return int(np.argmax(snrs))
+    if policy == "first":
+        return 0
+    if policy == "closest":
+        return int(np.argmin(np.abs(offs)))
+    if policy == "random":
+        return int(r.integers(len(snrs)))
+    raise ValueError(policy)
+
+
 def make_cq_scene(r: np.random.Generator, cond: dict, dur: float = 120.0, pitch: float = 700.0) -> Scene:
     """We call CQ on one frequency and work whoever answers, as on a portable outing: while we
     send (CQ, the report, TU) the receiver is muted; after each of our transmissions, with the
@@ -526,7 +556,15 @@ def make_cq_scene(r: np.random.Generator, cond: dict, dur: float = 120.0, pitch:
     mostly on our frequency and all within 100 Hz of it (`caller_offset`), the later ones a little
     after the first; we answer the strongest (`answered`), it gives its report, we send TU, and the next round starts with callers again
     or with a new CQ. The wanted transmissions (target) are the single caller's, or the
-    one answered among several, and every report; the other callers are not (they are QRM)."""
+    one answered among several, and every report; the other callers are not (they are QRM).
+
+    `cond["family"]` "wide" widens every guess above: up to 6 callers, half of them within 15
+    Hz, some 60-150 Hz off; calls from 0.4 s before we are back on receive (their start lost)
+    to 3 s after; levels +-10 dB; a call sent up to three times; tail-enders calling over the
+    report; stations 120-400 Hz away working each other. `cond["policy"]` says whom we answer
+    (`answer_by`; default the strongest). Without either the scene is as before."""
+    wide = cond.get("family") == "wide"
+    policy = str(cond.get("policy", "strongest"))
     n = int(dur * FS)
     sigma = 1.0
     me = synth.callsign(r)
@@ -548,19 +586,21 @@ def make_cq_scene(r: np.random.Generator, cond: dict, dur: float = 120.0, pitch:
     while t < dur - 8:
         if cq:
             t = send(t, str(r.choice([f"CQ CQ DE {me} {me} K", f"CQ {me} {me} K", f"CQ CQ CQ DE {me} {me} {me} K"])))
-        k = int(r.choice([0, 1, 1, 1, 1, 2, 2, 2, 3, 4]))
+        k = int(r.choice([0, 1, 1, 1, 2, 2, 2, 3, 3, 4, 5, 6] if wide else [0, 1, 1, 1, 1, 2, 2, 2, 3, 4]))
         if k == 0:                              # nobody: CQ again
             t += float(r.uniform(2.0, 4.0))
             cq = True
             continue
-        snrs = [float(cond["snr"]) + float(r.uniform(-6, 6)) for _ in range(k)]
+        spread = 10.0 if wide else 6.0
+        snrs = [float(cond["snr"]) + float(r.uniform(-spread, spread)) for _ in range(k)]
         offs: list[float] = []
         while len(offs) < k:
-            o = caller_offset(r)
-            if all(abs(o - p) >= 15 for p in offs):
+            o = caller_offset_wide(r) if wide else caller_offset(r)
+            if all(abs(o - p) >= (8 if wide else 15) for p in offs):
                 offs.append(o)
-        best = answered(snrs, offs)
-        first = t - bk + float(r.uniform(0.3, 1.5))   # they answer our last element
+        best = answered(snrs, offs) if policy == "strongest" else answer_by(policy, r, snrs, offs)
+        # they answer our last element
+        first = t - bk + float(r.uniform(-0.4, 3.0) if wide else r.uniform(0.3, 1.5))
         end = t
         calls = []
         for i in range(k):
@@ -568,8 +608,12 @@ def make_cq_scene(r: np.random.Generator, cond: dict, dur: float = 120.0, pitch:
             kind = cond["keying"] if i == best else str(r.choice(["keyer"] * 4 + ["bug", "hand"]))
             fist = draw_fist(r, kind, float(r.uniform(*WPM[kind])) + (4 if kind == "keyer" else 0))
             u = r.random()
-            text = call if u < 0.55 else f"{call} {call}" if u < 0.9 else f"DE {call}"
-            t0 = first + (0.0 if i == 0 else float(r.uniform(0.0, 1.2)))
+            if wide:
+                text = (call if u < 0.4 else f"{call} {call}" if u < 0.75 else f"{call} {call} {call}" if u < 0.85
+                        else f"DE {call}" if u < 0.95 else f"DE {call} {call}")
+            else:
+                text = call if u < 0.55 else f"{call} {call}" if u < 0.9 else f"DE {call}"
+            t0 = first + (0.0 if i == 0 else float(r.uniform(0.0, 2.5 if wide else 1.2)))
             n_st += 1
             plan.append((t0, text.split(), fist, pitch + offs[i], snrs[i], i == best, n_st))
             env, _ = keying(r, text.split(), fist)
@@ -582,9 +626,26 @@ def make_cq_scene(r: np.random.Generator, cond: dict, dur: float = 120.0, pitch:
         t0 = t - bk + float(r.uniform(0.3, 1.2))
         plan.append((t0, rep.split(), fist, f0, snr, True, st))
         env, _ = keying(r, rep.split(), fist)
+        if wide and k > 1 and r.random() < 0.3:
+            # a tail-ender: one of the others calls again over the report's end
+            c2, f2, o2, s2, st2 = calls[int(r.choice([i for i in range(k) if i != best]))]
+            plan.append((t0 + len(env) / FS - float(r.uniform(0.0, 1.0)), [c2], f2, o2, s2, False, st2))
         t = send(t0 + len(env) / FS + float(r.uniform(0.3, 1.0)),
                  str(r.choice([f"TU {me}", "TU", f"TU QRZ? DE {me}", f"TU 73 {me} K"])))
         cq = r.random() < 0.4
+    if wide:
+        # stations working each other 120-400 Hz away (the rig's filter takes most of them off)
+        for _ in range(int(r.choice([0, 1, 1, 2]))):
+            f = pitch + float(r.choice([-1.0, 1.0]) * r.uniform(120, 400))
+            snr = float(cond["snr"]) + float(r.uniform(-5, 10))
+            fist = draw_fist(r, "keyer", float(r.uniform(*WPM["keyer"])))
+            n_st += 1
+            tt = float(r.uniform(0, 10))
+            while tt < dur - 10:
+                words = [synth.random_word(r) for _ in range(int(r.integers(3, 9)))]
+                plan.append((tt, words, fist, f, snr, False, n_st))
+                env, _ = keying(r, words, fist)
+                tt += len(env) / FS + float(r.uniform(1, 8))
     # the scene ends in noise: transmissions that would run into the last 3 s are dropped
     rx = np.zeros(n, np.float32)
     txs: list[Tx] = []

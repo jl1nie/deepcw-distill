@@ -32,7 +32,7 @@ BEHIND_RE = re.compile(r"behind ([0-9.]+) s, at most ([0-9.]+)")
 
 
 def read_log(path: str) -> tuple[str, list[float]]:
-    """The decoded text (newlines as '/' in the log become spaces) and every 'behind' figure."""
+    """The decoded text (new lines, '|' in the log, become spaces) and every 'behind' figure."""
     parts, behind = [], []
     for line in Path(path).read_text(errors="replace").splitlines():
         m = TEXT_RE.search(line)
@@ -41,7 +41,10 @@ def read_log(path: str) -> tuple[str, list[float]]:
         b = BEHIND_RE.search(line)
         if b:
             behind.append(float(b.group(1)))
-    return " ".join("".join(parts).replace("/", " ").split()), behind
+    # a new line is '|' in the log ('/' in logs before 2026-12-15, which loses the '/' of
+    # portable calls: K8ENU/M scored as K8ENU M)
+    j = "".join(parts)
+    return " ".join(j.replace("|", " ").split() if "|" in j else j.replace("/", " ").split()), behind
 
 
 def align(ref: str, hyp: str) -> list[tuple[str, int, int]]:
