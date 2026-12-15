@@ -273,6 +273,14 @@ over Wi-Fi, stored in NVS), never compiled in.
     (`window_only`), but the operator's "next station" may go outside the window. With the
     150k model (host, int8): crowded band 51.2% → 45.4% CER, CQ unchanged at 18.8%, dial
     10.2% → 11.1% (two scenes of 20).
+
+    After our CQ the loudest caller in the window is now taken (`strong_db` 0 instead of
+    10 dB; 2026-12-15). Traced on the CQ corpus, most calls lost after our transmission were
+    lost by the lock, not the model: the wanted caller (the loudest, whom the operator
+    answers) was dropped for a weaker one nearer the pitch. Calls copied: 142 → 162 of 246,
+    CQ CER 18.2% → 14.3% (S3 model); the other corpora have no transmissions of ours and do
+    not change. Making the loudest the rule everywhere (`--strongest`) gave the same in CQ
+    but cost the crowded band 45 → 50%.
   - **The decoder rests while we transmit.** It runs 1.5 s after the transmission starts,
     long enough to finish the last characters it heard, then stops until we are back on
     receive (`tx_tail_s`). On the CQ corpus the model ran 44% fewer steps, with the same

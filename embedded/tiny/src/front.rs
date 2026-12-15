@@ -142,7 +142,10 @@ pub struct Config {
     pub pitch_hz: f64,
     /// how long a station stays a candidate after it was last heard, s
     pub keep: f64,
-    /// a station this much stronger (dB) than the one nearest the pitch is taken instead
+    /// a station this much stronger (dB) than the one nearest the pitch is taken instead.
+    /// 0 (with `strong_cq`): after our CQ, the loudest caller near our frequency, the one an
+    /// operator answers. On the CQ corpus (`docs/ja/wifi_eval.md`) 10 dB lost the wanted
+    /// caller to a weaker one nearer the pitch: 142 calls of 246 against 162 with 0.
     pub strong_db: f64,
     /// `strong_db` only where it belongs: within `reselect_s` after our own transmission (the
     /// callers of our CQ) and among stations within `pitch_hz` (they call near our frequency).
@@ -185,7 +188,7 @@ pub struct Config {
 
 impl Default for Config {
     fn default() -> Self {
-        Self { bw: 50.0, lo: 400.0, hi: 1200.0, thresh_db: 6.0, release: 5.0, afc: 0.3, pitch: None, pitch_hz: 100.0, keep: 4.0, nudge: 50.0, strong_db: 10.0, strong_cq: true, window_only: true, tx_tail_s: 1.5, hurry_s: 1.5, shed_s: 4.0, reselect_s: 3.0, keep_partner: false, strongest: false, decide_after_s: 0.0, accumulate: false }
+        Self { bw: 50.0, lo: 400.0, hi: 1200.0, thresh_db: 6.0, release: 5.0, afc: 0.3, pitch: None, pitch_hz: 100.0, keep: 4.0, nudge: 50.0, strong_db: 0.0, strong_cq: true, window_only: true, tx_tail_s: 1.5, hurry_s: 1.5, shed_s: 4.0, reselect_s: 3.0, keep_partner: false, strongest: false, decide_after_s: 0.0, accumulate: false }
     }
 }
 

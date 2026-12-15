@@ -126,7 +126,7 @@ fn main() {
     let mut dec = Decoder::new(&m, (reset > 0.0).then_some(reset));
     dec.replay_chunks = replay;
     dec.onset = onset;
-    let strong_db: f64 = opt("--strong-db").map(|s| s.parse().expect("--strong-db")).unwrap_or(10.0);
+    let strong_db: f64 = opt("--strong-db").map(|s| s.parse().expect("--strong-db")).unwrap_or(Config::default().strong_db);
     let mut s = Single::new(dec, Config { pitch: Some(pitch), release: 15.0, keep: 15.0, strong_db,
                                           strong_cq: !a.iter().any(|x| x == "--strong-anywhere"),
                                           window_only: !a.iter().any(|x| x == "--anywhere"),
