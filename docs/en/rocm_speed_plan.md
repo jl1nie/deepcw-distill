@@ -1,7 +1,8 @@
 # Plan: faster training on ROCm (RX 7900 XTX)
 
-Status: planned 2026-12-17; revised the same day to check only what can differ. The code
-(section 3) is written; the checks (section 4) have not run.
+Status: stopped 2026-12-17. Check 3 (speed) was run first and showed no gain, so the
+correctness checks were not run and the switch is off by default (`DEEPCW_FAST_CONV=1` turns
+it on). See section 6.
 
 ## 1. Where the time goes
 
@@ -92,3 +93,20 @@ Separate tasks found while planning, not needed for the convs:
 - `training.md` section 9 says `--compile` gave non-finite losses for `st120la` on ROCm, yet
   `runs/s3_L2` was trained compiled on ROCm. Check 4 runs compiled and bears on it, but the
   note is about the plain path.
+
+## 6. Result (2026-12-17)
+
+- **Compile hang, teacher only.** With the switch on, `--compile-teacher` never finished: under
+  `no_grad` nothing saves the GLU's output, so Inductor recomputed it inside each of the 17
+  taps of the shift-sum. Of the four block-size variants Inductor builds for that kernel, the
+  largest had 5 MB of LLVM IR and AMD's backend had not finished it after 10 minutes. Found by
+  reading Inductor's cache (`/tmp/torchinductor_$USER/triton/0/*/*.llir`). In training the
+  GLU output is saved for the backward, so the students' kernels stay small (one st96x4
+  ConvModule: forward compile 49 s against 14 s, backward the same). The gate now also needs
+  grad mode.
+- **Speed** (`--time-parts 200`, the 14.3 it/s flags, run back to back): `=1` 14.18 it/s,
+  `=0` 14.30 it/s; the backward's GPU time 33.3 against 32.6 ms. The microbenchmarks' savings
+  (section 1) do not show up in the step; why was not studied, since the ceiling did not
+  justify it.
+- A first `=0` run right after the GPU had been lost gave 11.9 it/s (backward 46 ms); later
+  runs gave 14.3 again.

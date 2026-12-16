@@ -6,6 +6,17 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 Knowledge distillation of the DeepCW CW/Morse decoder (Conformer-CTC, ~3.6M params, from `e04/deepcw-engine`, MIT) into smaller students. The hard constraint: **every student keeps the teacher's I/O contract** — `spectrogram [B,1,T,65]` → `log_probs [B,(T-1)//2+1,42]`, CTC blank = 41 — so exported ONNX files are drop-in replacements in deepcw-engine / Wifi Rig CTRL. Documentation: `README.md` (English entry) / `README.ja.md`, and per-reader guides in `docs/en/` (the original) with Japanese translations in `docs/ja/`: `app.md` (app users), `model.md` (using the model in other programs), `training.md` (training), `results.md` (measurements and history). Until those are written, the former Japanese README with the plan, presets, results and flags is `docs/ja/notes.md`. Change the English text first, then the Japanese translation (each says which English version it follows); keep them updated when results or flags change.
 
+## Working rule: hypothesis before measurement
+
+Avoid reaching for measurements (training runs, benchmarks, full checks) before thinking. First
+write down the hypothesis and the specific points that would confirm or refute it, and settle
+what can be settled by reading: the code, and the artifacts already on disk (Inductor's kernel
+cache in `/tmp/torchinductor_$USER`, ONNX graphs, logs, `runs/*/log.jsonl`). Measure only what
+reading cannot settle, at the smallest scale that settles it (one module compiled, not a
+training run). When a cause is found, look for the same structure elsewhere in the code before
+measuring again. Before speed work, bound the possible gain (e.g. the CPU time per step caps
+any GPU-side speed-up) and drop the work if the bound does not justify it.
+
 ## Setup and commands
 
 PyTorch is installed separately (ROCm build for the RX 7900 XTX; device name is still `cuda`), then `pip install -r requirements.txt`. The teacher is not committed: `bash scripts/setup.sh` clones deepcw-engine into `third_party/` (gitignored, as are `runs/`, `export/`, `*.pt`, `*.onnx`).

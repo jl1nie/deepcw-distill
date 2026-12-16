@@ -288,8 +288,8 @@ The GUI embeds the model at build time. `.venv-gui` is a small torch-free enviro
   `--workers 8 --teacher-amp --compile --compile-teacher --fused-adam --compile-mode reduce-overhead`.
 - **Speed on ROCm** (RX 7900 XTX, st96x4, 2026-12-17): 14.3 it/s with
   `--teacher-amp --compile --compile-teacher --fused-adam`; `reduce-overhead` (HIP graphs) is
-  slower there (10.7). The step is bound by MIOpen's small convolutions; the plan to
-  speed them up is in [rocm_speed_plan.md](rocm_speed_plan.md).
+  slower there (10.7). Rewriting MIOpen's small convolutions (`DEEPCW_FAST_CONV=1`, off by
+  default) gave no gain in the step; see [rocm_speed_plan.md](rocm_speed_plan.md).
 - **Farnsworth spacing** blurs character and word gaps. A 20% share up to 2.5× made the
   model run words together; 5% up to 1.8× is used now.
 - **The teacher does not hear overlaps the student hears.** In pileup scenes the teacher

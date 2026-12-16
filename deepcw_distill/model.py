@@ -144,16 +144,19 @@ def _fake_quant(x: torch.Tensor, scale: float) -> torch.Tensor:
 
 # Faster training on ROCm (docs/en/rocm_speed_plan.md). MIOpen runs the frontend's small
 # Conv2d weight gradients and the depthwise Conv1d on slow kernels; both are rewritten for
-# compiled training only. DEEPCW_FAST_CONV: "auto" (default: on with a ROCm build of torch),
-# "1" or "0"; read once at import. The gate also needs torch.compile to be tracing (so eager
-# runs, evaluations and ONNX export with dynamo=False keep the plain convs) and a GPU input.
-_FAST_CONV_ENV = os.environ.get("DEEPCW_FAST_CONV", "auto")
-_FAST_CONV = (_FAST_CONV_ENV == "1") or (_FAST_CONV_ENV == "auto" and torch.version.hip is not None)
+# compiled training only. Off by default: in the S3 recipe it gave no speed-up (14.2 against
+# 14.3 it/s, 2026-12-17). DEEPCW_FAST_CONV=1 turns it on; read once at import. The gate also
+# needs torch.compile to be tracing (so eager runs, evaluations and ONNX export with
+# dynamo=False keep the plain convs), grad mode and a GPU input.
+_FAST_CONV = os.environ.get("DEEPCW_FAST_CONV", "0") == "1"
 _SHIFT_SUM_MAX_TAPS = 17   # the depthwise convs (15, 17); not st120c's conv mixer (48-64 taps)
 
 
 def _fast_conv(x: torch.Tensor) -> bool:
-    return _FAST_CONV and x.is_cuda and torch.compiler.is_compiling()
+    # Not without grad (the teacher under no_grad): nothing then saves the GLU's output, so
+    # Inductor recomputes it inside every tap of the shift-sum, and the AMD LLVM backend took
+    # over 10 minutes on one such kernel (5 MB of IR) for the teacher's k17.
+    return _FAST_CONV and x.is_cuda and torch.is_grad_enabled() and torch.compiler.is_compiling()
 
 
 def _conv_taps(x: torch.Tensor, kh: int, kw: int, sh: int, sw: int, ho: int, wo: int) -> torch.Tensor:
