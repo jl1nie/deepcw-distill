@@ -327,9 +327,12 @@ def main():
             first = torch.tensor(_letters(0))
             sd["classifier.weight"] = torch.cat([sd["classifier.weight"], sd["classifier.weight"][first]])
             sd["classifier.bias"] = torch.cat([sd["classifier.bias"], sd["classifier.bias"][first] - 4.0])
-        student.load_state_dict(sd)
+        own = student.state_dict()
+        sd = {k: v for k, v in sd.items() if k in own and own[k].shape == v.shape}
+        fresh = [k for k in own if k not in sd]
+        student.load_state_dict(sd, strict=not fresh)
         ema.load_state_dict(student.state_dict())
-        print(f"init from {a.init} (step {ck.get('step', '?')})")
+        print(f"init from {a.init} (step {ck.get('step', '?')})" + (f"; {len(fresh)} tensors fresh" if fresh else ""))
 
     if a.prosign_tokens:             # labels: one id per run-together prosign
         from . import synth as _synth

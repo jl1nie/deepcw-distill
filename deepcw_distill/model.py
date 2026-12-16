@@ -58,6 +58,11 @@ class ModelConfig:
     # `lookahead_chunks` chunks. Only one layer may look ahead, otherwise the look-ahead
     # compounds with depth; so the latency grows by exactly lookahead_chunks * chunk frames.
     lookahead_chunks: int = 0
+    # Token mixer of each block: "attn" (self-attention) or "conv": a second conv module in its
+    # place (causal depthwise kernel mixer_kernel; the top layer also sees lookahead_chunks *
+    # chunk frames ahead, as the look-ahead attention does). The attention-free ablation.
+    mixer: str = "attn"
+    mixer_kernel: int = 48
 
     @staticmethod
     def teacher() -> "ModelConfig":
@@ -87,6 +92,10 @@ PRESETS: dict[str, dict] = {
     # the fixed station's (a PC: the skimmer app): st128 with the look-ahead, about twice st120la
     "st128la": dict(d_model=128, num_layers=6, num_heads=4, frontend_channels=(24, 48, 64), conv_kernel=15,
                     causal=True, frontend_norm="batch", pos="rope", chunk=16, left_chunks=10, lookahead_chunks=1),
+    # the attention-free ablation of st120la with left_chunks=2: same span per layer (48 frames back)
+    "st120c": dict(d_model=120, num_layers=4, num_heads=4, frontend_channels=(16, 32, 48), conv_kernel=15,
+                   causal=True, frontend_norm="batch", pos="rope", chunk=16, left_chunks=2, lookahead_chunks=1,
+                   mixer="conv", mixer_kernel=48),
 }
 
 
@@ -221,10 +230,11 @@ def _depthwise_shift_sum(conv: nn.Conv1d, y: torch.Tensor) -> torch.Tensor:
 
 class ConvModule(nn.Module):
     def __init__(self, d: int, kernel: int, norm: str, dropout: float, rank: int | None = None,
-                 causal: bool = False):
+                 causal: bool = False, right: int = 0):
         super().__init__()
         self.causal = causal
         self.kernel = kernel
+        self.right = right  # causal only: frames ahead (the kernel spans kernel-1-right back)
         self.norm = nn.LayerNorm(d)
         # 1x1 convolutions written as Linear on [B,T,D] (same maths as Conv1d k=1)
         self.pointwise_in = make_proj(d, 2 * d, rank)
@@ -241,7 +251,7 @@ class ConvModule(nn.Module):
     def forward(self, x):  # [B,T,D]
         y = F.glu(self.pointwise_in(self.norm(x)), dim=-1).transpose(1, 2)
         if self.causal:
-            y = F.pad(y, (self.kernel - 1, 0))
+            y = F.pad(y, (self.kernel - 1 - self.right, self.right))
         dw = _depthwise_shift_sum(self.depthwise, y) if (self.training and _DW_SHIFT) else self.depthwise(y)
         y = F.silu(self.dw_norm(dw)).transpose(1, 2)
         return self.dropout(self.pointwise_out(y))
@@ -283,12 +293,16 @@ class SelfAttention(nn.Module):
 
 
 class ConformerBlock(nn.Module):
-    def __init__(self, cfg: ModelConfig):
+    def __init__(self, cfg: ModelConfig, top: bool = False):
         super().__init__()
         d = cfg.d_model
         self.ffn1 = FeedForward(d, cfg.ffn_mult, cfg.dropout, cfg.rank)
-        self.attn_norm = nn.LayerNorm(d)
-        self.self_attn = SelfAttention(d, cfg.num_heads, cfg.dropout, cfg.rank)
+        if cfg.mixer == "conv":
+            right = cfg.lookahead_chunks * cfg.chunk if (top and cfg.lookahead_chunks) else 0
+            self.mix = ConvModule(d, cfg.mixer_kernel + right, cfg.conv_norm, cfg.dropout, cfg.rank, True, right)
+        else:
+            self.attn_norm = nn.LayerNorm(d)
+            self.self_attn = SelfAttention(d, cfg.num_heads, cfg.dropout, cfg.rank)
         self.attn_dropout = nn.Dropout(cfg.dropout)
         self.conv_module = ConvModule(d, cfg.conv_kernel, cfg.conv_norm, cfg.dropout, cfg.rank, cfg.causal)
         self.ffn2 = FeedForward(d, cfg.ffn_mult, cfg.dropout, cfg.rank)
@@ -296,9 +310,12 @@ class ConformerBlock(nn.Module):
 
     def forward(self, x, attn_mask=None, pos=None):
         x = x + 0.5 * self.ffn1(x)
-        y = self.attn_norm(x)
-        y = self.self_attn(y, attn_mask, pos)
-        x = x + self.attn_dropout(y)
+        if hasattr(self, "mix"):
+            x = x + self.mix(x)
+        else:
+            y = self.attn_norm(x)
+            y = self.self_attn(y, attn_mask, pos)
+            x = x + self.attn_dropout(y)
         x = x + self.conv_module(x)
         x = x + 0.5 * self.ffn2(x)
         return self.final_norm(x)
@@ -332,7 +349,7 @@ class ConformerCTC(nn.Module):
         self.input_projection = nn.Linear(self.frontend.out_dim, cfg.d_model)
         self.input_norm = nn.LayerNorm(cfg.d_model)
         self.input_dropout = nn.Dropout(cfg.dropout)
-        self.encoder = nn.ModuleList(ConformerBlock(cfg) for _ in range(cfg.num_layers))
+        self.encoder = nn.ModuleList(ConformerBlock(cfg, j == cfg.num_layers - 1) for j in range(cfg.num_layers))
         self.output_norm = nn.LayerNorm(cfg.d_model)
         self.classifier = nn.Linear(cfg.d_model, cfg.num_classes)
 

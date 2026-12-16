@@ -21,6 +21,9 @@ pub struct Config {
     pub left_chunks: usize,
     pub lookahead_chunks: usize,
     pub frontend: [usize; 3],
+    /// 0: self-attention; else the attention-free token mixer, a second conv module with this
+    /// causal kernel (the top layer's also sees `lookahead_chunks·chunk` frames ahead)
+    pub mixer_kernel: usize,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -103,6 +106,7 @@ impl<'a> Blob<'a> {
             left_chunks: c[8],
             lookahead_chunks: c[9],
             frontend: [c[10], c[11], c[12]],
+            mixer_kernel: c.get(13).copied().unwrap_or(0),
         };
         let count = r.u32()? as usize;
         let mut tensors = BTreeMap::new();

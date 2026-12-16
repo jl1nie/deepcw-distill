@@ -64,7 +64,9 @@ const MARK_W: usize = 12;
 /// The waterfall's width.
 const WF_W: usize = W - MARK_W;
 const TEXT_Y: usize = WF_Y + WF_H + 4;
-const TEXT_ROWS: usize = 6;
+const TEXT_ROWS: usize = 5;
+/// the other callers' line, below the text
+const SIDE_Y: usize = TEXT_Y + TEXT_ROWS * 20 + 2;
 const TEXT_COLS: usize = W / 10;
 const FOOT_Y: usize = H - 12;
 
@@ -177,6 +179,26 @@ impl Screen {
         let mut c = Canvas::new(W, STATUS_H, Rgb565::new(2, 6, 4));
         Text::with_baseline(text, Point::new(3, 2), MonoTextStyle::new(&FONT_6X10, Rgb565::WHITE), Baseline::Top).draw(&mut c).ok();
         c.blit(&mut self.lcd, 0, 0);
+    }
+
+    /// The other callers' calls (`Single::side_jobs`), newest first, as many as fit.
+    pub fn side(&mut self, calls: &[String]) {
+        let mut c = Canvas::new(W, 20, Rgb565::BLACK);
+        let mut line = String::new();
+        for call in calls {
+            if !line.is_empty() && line.len() + 1 + call.len() > TEXT_COLS - 2 {
+                break;
+            }
+            if !line.is_empty() {
+                line.push(' ');
+            }
+            line.push_str(call);
+        }
+        if !line.is_empty() {
+            Text::with_baseline("+", Point::new(0, 0), MonoTextStyle::new(&FONT_10X20, Rgb565::new(10, 40, 31)), Baseline::Top).draw(&mut c).ok();
+            Text::with_baseline(&line, Point::new(14, 0), MonoTextStyle::new(&FONT_10X20, Rgb565::new(10, 50, 31)), Baseline::Top).draw(&mut c).ok();
+        }
+        c.blit(&mut self.lcd, 0, SIDE_Y);
     }
 
     /// The footer.

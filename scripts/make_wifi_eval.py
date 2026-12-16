@@ -53,6 +53,8 @@ def main() -> None:
                     help="whom we answer among several callers (rigsim.answer_by)")
     ap.add_argument("--hard", type=int, default=0,
                     help="hard scenes: a crowded band, bad conditions together, transmitter quirks")
+    ap.add_argument("--qso", type=int, default=0,
+                    help="S3 QSO scenes: one chaser taking turns with us (rigsim.qso_conditions)")
     ap.add_argument("--tune", type=int, default=0, help="tuning scenes: the operator goes from station to station")
     ap.add_argument("--freq", type=int, default=7_023_000, help="the dial at the start of each tuning scene, Hz (dial.txt)")
     ap.add_argument("--dur", type=float, default=90.0, help="length of each scene, s")
@@ -73,12 +75,13 @@ def main() -> None:
             c.update(family=a.cq_family, policy=a.cq_policy)
     plan += [(f"hard{i:02d}", rigsim.hard_conditions(r)) for i in range(a.hard)]
     plan += [(f"tune{i:02d}", rigsim.tune_conditions(r)) for i in range(a.tune)]
+    plan += [(f"qso{i:02d}", rigsim.qso_conditions(r)) for i in range(a.qso)]
     parts, scenes, t = [], [], 0.0
     txrx: list[tuple[float, float]] = []
     dial: list[tuple[float, float]] = []
     for i, (name, cond) in enumerate(plan):
         make = (rigsim.make_cq_scene if name.startswith("cq") else
-                rigsim.make_hard_scene if name.startswith("hard") else
+                rigsim.make_hard_scene if name.startswith(("hard", "qso")) else
                 rigsim.make_tune_scene if name.startswith("tune") else rigsim.make_scene)
         sc = make(np.random.default_rng([a.seed, i]), cond, a.dur, a.pitch)
         txrx += [(t + t0, t + t1) for t0, t1 in sc.ours]

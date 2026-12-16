@@ -54,7 +54,8 @@ const TXRX: bool = true;
 
 /// Build-time switches (DCW_EXP, comma-separated): `demo` boots into the demo even when the
 /// IC-705 is set up; `bench` logs micro-benchmarks of the decoder's building blocks at boot;
-/// `check` runs the determinism check (`CHECK_DETERMINISM`).
+/// `check` runs the determinism check (`CHECK_DETERMINISM`); `sleep` parks the board (screen
+/// off, deep sleep) right after boot.
 const EXP: &str = match option_env!("DCW_EXP") { Some(s) => s, None => "" };
 fn exp(name: &str) -> bool {
     EXP.split(',').any(|e| e == name)
@@ -479,6 +480,32 @@ struct Shared {
     /// 0.1 s blocks decoded since the start
     blocks: usize,
     done: bool,
+    /// the other callers' calls, read while we transmit (`Single::side_jobs`), newest first
+    side: Vec<String>,
+}
+
+/// The other callers of each stretch of receive, read afterwards (`Single::side_jobs`), at most
+/// this many, strongest first.
+const SIDE_MAX: usize = 3;
+/// Read them all even when receive is back before they are done (the decoder then falls
+/// behind for a while); else what is left is dropped, as the screen is not looked at while
+/// keying anyway and the list only has to be there by the next pause.
+const SIDE_FINISH: bool = true;
+/// How long a call stays in the list after it was last read, s.
+const SIDE_KEEP_S: u64 = 60;
+
+/// The words of a side text that look like calls: letters and digits (or a '/'), at least 4.
+fn calls_in(text: &str) -> Vec<String> {
+    text.split_whitespace()
+        .filter(|w| {
+            w.len() >= 4
+                && w.len() <= 12
+                && w.bytes().any(|c| c.is_ascii_digit())
+                && w.bytes().any(|c| c.is_ascii_uppercase())
+                && w.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'/')
+        })
+        .map(String::from)
+        .collect()
 }
 
 /// The decode task: lock, channel filter, model, at a lower priority than the screen task,
@@ -494,21 +521,79 @@ fn decode_task(model: &Model, rx: Receiver<Msg>, shared: &Mutex<Shared>) {
         s
     };
     let mut s = new();
-    for m in rx {
+    let mut jobs: std::collections::VecDeque<distillcw_tiny::front::SideJob> = Default::default();
+    // (call, when last read)
+    let mut side: Vec<(String, Instant)> = Vec::new();
+    // the caller being read, and when its reading began
+    let mut reader: Option<(distillcw_tiny::front::SideReader, Instant, f64)> = None;
+    // time spent in the reader's steps, and the audio blocks handled meanwhile
+    let (mut busy, mut between) = (0u128, 0usize);
+    loop {
+        // While we transmit (or SIDE_FINISH), the other callers are read 0.1 s at a time in the
+        // gaps between audio blocks: a block waiting always goes first, so the decoder never
+        // falls behind for them (a whole caller at once held it up to 18 s).
+        let reading = (s.resting() || SIDE_FINISH) && (reader.is_some() || !jobs.is_empty());
+        let m = if reading {
+            match rx.try_recv() {
+                Ok(m) => m,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    if reader.is_none() {
+                        let j = jobs.pop_front().expect("a job");
+                        reader = Some((s.side_reader(&j), Instant::now(), j.audio.len() as f64 / 3200.0));
+                    }
+                    let (r, t0, secs) = reader.as_mut().unwrap();
+                    let ts = Instant::now();
+                    let more = r.step();
+                    busy += ts.elapsed().as_micros();
+                    if !more {
+                        let text = String::from_utf8_lossy(&r.text).into_owned();
+                        log::info!("[side] {:.0} Hz ({secs:.1} s): {text:?} after {} ms, {} ms reading, {between} blocks between", r.f, t0.elapsed().as_millis(), busy / 1000);
+                        (busy, between) = (0, 0);
+                        for c in calls_in(&text) {
+                            side.retain(|x| x.0 != c);
+                            side.insert(0, (c, Instant::now()));
+                        }
+                        reader = None;
+                        let list: Vec<String> = side.iter().map(|x| x.0.clone()).collect();
+                        shared.lock().unwrap().side = list;
+                    }
+                    continue;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
+            }
+        } else {
+            match rx.recv() {
+                Ok(m) => m,
+                Err(_) => break,
+            }
+        };
         match m {
             Msg::Start => {
                 drop(s);
                 s = new();
+                jobs.clear();
+                reader = None;
+                side.clear();
                 *shared.lock().unwrap() = Shared::default();
             }
             Msg::Pitch(p) => s.set_pitch(p),
-            Msg::Tx(on) => s.set_tx(on),
+            Msg::Tx(on) => {
+                if on {
+                    jobs = s.side_jobs(SIDE_MAX).into();
+                } else if !SIDE_FINISH && (reader.is_some() || !jobs.is_empty()) {
+                    log::info!("[side] back on receive: {} left unread", jobs.len() + reader.is_some() as usize);
+                    jobs.clear();
+                    reader = None;
+                }
+                s.set_tx(on);
+            }
             Msg::Dial(shift) => s.dial(shift),
             Msg::Cycle => match s.cycle() {
                 Some(g) => log::info!("[touch] holding the station at {g:.0} Hz"),
                 None => log::info!("[touch] no other station heard"),
             },
             Msg::Audio(blk) => {
+                between += reader.is_some() as usize;
                 let t = Instant::now();
                 let done = shared.lock().unwrap().blocks;
                 let sent = SENT.load(core::sync::atomic::Ordering::Relaxed);
@@ -528,6 +613,11 @@ fn decode_task(model: &Model, rx: Receiver<Msg>, shared: &Mutex<Shared>) {
                 sh.window = s.cfg.pitch.map(|p| (p, s.cfg.pitch_hz));
                 sh.locks = s.locks;
                 sh.blocks += 1;
+                let n = side.len();
+                side.retain(|x| x.1.elapsed().as_secs() < SIDE_KEEP_S);
+                if side.len() != n {
+                    sh.side = side.iter().map(|x| x.0.clone()).collect();
+                }
             }
             Msg::Finish => {
                 // SAFETY: asks about the calling task
@@ -693,6 +783,12 @@ fn main() {
     let p = Peripherals::take().expect("peripherals");
     let mut i2c = I2cDriver::new(p.i2c0, p.pins.gpio12, p.pins.gpio11, &I2cConfig::new().baudrate(400.kHz().into())).expect("i2c");
     board::init(&mut i2c).expect("board init");
+    if exp("sleep") {
+        // park the board: screen dark, deep sleep with no wake source (reset or reflash wakes it)
+        let _ = board::backlight(&mut i2c, 0);
+        log::info!("[sleep] deep sleep");
+        unsafe { sys::esp_deep_sleep_start() };
+    }
     let mut screen = display::Screen::new(p.spi2, p.pins.gpio36, p.pins.gpio37, p.pins.gpio3, p.pins.gpio35).expect("screen");
     // the speaker stays off (amplifier not even enabled) unless SPEAKER is set
     let speaker = if SPEAKER {
@@ -850,6 +946,7 @@ struct View {
     blocks: usize,
     text: Vec<(u8, f32)>,
     shown: usize,
+    side: Vec<String>,
     /// how far the decoder is behind the audio, s; the most so far
     behind: f64,
     worst_behind: f64,
@@ -857,7 +954,7 @@ struct View {
 
 impl View {
     fn new() -> Self {
-        Self { frames: Frames::new(), band_lo: 400.0, noise: 0.0, k: 0, blocks: 0, text: Vec::new(), shown: usize::MAX, behind: 0.0, worst_behind: 0.0 }
+        Self { frames: Frames::new(), band_lo: 400.0, noise: 0.0, k: 0, blocks: 0, text: Vec::new(), shown: usize::MAX, side: Vec::new(), behind: 0.0, worst_behind: 0.0 }
     }
 }
 
@@ -887,11 +984,16 @@ impl Ui<'_> {
             cols.push(core::array::from_fn(|i| libm_log1p(r[i] / nz) / 3.0));
             *k += 1;
         });
-        let (f, pinned, last_ms, worst, cands, window, done) = {
+        let (f, pinned, last_ms, worst, cands, window, done, side) = {
             let mut sh = self.shared.lock().unwrap();
             v.text.append(&mut sh.out);
-            (sh.f, sh.pinned, sh.last_ms, sh.worst_ms, sh.cands.clone(), sh.window, sh.blocks)
+            let side = (sh.side != v.side).then(|| sh.side.clone());
+            (sh.f, sh.pinned, sh.last_ms, sh.worst_ms, sh.cands.clone(), sh.window, sh.blocks, side)
         };
+        if let Some(side) = side {
+            self.screen.side(&side);
+            v.side = side;
+        }
         // audio handed to the decoder and not yet decoded (this block included)
         v.behind = (v.blocks + 1).saturating_sub(done) as f64 * 0.1;
         v.worst_behind = v.worst_behind.max(v.behind);

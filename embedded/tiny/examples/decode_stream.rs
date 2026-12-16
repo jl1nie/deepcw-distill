@@ -118,7 +118,7 @@ fn main() {
     if !float {
         // as the firmware runs it
         m.quantize(Quant::All);
-        assert!(m.quantize_attention());
+        assert!(m.quantize_attention() || m.cfg.mixer_kernel > 0);
     }
 
     let pcm = read_wav(&wav);
@@ -138,6 +138,7 @@ fn main() {
                                           strongest: a.iter().any(|x| x == "--strongest"),
                                           accumulate: a.iter().any(|x| x == "--accumulate"),
                                           decide_after_s: opt("--decide").map(|s| s.parse().expect("--decide")).unwrap_or(0.0),
+                                          lead: !a.iter().any(|x| x == "--no-lead"),
                                           switch_db: opt("--switch").map(|s| s.parse().expect("--switch")).unwrap_or(Config::default().switch_db),
                                           ..Config::default() });
     s.set_pitch(pitch); // a pitch away from 700 Hz widens the band searched, as on the device
@@ -149,6 +150,16 @@ fn main() {
     let tail = [0i16; 160 * 250]; // 5 s of silence: the last words come out
     let mut k_tx = 0;
     let trace = a.iter().any(|x| x == "--trace");
+    // --side N: at the start of each of our transmissions, read up to N other callers of the
+    // stretch of receive before it (Single::side_decode); a [round] line at its end
+    let side: usize = opt("--side").map(|s| s.parse().expect("--side")).unwrap_or(0);
+    let mut tx_was = false;
+    let mut round_text = String::new();
+    let mut round_side: Vec<(f64, f64, Vec<u8>)> = Vec::new();
+    let mut round_at = 0.0;
+    if let Some(m) = opt("--side-min") {
+        s.side_min = m.parse().expect("--side-min");
+    }
     let mut traced = (0usize, None::<i64>);
     let mut traced_det = 0usize;
     for (ip, pkt) in pcm.chunks(160).chain(tail.chunks(160)).enumerate() {
@@ -169,7 +180,18 @@ fn main() {
             freq = Some(f);
         }
         if !txrx.is_empty() {
-            s.set_tx(k_tx < txrx.len() && txrx[k_tx].0 <= ts);
+            let on = k_tx < txrx.len() && txrx[k_tx].0 <= ts;
+            if on && !tx_was && side > 0 {
+                round_side = s.side_decode(side);
+                round_at = ts;
+            }
+            if !on && tx_was && side > 0 {
+                let c: Vec<String> =
+                    round_side.drain(..).map(|(f, p, t)| format!("{:.0}:{:.1}:{:?}", f, 10.0 * p.log10(), String::from_utf8_lossy(&t))).collect();
+                println!("{:9.2} [round] {:.2} main {:?} side {}", ts, round_at, std::mem::take(&mut round_text), c.join(" "));
+            }
+            tx_was = on;
+            s.set_tx(on);
         }
         x.clear();
         x.extend(pkt.iter().map(|&v| v as f32 / 32768.0));
@@ -196,6 +218,9 @@ fn main() {
         }
         for (c, _) in s.out.drain(..) {
             line.push(if c == b'\n' { '|' } else { c as char });
+            if side > 0 {
+                round_text.push(if c == b'\n' { '|' } else { c as char });
+            }
         }
         // a line every 10 s of stream, as the device logs
         if ts >= t_line + 10.0 {

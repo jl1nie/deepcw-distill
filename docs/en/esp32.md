@@ -100,7 +100,9 @@ ESP toolchain and is kept out of the host workspace.
 configuration (width, layers, heads, chunk, past chunks, kernel, front-end channels,
 classes, look-ahead), then named float32 tensors, each 4-byte aligned. Batch norms are
 folded into the convolution before them at export, so the engine has no batch norm. The
-firmware embeds the blob and reads the tensors in place.
+firmware embeds the blob and reads the tensors in place. A 14th configuration word,
+`mixer_kernel`, is 0 for attention and otherwise the kernel of the attention-free token
+mixer (preset `st120c`); blobs with 13 words are attention models.
 
 Without the checkpoint (a fresh clone has no `runs/` and needs no torch),
 `scripts/onnx_to_tiny.py` writes the same blob from a streaming ONNX and its `.json`
@@ -252,6 +254,9 @@ over Wi-Fi, stored in NVS), never compiled in.
     their latencies): 48 cycles a value to 28 (`ops::quant_tests` checks the same output).
   - The channel filter and the lock's spectrum split between the two cores; the waterfall
     computes only the frames it shows (`Frames::push_every`).
+  - The conv modules' GLU and depthwise conv split their channels between the two cores,
+    and the depthwise conv sums a channel's 16 frames tap by tap (its kernel is no multiple
+    of 4, so the SIMD product never applied): 40 to 26 ms per second of audio (2026-12-16).
 
   Two traps on the way. A fresh clone's first build fails to find `partitions.csv`
   (esp-idf-sys builds before `build.rs` writes `sdkconfig.gen.defaults`): write that file

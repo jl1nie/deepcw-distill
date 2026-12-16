@@ -80,10 +80,24 @@ state, which `streaming.py` exports as a fixed-shape ONNX.
 | **`st96la`** | 96 | 6 | 4 | yes, 1 chunk look-ahead | 0.92 M | **st96la_c is this preset** |
 | `st120la` | 120 | 4 | 4 | yes, 1 chunk look-ahead | 0.96 M | streaming state 17% smaller (for small devices); in trial |
 | `st128la` | 128 | 6 | 4 | yes, 1 chunk look-ahead | 1.62 M | for a fixed station (a PC: the skimmer); in training (`runs/st128la_fx`, skimmer scenes, about 8 it/s on the RTX 4060, now bound by the GPU) |
+| `st120c` | 120 | 4 | — | yes, 1 chunk look-ahead | 0.93 M | `st120la` with `--left-chunks 2` and no attention: a second conv module (causal kernel 48 = 1.44 s, the top layer's 16 frames ahead) as the token mixer (`mixer="conv"`); the attention-free ablation: 1.3 points worse than attention on the S3 QSOs (`docs/ja/wifi_eval.md`), not faster on the CoreS3 |
 
 Width and layers can also be set with `--d-model`, `--layers`, `--heads`; chunking with
 `--chunk` and `--left-chunks`. A new variant should normally be a new config field and
-preset in `model.py`, not a new class.
+preset in `model.py`, not a new class. `--init` copies every weight whose name and shape
+match and starts the rest fresh (it says how many), so a variant can start from a trained
+model.
+
+**Keep the stacked context inside the training clips.** A layer attends to its own chunk
+and `left_chunks` before it, and its depthwise conv adds `conv_kernel` − 1 frames; layers
+stack, so an output depends on up to `layers × ((left_chunks + 1) · chunk + conv_kernel − 1)`
+frames of the past: 22.8 s for `st120la` (4 layers, 10 past chunks), 28.8 s with 6 layers.
+Training clips are at most 12 s and every one starts from a zero state, so in training that
+window always holds the clip's start; on live audio past 12 s it never does, a state the
+loss never constrained. That is where the "noise stops a causal model" pitfall (section 9)
+comes from. With `--left-chunks 2` (7.4 s for 4 layers) and clips of 8 and 12 s, the later
+part of each clip trains the steady state, and the model no longer needs the idle reset
+(section 9).
 
 ## 4. The recipe for st96la_c
 
@@ -253,7 +267,13 @@ The GUI embeds the model at build time. `.venv-gui` is a small torch-free enviro
 - **Noise stops a causal model.** After a few seconds of noise alone it stops decoding,
   in whole-window inference too. Per-clip evaluations cannot see this; the app's reset
   handles it ([model.md](model.md), section 4). Training on long clips with noise gaps
-  (`--long-frac`) did not remove it and hurt strong signals in pileups.
+  (`--long-frac`) did not remove it and hurt strong signals in pileups. The cause is the
+  stacked context outliving the training clips (section 3). Fine-tuning the S3 model for
+  50k steps on clips of 8 and 12 s with 10, 3 and 2 past chunks (2026-12-16, scored through
+  the CoreS3's path, `docs/ja/wifi_eval.md`), the CER of the sweep without the reset went
+  18.0 / 7.9 / 4.1% against 3.1 / 4.4 / 4.0% with it, and on 100 simulated S3 QSOs turning
+  the reset off cost +2.9 points with 10 past chunks and +0.2 with 2. The 2-chunk model is
+  as accurate overall (21.0 against 21.2% on the QSOs), a little worse below 18 WPM.
 - **`--compile` on ROCm** gave non-finite losses for `st120la`; train it without.
 - **Speed on CUDA** (RTX 4060, st120la, 2026-12-14). The model is small, so a step is
   bound by kernel launches and by the CPU waiting on the GPU, not by memory bandwidth (the

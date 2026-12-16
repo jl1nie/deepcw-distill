@@ -117,9 +117,12 @@ least 0.7 (skimmer) or 0.5 (single), and the app greys out characters below 0.6.
 ### Reset after silence (required)
 
 After a few seconds of noise alone, the model stops decoding even strong signals that
-follow. This is a property of the model (it was trained on clips of up to 12 s in which
-the signal starts near the beginning), not of the streaming code. Every decoder that runs
-on live audio must therefore reset:
+follow. This is a property of the model, not of the streaming code: its stacked attention
+context (22.8 s for st120la) is longer than its training clips (up to 12 s, each from a
+zero state), so on long audio it runs in states training never reached
+([training.md](training.md), section 3). Every decoder that runs the released models
+(st96la_c, st120la) on live audio must therefore reset (models trained with 2 past chunks
+do not need it):
 
 1. Count output frames since the last non-space character.
 2. When that exceeds **4 s** (133 frames), set every state back to zeros, then run the last

@@ -39,6 +39,8 @@ class StreamingStep(nn.Module):
         self.heads = cfg.num_heads
         self.dh = cfg.d_model // cfg.num_heads
         self.k = cfg.conv_kernel
+        self.conv_mix = cfg.mixer == "conv"
+        self.km = cfg.mixer_kernel            # conv mixer: history of km-1 frames (the top layer's too)
         self.fold = None
         if cfg.num_classes > 42:            # prosign tokens -> 42-class contract (see prosign.py)
             from .prosign import Fold42
@@ -56,14 +58,19 @@ class StreamingStep(nn.Module):
             shapes[f"fe{i}"] = (batch, chans[i], 2, f)
             f = (f - 1) // 2 + 1
         for j in range(cfg.num_layers):
-            shapes[f"k{j}"] = (batch, self.heads, self.L, self.dh)
-            shapes[f"v{j}"] = (batch, self.heads, self.L, self.dh)
+            if self.conv_mix:
+                shapes[f"mx{j}"] = (batch, cfg.d_model, self.km - 1)
+            else:
+                shapes[f"k{j}"] = (batch, self.heads, self.L, self.dh)
+                shapes[f"v{j}"] = (batch, self.heads, self.L, self.dh)
             shapes[f"cv{j}"] = (batch, cfg.d_model, self.k - 1)
-        shapes["valid"] = (batch, self.L)
+        if not self.conv_mix:
+            shapes["valid"] = (batch, self.L)
         if self.la:
             shapes["pend"] = (batch, self.C, cfg.d_model)      # input of the top layer, previous chunk
             shapes["pvalid"] = (batch, 1)                       # 1 once a previous chunk exists
-            shapes["valid_top"] = (batch, self.L)               # top layer's K/V cache lags a chunk
+            if not self.conv_mix:
+                shapes["valid_top"] = (batch, self.L)           # top layer's K/V cache lags a chunk
         if cfg.num_classes > 42:
             shapes["ps"] = (batch, cfg.num_classes - 42)        # prosign probs of the last frame out
         return shapes
@@ -90,12 +97,13 @@ class StreamingStep(nn.Module):
         x = x.permute(0, 2, 1, 3).reshape(b, t, c * f)
         x = m.input_norm(m.input_projection(x))  # [B, C, D]
 
-        valid = st["valid"]  # [B, L] 1 = cached frame is real
-        kv_valid = torch.cat([valid, torch.ones(b, self.C, device=x.device, dtype=valid.dtype)], dim=1)
-        new["valid"] = kv_valid[:, -self.L:]
-        attn_mask = (kv_valid > 0.5)[:, None, None, :]  # [B,1,1,L+C] True = attend
-        pos_q = torch.arange(self.C, device=x.device, dtype=torch.float32)
-        pos_k = torch.arange(-self.L, self.C, device=x.device, dtype=torch.float32)
+        if not self.conv_mix:
+            valid = st["valid"]  # [B, L] 1 = cached frame is real
+            kv_valid = torch.cat([valid, torch.ones(b, self.C, device=x.device, dtype=valid.dtype)], dim=1)
+            new["valid"] = kv_valid[:, -self.L:]
+            attn_mask = (kv_valid > 0.5)[:, None, None, :]  # [B,1,1,L+C] True = attend
+            pos_q = torch.arange(self.C, device=x.device, dtype=torch.float32)
+            pos_k = torch.arange(-self.L, self.C, device=x.device, dtype=torch.float32)
 
         top = len(m.encoder) - 1
         for j, blk in enumerate(m.encoder):
@@ -103,6 +111,10 @@ class StreamingStep(nn.Module):
                 x = self._top_lookahead(blk, j, x, st, new, b)
                 break
             x = x + 0.5 * blk.ffn1(x)
+            if self.conv_mix:
+                x = x + self._mix(blk.mix, [x], st[f"mx{j}"], new, f"mx{j}")
+                x = self._conv(blk, j, x, st, new)
+                continue
             y = blk.attn_norm(x)
             q, k, v = blk.self_attn.qkv(y)  # [B,H,C,dh]
             k_all = torch.cat([st[f"k{j}"], k], dim=2)
@@ -129,6 +141,29 @@ class StreamingStep(nn.Module):
             new["ps"] = ps * st["pvalid"] if self.la else ps
         return (log_probs, *[new[n] for n in names])
 
+    @staticmethod
+    def _mix(mm, xs, hist, new, name, keep=None):
+        """Conv mixer (a ConvModule, causal, maybe with right context) over the cached history
+        and the chunks xs; returns its output for the frames that have all their context. The new
+        history is the last km-1 GLU frames of hist + xs[0] (only xs[0] is final), or hist kept
+        where keep [B,1,1] is 0."""
+        gs = [F.glu(mm.pointwise_in(mm.norm(x)), dim=-1).transpose(1, 2) for x in xs]   # [B,D,C]
+        gin = torch.cat([hist] + gs, dim=2)
+        h = torch.cat([hist, gs[0]], dim=2)[:, :, -hist.shape[2]:]
+        new[name] = h if keep is None else keep * h + (1 - keep) * hist
+        g = F.silu(mm.dw_norm(mm.depthwise(gin))).transpose(1, 2)
+        return mm.pointwise_out(g[:, :xs[0].shape[1]])
+
+    def _conv(self, blk, j, x, st, new):
+        cm = blk.conv_module
+        g = F.glu(cm.pointwise_in(cm.norm(x)), dim=-1).transpose(1, 2)  # [B,D,C]
+        gin = torch.cat([st[f"cv{j}"], g], dim=2)
+        new[f"cv{j}"] = gin[:, :, -(self.k - 1):]
+        g = F.silu(cm.dw_norm(cm.depthwise(gin))).transpose(1, 2)
+        x = x + cm.pointwise_out(g)
+        x = x + 0.5 * blk.ffn2(x)
+        return blk.final_norm(x)
+
     def _top_lookahead(self, blk, j, x_new, st, new, b):
         """Top layer with one chunk of look-ahead: finish the pending chunk p, attending to
         its left cache, itself and the new chunk c. Returns the top-layer output for p."""
@@ -139,6 +174,9 @@ class StreamingStep(nn.Module):
         new["pvalid"] = torch.ones_like(pv)
         xp = x_p + 0.5 * blk.ffn1(x_p)
         xc = x_new + 0.5 * blk.ffn1(x_new)
+        if self.conv_mix:
+            x = xp + self._mix(blk.mix, [xp, xc], st[f"mx{j}"], new, f"mx{j}", pv[:, :, None])
+            return self._conv_top(blk, j, x, st, new, pv)
         qp, kp, vp = blk.self_attn.qkv(blk.attn_norm(xp))
         _, kc, vc = blk.self_attn.qkv(blk.attn_norm(xc))
         k_all = torch.cat([st[f"k{j}"], kp, kc], dim=2)
@@ -153,6 +191,9 @@ class StreamingStep(nn.Module):
         pos_k = torch.arange(-self.L, 2 * C, device=x_new.device, dtype=torch.float32)
         a = F.scaled_dot_product_attention(rope(qp, pos_q), rope(k_all, pos_k), v_all, attn_mask=mask)
         x = xp + blk.self_attn.out_proj(a.transpose(1, 2).reshape(b, C, -1))
+        return self._conv_top(blk, j, x, st, new, pv)
+
+    def _conv_top(self, blk, j, x, st, new, pv):
         cm = blk.conv_module
         g = F.glu(cm.pointwise_in(cm.norm(x)), dim=-1).transpose(1, 2)
         gin = torch.cat([st[f"cv{j}"], g], dim=2)

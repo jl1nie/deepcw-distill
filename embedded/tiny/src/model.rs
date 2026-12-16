@@ -75,17 +75,30 @@ struct Ffn<'a> {
     l2: Lin<'a>,
 }
 
-struct Layer<'a> {
-    ffn1: Ffn<'a>,
-    ffn2: Ffn<'a>,
-    attn_norm: Norm<'a>,
-    qkv: Lin<'a>,
-    attn_out: Lin<'a>,
-    conv_norm: Norm<'a>,
+/// A conformer conv module: LayerNorm, pointwise to 2d, GLU, causal depthwise (BN folded),
+/// SiLU, pointwise. With look-ahead (the top layer's mixer) the caller passes the next chunk too.
+struct ConvMod<'a> {
+    norm: Norm<'a>,
     pw_in: Lin<'a>,
     dw_w: &'a [f32],
     dw_b: &'a [f32],
+    k: usize,
     pw_out: Lin<'a>,
+}
+
+struct Attn<'a> {
+    norm: Norm<'a>,
+    qkv: Lin<'a>,
+    out: Lin<'a>,
+}
+
+struct Layer<'a> {
+    ffn1: Ffn<'a>,
+    ffn2: Ffn<'a>,
+    /// the token mixer: self-attention, or (cfg.mixer_kernel > 0) a second conv module
+    attn: Option<Attn<'a>>,
+    mix: Option<ConvMod<'a>>,
+    conv: ConvMod<'a>,
     final_norm: Norm<'a>,
 }
 
@@ -135,6 +148,8 @@ pub struct State {
     k: Vec<Vec<f32>>,
     v: Vec<Vec<f32>>,
     cv: Vec<Vec<f32>>,
+    /// conv mixer histories [d, mixer_kernel-1] (empty with attention)
+    mx: Vec<Vec<f32>>,
     /// per layer: the ring slot of the oldest cached key (the caches are rings of L rows)
     kpos: Vec<usize>,
     valid: Vec<f32>,
@@ -154,7 +169,7 @@ impl State {
     pub fn floats(&self) -> usize {
         self.qc.iter().map(QCache::bytes).sum::<usize>().div_ceil(4)
             + self.fe.iter().map(Vec::len).sum::<usize>()
-            + self.k.iter().chain(&self.v).chain(&self.cv).map(Vec::len).sum::<usize>()
+            + self.k.iter().chain(&self.v).chain(&self.cv).chain(&self.mx).map(Vec::len).sum::<usize>()
             + self.valid.len()
             + self.pend.len()
             + 1
@@ -163,7 +178,7 @@ impl State {
     }
 
     pub fn clear(&mut self) {
-        for b in self.fe.iter_mut().chain(&mut self.k).chain(&mut self.v).chain(&mut self.cv) {
+        for b in self.fe.iter_mut().chain(&mut self.k).chain(&mut self.v).chain(&mut self.cv).chain(&mut self.mx) {
             b.fill(0.0);
         }
         self.kpos.fill(0);
@@ -218,17 +233,37 @@ impl<'a> Model<'a> {
                     l2: lin(b, &alloc::format!("{p}.{f}.l2"), h, d)?,
                 })
             };
+            // the conv module's tensors are L{j}.conv_norm, .pw_in, .dw.w/b, .pw_out; the
+            // mixer's L{j}.mix.norm, .mix.pw_in, .mix.dw.w/b, .mix.pw_out
+            let conv = |mixer: bool, k: usize| -> Result<ConvMod<'a>, Error> {
+                let q = if mixer { "mix." } else { "" };
+                let n = if mixer { "mix.norm" } else { "conv_norm" };
+                Ok(ConvMod {
+                    norm: norm(b, &alloc::format!("{p}.{n}"), d)?,
+                    pw_in: lin(b, &alloc::format!("{p}.{q}pw_in"), d, 2 * d)?,
+                    dw_w: b.get(&alloc::format!("{p}.{q}dw.w"), d * k)?,
+                    dw_b: b.get(&alloc::format!("{p}.{q}dw.b"), d)?,
+                    k,
+                    pw_out: lin(b, &alloc::format!("{p}.{q}pw_out"), d, d)?,
+                })
+            };
+            let (attn, mix) = if c.mixer_kernel > 0 {
+                let right = if j + 1 == c.num_layers { c.lookahead_chunks * c.chunk } else { 0 };
+                (None, Some(conv(true, c.mixer_kernel + right)?))
+            } else {
+                let attn = Attn {
+                    norm: norm(b, &alloc::format!("{p}.attn_norm"), d)?,
+                    qkv: lin(b, &alloc::format!("{p}.qkv"), d, 3 * d)?,
+                    out: lin(b, &alloc::format!("{p}.attn_out"), d, d)?,
+                };
+                (Some(attn), None)
+            };
             layers.push(Layer {
                 ffn1: ffn("ffn1")?,
                 ffn2: ffn("ffn2")?,
-                attn_norm: norm(b, &alloc::format!("{p}.attn_norm"), d)?,
-                qkv: lin(b, &alloc::format!("{p}.qkv"), d, 3 * d)?,
-                attn_out: lin(b, &alloc::format!("{p}.attn_out"), d, d)?,
-                conv_norm: norm(b, &alloc::format!("{p}.conv_norm"), d)?,
-                pw_in: lin(b, &alloc::format!("{p}.pw_in"), d, 2 * d)?,
-                dw_w: b.get(&alloc::format!("{p}.dw.w"), d * c.conv_kernel)?,
-                dw_b: b.get(&alloc::format!("{p}.dw.b"), d)?,
-                pw_out: lin(b, &alloc::format!("{p}.pw_out"), d, d)?,
+                attn,
+                mix,
+                conv: conv(false, c.conv_kernel)?,
                 final_norm: norm(b, &alloc::format!("{p}.final_norm"), d)?,
             });
         }
@@ -278,7 +313,7 @@ impl<'a> Model<'a> {
     /// chunk to be multiples of 16; returns whether it is on. Make states after this.
     pub fn quantize_attention(&mut self) -> bool {
         let c = self.cfg;
-        self.qattn = self.left().is_multiple_of(16) && c.chunk.is_multiple_of(16);
+        self.qattn = c.mixer_kernel == 0 && self.left().is_multiple_of(16) && c.chunk.is_multiple_of(16);
         self.qattn
     }
 
@@ -286,8 +321,14 @@ impl<'a> Model<'a> {
     pub fn quantize(&mut self, which: Quant) -> usize {
         let mut n = 0;
         for l in self.layers.iter_mut() {
-            for lin in [&mut l.ffn1.l1, &mut l.ffn1.l2, &mut l.ffn2.l1, &mut l.ffn2.l2, &mut l.qkv, &mut l.attn_out, &mut l.pw_in, &mut l.pw_out] {
+            for lin in [&mut l.ffn1.l1, &mut l.ffn1.l2, &mut l.ffn2.l1, &mut l.ffn2.l2, &mut l.conv.pw_in, &mut l.conv.pw_out] {
                 n += lin.quantize();
+            }
+            if let Some(a) = l.attn.as_mut() {
+                n += a.qkv.quantize() + a.out.quantize();
+            }
+            if let Some(m) = l.mix.as_mut() {
+                n += m.pw_in.quantize() + m.pw_out.quantize();
             }
         }
         if which != Quant::Encoder {
@@ -315,11 +356,13 @@ impl<'a> Model<'a> {
         let c = self.cfg;
         let (d, l, hd) = (c.d_model, self.left(), c.d_model);
         let n = c.num_layers;
+        let kv = if self.qattn || c.mixer_kernel > 0 { 0 } else { l * hd };
         State {
             fe: core::array::from_fn(|i| vec![0.0; self.chans[i] * 2 * self.freqs[i]]),
-            k: (0..n).map(|_| vec![0.0; if self.qattn { 0 } else { l * hd }]).collect(),
-            v: (0..n).map(|_| vec![0.0; if self.qattn { 0 } else { l * hd }]).collect(),
+            k: (0..n).map(|_| vec![0.0; kv]).collect(),
+            v: (0..n).map(|_| vec![0.0; kv]).collect(),
             cv: (0..n).map(|_| vec![0.0; d * (c.conv_kernel - 1)]).collect(),
+            mx: (0..n).map(|_| vec![0.0; if c.mixer_kernel > 0 { d * (c.mixer_kernel - 1) } else { 0 }]).collect(),
             kpos: vec![0; n],
             valid: vec![0.0; l],
             pend: vec![0.0; c.chunk * d],
@@ -430,17 +473,28 @@ impl<'a> Model<'a> {
                 break;
             }
             self.ffn_half(&layer.ffn1, &mut h, cn);
+            if let Some(m) = &layer.mix {
+                let o = self.conv_apply(m, &[&h], &mut st.mx[j], true);
+                for (hv, ov) in h.iter_mut().zip(&o) {
+                    *hv += ov;
+                }
+                self.conv_module(layer, &mut h, &mut st.cv[j], true);
+                self.ffn_half(&layer.ffn2, &mut h, cn);
+                layer_norm(&mut h, cn, d, layer.final_norm.g, layer.final_norm.b);
+                continue;
+            }
+            let at = layer.attn.as_ref().unwrap();
             let mut y = vec![0.0f32; cn * d];
-            layer_norm_to(&h, &mut y, cn, d, layer.attn_norm.g, layer.attn_norm.b);
+            layer_norm_to(&h, &mut y, cn, d, at.norm.g, at.norm.b);
             let mut qkv = vec![0.0f32; cn * 3 * d];
-            layer.qkv.run(&y, cn, &mut qkv);
+            at.qkv.run(&y, cn, &mut qkv);
             let a = if self.qattn {
                 self.attend_q(&qkv, cn, &[&qkv], &mut st.qc[j], &mut st.kpos[j], &kv_valid, st.steps * cn as i64)
             } else {
                 self.attend(&qkv, cn, &[&qkv], &mut st.k[j], &mut st.v[j], &mut st.kpos[j], &kv_valid, true)
             };
             let mut o = vec![0.0f32; cn * d];
-            layer.attn_out.run(&a, cn, &mut o);
+            at.out.run(&a, cn, &mut o);
             for (hv, ov) in h.iter_mut().zip(&o) {
                 *hv += ov;
             }
@@ -857,39 +911,78 @@ impl<'a> Model<'a> {
     /// x += ConvModule(x) with the causal depthwise history `cv` [d, K-1]; the history is
     /// advanced only with `advance`.
     fn conv_module(&self, layer: &Layer, x: &mut [f32], cv: &mut [f32], advance: bool) {
+        let o = self.conv_apply(&layer.conv, &[x], cv, advance);
+        for (xv, ov) in x.iter_mut().zip(&o) {
+            *xv += ov;
+        }
+    }
+
+    /// A conv module over the history `hist` [d, H] then the chunks `xs` (each [chunk, d]):
+    /// returns its output for the first chunk's frames (with `m.right` frames of look-ahead
+    /// they come from the next chunk: H + chunks·C - (k-1) = C). With `advance`, the history
+    /// becomes the last H frames of (history, first chunk).
+    fn conv_apply(&self, m: &ConvMod, xs: &[&[f32]], hist: &mut [f32], advance: bool) -> Vec<f32> {
         let c = self.cfg;
-        let (d, cn, k) = (c.d_model, c.chunk, c.conv_kernel);
+        let (d, cn, k) = (c.d_model, c.chunk, m.k);
+        let hl = hist.len() / d;
+        let w = hl + xs.len() * cn;
+        debug_assert_eq!(w - (k - 1), cn);
         let mut y = vec![0.0f32; cn * d];
-        layer_norm_to(x, &mut y, cn, d, layer.conv_norm.g, layer.conv_norm.b);
         let mut p = vec![0.0f32; cn * 2 * d];
-        layer.pw_in.run(&y, cn, &mut p);
-        let t0 = prof::now();
-        // GLU: first half * sigmoid(second half); into gin [d][K-1+C] after the history
-        let w = k - 1 + cn;
+        // GLU: first half * sigmoid(second half); into gin [d][H + chunks·C] after the history
         let mut gin = vec![0.0f32; d * w];
         for ch in 0..d {
-            gin[ch * w..ch * w + k - 1].copy_from_slice(&cv[ch * (k - 1)..(ch + 1) * (k - 1)]);
-            for t in 0..cn {
-                gin[ch * w + k - 1 + t] = p[t * 2 * d + ch] * sigmoid(p[t * 2 * d + d + ch]);
-            }
+            gin[ch * w..ch * w + hl].copy_from_slice(&hist[ch * hl..(ch + 1) * hl]);
         }
+        let half = d / 2;
+        for (bi, x) in xs.iter().enumerate() {
+            layer_norm_to(x, &mut y, cn, d, m.norm.g, m.norm.b);
+            m.pw_in.run(&y, cn, &mut p);
+            // the channels split between the two jobs (gin is made here: see par2)
+            let (gp, p) = (Shared(gin.as_mut_ptr()), &p);
+            par2(&move |job| {
+                let (c0, c1) = if job == 0 { (0, half) } else { (half, d) };
+                for ch in c0..c1 {
+                    for t in 0..cn {
+                        // SAFETY: channel ch's row of gin; the jobs take disjoint channels
+                        unsafe { *gp.get().add(ch * w + hl + bi * cn + t) = p[t * 2 * d + ch] * sigmoid(p[t * 2 * d + d + ch]) };
+                    }
+                }
+            });
+        }
+        let t0 = prof::now();
         if advance {
             for ch in 0..d {
-                cv[ch * (k - 1)..(ch + 1) * (k - 1)].copy_from_slice(&gin[ch * w + cn..(ch + 1) * w]);
+                hist[ch * hl..(ch + 1) * hl].copy_from_slice(&gin[ch * w + cn..ch * w + cn + hl]);
             }
         }
-        for ch in 0..d {
-            let wk = &layer.dw_w[ch * k..(ch + 1) * k];
-            for t in 0..cn {
-                let s = layer.dw_b[ch] + dot(wk, &gin[ch * w + t..ch * w + t + k]);
-                y[t * d + ch] = silu(s);
-            }
+        {
+            let (yp, gin) = (Shared(y.as_mut_ptr()), &gin);
+            par2(&move |job| {
+                let (c0, c1) = if job == 0 { (0, half) } else { (half, d) };
+                // a channel's cn outputs at once, tap by tap: no per-output call, and the
+                // taps need no alignment (k is 15 or 48 + 16, not a multiple of 4)
+                let mut acc = vec![0.0f32; cn];
+                for ch in c0..c1 {
+                    let wk = &m.dw_w[ch * k..(ch + 1) * k];
+                    let g = &gin[ch * w..(ch + 1) * w];
+                    acc.fill(m.dw_b[ch]);
+                    for (j, &wj) in wk.iter().enumerate() {
+                        for (a, &gv) in acc.iter_mut().zip(&g[j..j + cn]) {
+                            *a += wj * gv;
+                        }
+                    }
+                    for (t, &a) in acc.iter().enumerate() {
+                        // SAFETY: y[t·d + ch]; the jobs take disjoint channels (y is made here)
+                        unsafe { *yp.get().add(t * d + ch) = silu(a) };
+                    }
+                }
+            });
         }
         prof::add(Part::Depthwise, t0);
-        layer.pw_out.run(&y, cn, &mut p[..cn * d]);
-        for (xv, pv) in x.iter_mut().zip(&p[..cn * d]) {
-            *xv += pv;
-        }
+        let mut o = vec![0.0f32; cn * d];
+        m.pw_out.run(&y, cn, &mut o);
+        o
     }
 
     /// The top layer with one chunk of look-ahead: finishes the pending chunk (its input kept
@@ -904,13 +997,25 @@ impl<'a> Model<'a> {
         let mut xc = x_new.to_vec();
         self.ffn_half(&layer.ffn1, &mut xp, cn);
         self.ffn_half(&layer.ffn1, &mut xc, cn);
+        if let Some(m) = &layer.mix {
+            // the first step has no real pending chunk: its history stays as is
+            let o = self.conv_apply(m, &[&xp, &xc], &mut st.mx[j], pv > 0.5);
+            for (xv, ov) in xp.iter_mut().zip(&o) {
+                *xv += ov;
+            }
+            self.conv_module(layer, &mut xp, &mut st.cv[j], pv > 0.5);
+            self.ffn_half(&layer.ffn2, &mut xp, cn);
+            layer_norm(&mut xp, cn, d, layer.final_norm.g, layer.final_norm.b);
+            return xp;
+        }
+        let at = layer.attn.as_ref().unwrap();
         let mut y = vec![0.0f32; cn * d];
         let mut qkv_p = vec![0.0f32; cn * 3 * d];
         let mut qkv_c = vec![0.0f32; cn * 3 * d];
-        layer_norm_to(&xp, &mut y, cn, d, layer.attn_norm.g, layer.attn_norm.b);
-        layer.qkv.run(&y, cn, &mut qkv_p);
-        layer_norm_to(&xc, &mut y, cn, d, layer.attn_norm.g, layer.attn_norm.b);
-        layer.qkv.run(&y, cn, &mut qkv_c);
+        layer_norm_to(&xp, &mut y, cn, d, at.norm.g, at.norm.b);
+        at.qkv.run(&y, cn, &mut qkv_p);
+        layer_norm_to(&xc, &mut y, cn, d, at.norm.g, at.norm.b);
+        at.qkv.run(&y, cn, &mut qkv_c);
         let mut kv_valid = st.valid_top.clone();
         kv_valid.extend(core::iter::repeat_n(pv, cn));
         kv_valid.extend(core::iter::repeat_n(1.0, cn));
@@ -922,7 +1027,7 @@ impl<'a> Model<'a> {
         st.valid_top.copy_within(cn.., 0);
         st.valid_top[l - cn..].fill(pv);
         let mut o = vec![0.0f32; cn * d];
-        layer.attn_out.run(&a, cn, &mut o);
+        at.out.run(&a, cn, &mut o);
         for (xv, ov) in xp.iter_mut().zip(&o) {
             *xv += ov;
         }

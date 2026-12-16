@@ -219,6 +219,26 @@ def over_text(r: np.random.Generator, me: str, other: str, first: bool) -> str:
     return f"R R {other} DE {me} TNX FB QSO 73 TU {other} DE {me} SK"
 
 
+RST = ["599", "599", "5NN", "5NN", "579", "559", "449", "339"]
+
+
+def s3_over_text(r: np.random.Generator, me: str, other: str, first: bool) -> str:
+    """One over of a chaser working a SOTA/POTA activator (`other`): short overs half the time
+    (a call, a report, a sign-off), the other half as over_text (a ragchew's longer overs)."""
+    u = r.random()
+    rst = str(r.choice(RST))
+    name = synth.random_word(r)
+    if first or u < 0.12:                      # a chaser opens with their call
+        return f"{me} {me}" if r.random() < 0.6 else f"DE {me} {me} K"
+    if u < 0.25:
+        return f"R R UR {rst} {rst} TU BK"
+    if u < 0.37:
+        return f"{other} DE {me} GM UR {rst} {rst} OP {name} {name} BK"
+    if u < 0.5:
+        return f"R TNX {name} 73 GL TU E E"
+    return over_text(r, me, other, first)
+
+
 # ---------------------------------------------------------------------------- channel
 
 def analytic(x: np.ndarray) -> np.ndarray:
@@ -356,14 +376,15 @@ class _Station:
 
 
 def _lay_over(r: np.random.Generator, sig: np.ndarray, txs: list[Tx], st: _Station, other: str, first: bool,
-              t_start: float | None, dur: float) -> tuple[float, float]:
+              t_start: float | None, dur: float, text=None, min_len: float = 8.0) -> tuple[float, float]:
     """Key one over of `st` into its track `sig` from `t_start` (None: the over began before the
     scene, 3-12 s ago) and label the words that are wholly heard. Returns (start, length) s."""
     n = len(sig)
-    words = over_text(r, st.call, other, first).split()
+    text = text or over_text
+    words = text(r, st.call, other, first).split()
     env, spans = keying(r, words, st.fist)
-    while len(env) / FS < 8.0:                 # short overs get another line
-        words += over_text(r, st.call, other, False).split()
+    while len(env) / FS < min_len:             # short overs get another line
+        words += text(r, st.call, other, False).split()
         env, spans = keying(r, words, st.fist)
     length = len(env) / FS
     if t_start is None:                        # cut into it, 3-12 s from its start
@@ -770,6 +791,20 @@ def hard_conditions(r: np.random.Generator) -> dict:
                 partner=bool(r.random() < 0.6), carriers=int(r.choice([0, 1, 1, 2])), quirks=True)
 
 
+def qso_conditions(r: np.random.Generator) -> dict:
+    """An S3 QSO as the activator hears it: one chaser (target) taking turns with us (our overs
+    mute the receiver), every factor drawn together at moderate odds: -10..+20 dB, keyer, bug or
+    hand at WPM_HARD speeds, fading, noise and AGC of any kind, 0-2 stations nearby, a tune-up
+    carrier now and then, transmitter quirks. For model comparisons: many scenes, scored per
+    transmission, split by factor (scripts/compare_models.py)."""
+    kind = str(r.choice(["keyer", "keyer", "keyer", "bug", "hand"]))
+    return dict(family="qso", snr=float(r.uniform(-10, 20)), agc=str(r.choice(["fast", "fast", "mid", "slow"])),
+                fading=str(r.choice(["none", "good", "moderate", "poor", "deep_qsb"])), keying=kind,
+                noise=str(r.choice(["flat", "flat", "steps", "qrn"])), qrm="crowd", filter=500, start="clean",
+                detune=int(r.choice([0, 0, 10, 20])), crowd=int(r.choice([0, 0, 1, 2])), partner=False,
+                carriers=int(r.choice([0, 0, 0, 1])), quirks=True)
+
+
 def make_hard_scene(r: np.random.Generator, cond: dict, dur: float = 90.0, pitch: float = 700.0) -> Scene:
     """The wanted station (target) and, with `partner`, the other side of its QSO a few Hz off
     (also target: both are in the channel, and the decoder should read them as an operator
@@ -804,13 +839,25 @@ def make_hard_scene(r: np.random.Generator, cond: dict, dur: float = 90.0, pitch
     # the QSO: overs in turn (with a partner, 0.5-2.5 s apart; alone, 2-15 s for the unheard side)
     t: float | None = None if cond["start"] == "mid" else float(r.uniform(0.5, 3.0))
     turn, first = 0, True
+    s3 = cond.get("family") == "qso"      # we are the other side: our overs fill the gaps, receiver muted
+    ours: list[tuple[float, float]] = []
     while t is None or t < dur - 4:
         st = stations[turn]
-        t, length = _lay_over(r, tracks[st.idx], txs, st, want.call if st.idx else other, first, t, dur)
+        if s3:
+            t, length = _lay_over(r, tracks[st.idx], txs, st, other, first, t, dur, s3_over_text, 2.0)
+        else:
+            t, length = _lay_over(r, tracks[st.idx], txs, st, want.call if st.idx else other, first, t, dur)
         first = False
         if len(stations) > 1:
             t += length + float(r.uniform(0.5, 2.5))
             turn = 1 - turn
+        elif s3:
+            gap = float(r.uniform(3, 15))
+            a = t + length + float(r.uniform(0.3, 1.0))       # we answer, then they after our break-in
+            b = t + length + gap - float(r.uniform(0.3, 1.0))
+            if b - a > 1.0:
+                ours.append((a, b))
+            t += length + gap
         else:
             t += length + float(r.uniform(2, 15))
     # the crowd: their own QSOs, each one side heard
@@ -868,9 +915,21 @@ def make_hard_scene(r: np.random.Generator, cond: dict, dur: float = 90.0, pitch
                     keying=st.fist.kind, wpm=round(st.fist.wpm, 1), fading=fading[st.idx],
                     **{k: round(v, 2) for k, v in asdict(quirks[st.idx]).items()},
                     clicks=st.fist.rise_ms < 1.5) for st in stations]
+    if ours:
+        gate = np.ones(n, np.float32)
+        ramp = int(0.005 * FS)
+        for a, b in ours:
+            i0, i1 = int(a * FS), min(n, int(b * FS))
+            if i0 >= n:
+                continue
+            gate[i0:i1] = 0.0
+            gate[max(0, i0 - ramp):i0] = np.linspace(1, 0, i0 - max(0, i0 - ramp))
+            gate[i1:i1 + ramp] = np.linspace(0, 1, len(gate[i1:i1 + ramp]))
+        y = y * gate
+        txs = [x for x in txs if not any(a - 0.05 < x.t1 and x.t0 < b + 0.05 for a, b in ours)]
     info = dict(cond, stations=st_info, carrier_list=carriers, **rig_info)
     txs.sort(key=lambda x: x.t0)
-    return Scene(y.astype(np.float32), pitch, info, txs, clipped)
+    return Scene(y.astype(np.float32), pitch, info, txs, clipped, [(a, min(b, dur)) for a, b in ours if a < dur])
 
 
 # ---------------------------------------------------------------------------- tuning scenes

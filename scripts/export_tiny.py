@@ -10,7 +10,8 @@ Layout, all little-endian:
         zero padding to a 16-byte offset, float32 data (row-major).
 The 16-byte alignment lets SIMD dot products (esp-dsp on the ESP32-S3) read rows in place.
 Batch norms are folded into the convolution before them; LayerNorm eps is 1e-5. The
-prosign fold (Fold42) is stored as two small tensors of class indices.
+prosign fold (Fold42) is stored as two small tensors of class indices. The last config word,
+mixer_kernel, is 0 for self-attention; blobs without it (13 words) are attention models.
 """
 from __future__ import annotations
 
@@ -26,7 +27,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from deepcw_distill.export import load_checkpoint  # noqa: E402
 
 CONFIG = ["freq_bins", "num_classes", "d_model", "num_layers", "num_heads", "ffn_mult", "conv_kernel",
-          "chunk", "left_chunks", "lookahead_chunks", "fe0", "fe1", "fe2"]
+          "chunk", "left_chunks", "lookahead_chunks", "fe0", "fe1", "fe2", "mixer_kernel"]
 
 
 def fold_bn(w: torch.Tensor, b: torch.Tensor | None, bn) -> tuple[torch.Tensor, torch.Tensor]:
@@ -58,9 +59,17 @@ def tensors(model) -> list[tuple[str, np.ndarray]]:
         for f in ("ffn1", "ffn2"):
             ff = getattr(blk, f)
             ln(f"{p}.{f}.norm", ff.norm); lin(f"{p}.{f}.l1", ff.linear1); lin(f"{p}.{f}.l2", ff.linear2)
-        ln(f"{p}.attn_norm", blk.attn_norm)
-        out += [(f"{p}.qkv.w", blk.self_attn.in_proj_weight), (f"{p}.qkv.b", blk.self_attn.in_proj_bias)]
-        lin(f"{p}.attn_out", blk.self_attn.out_proj)
+        if cfg.mixer == "conv":           # the conv mixer: L{j}.mix.norm, .mix.pw_in, .mix.dw.*, .mix.pw_out
+            mm = blk.mix
+            ln(f"{p}.mix.norm", mm.norm)
+            lin(f"{p}.mix.pw_in", mm.pointwise_in)
+            w, b = fold_bn(mm.depthwise.weight[:, 0, :], mm.depthwise.bias, mm.dw_norm)
+            out += [(f"{p}.mix.dw.w", w), (f"{p}.mix.dw.b", b)]
+            lin(f"{p}.mix.pw_out", mm.pointwise_out)
+        else:
+            ln(f"{p}.attn_norm", blk.attn_norm)
+            out += [(f"{p}.qkv.w", blk.self_attn.in_proj_weight), (f"{p}.qkv.b", blk.self_attn.in_proj_bias)]
+            lin(f"{p}.attn_out", blk.self_attn.out_proj)
         cm = blk.conv_module
         ln(f"{p}.conv_norm", cm.norm)
         lin(f"{p}.pw_in", cm.pointwise_in)
@@ -88,7 +97,8 @@ def main():
             and cfg.rank is None and cfg.conv_norm == "batch" and len(cfg.frontend_channels) == 3):
         raise SystemExit("not a streaming student distillcw-tiny can run")
     vals = {k: getattr(cfg, k) for k in CONFIG[:10]}
-    vals.update(fe0=cfg.frontend_channels[0], fe1=cfg.frontend_channels[1], fe2=cfg.frontend_channels[2])
+    vals.update(fe0=cfg.frontend_channels[0], fe1=cfg.frontend_channels[1], fe2=cfg.frontend_channels[2],
+                mixer_kernel=cfg.mixer_kernel if cfg.mixer == "conv" else 0)
     buf = bytearray(b"DCWT") + struct.pack("<II", 2, len(CONFIG))
     buf += struct.pack(f"<{len(CONFIG)}I", *[int(vals[k]) for k in CONFIG])
     ts = tensors(model)

@@ -171,6 +171,9 @@ pub struct Config {
     /// this much (dB) stronger than it is now (each move costs a catch-up and the start of
     /// the call). CQ corpus: 0 dB 162 calls of 246 and 379 locks, 1 dB 163 and 369, 2 dB 159.
     pub switch_db: f64,
+    /// lead the decoder in with 0.5 s of the channel's noise at a lock (or a chunk of silence
+    /// after our TX): models whose stacked context is longer than their training clips need it
+    pub lead: bool,
     /// `strongest` compares the power each station has shown since we went back on receive
     /// (summed over the detections), not one detection's: a single look catches one station
     /// in a dah and another between characters
@@ -192,7 +195,7 @@ pub struct Config {
 
 impl Default for Config {
     fn default() -> Self {
-        Self { bw: 50.0, lo: 400.0, hi: 1200.0, thresh_db: 6.0, release: 5.0, afc: 0.3, pitch: None, pitch_hz: 100.0, keep: 4.0, nudge: 50.0, strong_db: 0.0, strong_cq: true, window_only: true, tx_tail_s: 1.5, hurry_s: 1.5, shed_s: 4.0, reselect_s: 3.0, keep_partner: false, strongest: false, decide_after_s: 0.0, switch_db: 1.0, accumulate: false }
+        Self { bw: 50.0, lo: 400.0, hi: 1200.0, thresh_db: 6.0, release: 5.0, afc: 0.3, pitch: None, pitch_hz: 100.0, keep: 4.0, nudge: 50.0, strong_db: 0.0, strong_cq: true, window_only: true, tx_tail_s: 1.5, hurry_s: 1.5, shed_s: 4.0, reselect_s: 3.0, keep_partner: false, strongest: false, decide_after_s: 0.0, switch_db: 1.0, accumulate: false, lead: true }
     }
 }
 
@@ -200,6 +203,71 @@ const SEG: usize = 320;
 /// how long the dial must be still after a move before the decoder starts at the pitch, s
 const SETTLE_S: f64 = 0.3;
 const HIST: usize = 3 * FS;
+/// the longest stretch of receive kept for `side_decode`, samples
+const ROUND_MAX: usize = 16 * FS;
+
+/// 0.5 s of white noise through a channel at `f`, at the noise level of `y` (the channel's own
+/// audio, at least 1 s; else nothing): what a catch-up feeds the decoder first (see `lock`).
+fn noise_lead(y: &[f32], f: f64, bw: f64) -> Vec<f32> {
+    if y.len() < FS {
+        return Vec::new();
+    }
+    // the noise: the 25th percentile of 10 ms powers (the gaps between elements)
+    let mut e: Vec<f32> = y.chunks(32).map(|c| c.iter().map(|v| v * v).sum::<f32>() / c.len() as f32).collect();
+    e.sort_by(|a, b| a.total_cmp(b));
+    let target = e[e.len() / 4];
+    let mut st = Steer::new(f, bw / 2.0);
+    let mut rng = 0x2545_F491_4F6C_DD1Du64;
+    let mut gauss = || {
+        // sum of 12 uniforms - 6: close enough to a normal deviate
+        let mut s = -6.0f32;
+        for _ in 0..12 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            s += (rng >> 40) as f32 / (1u64 << 24) as f32;
+        }
+        s
+    };
+    let n: Vec<f32> = (0..FS).map(|_| gauss()).collect();
+    let mut lead = Vec::with_capacity(FS);
+    for b in n.chunks(320) {
+        st.process(b, &mut lead);
+    }
+    // the second half: the filter has settled
+    let lead = &lead[FS / 2..];
+    let p = lead.iter().map(|v| v * v).sum::<f32>() / lead.len() as f32;
+    let g = libm::sqrtf(target / p.max(1e-20));
+    lead.iter().map(|v| v * g).collect()
+}
+
+/// A caller to read afterwards (`Single::side_jobs`): its frequency (Hz), strongest power and
+/// the audio while it was heard (3200 Hz, the whole band).
+pub struct SideJob {
+    pub f: f64,
+    pub power: f64,
+    pub audio: Vec<f32>,
+}
+
+/// A `SideJob` being read: `step` feeds the next 0.1 s (a model step at most, every fifth).
+pub struct SideReader<'a> {
+    pub f: f64,
+    dec: Decoder<'a>,
+    feed: Vec<f32>,
+    at: usize,
+    pub text: Vec<u8>,
+}
+
+impl SideReader<'_> {
+    /// The next 0.1 s; false once all is read (`text` then holds it all).
+    pub fn step(&mut self) -> bool {
+        let end = (self.at + 320).min(self.feed.len());
+        self.dec.push(&self.feed[self.at..end]);
+        self.at = end;
+        self.text.extend(self.dec.chars.drain(..).map(|c| c.ch));
+        self.at < self.feed.len()
+    }
+}
 
 /// One station, found and followed by itself; decoded by `dec`.
 pub struct Single<'a> {
@@ -273,6 +341,14 @@ pub struct Single<'a> {
     /// the next lock is the first since our transmission ended: the decoder keeps its noise
     /// estimate (from before the transmission)
     after_tx: bool,
+    /// the audio since we went back on receive (at most `ROUND_MAX`), the stations seen in the
+    /// window meanwhile (Hz, strongest power) and the frequencies locked onto: `side_decode`
+    round: Vec<f32>,
+    /// (Hz, strongest power, detections, first and last seen, s)
+    round_peaks: Vec<(f64, f64, usize, f64, f64)>,
+    round_locks: Vec<f64>,
+    /// detections a station needs for `side_decode`
+    pub side_min: usize,
     /// characters as they come, (ASCII, confidence), across locks: b'\n' starts each new
     /// station (the caller drains it; the decoder's own `chars` are moved here)
     pub out: Vec<(u8, f32)>,
@@ -327,6 +403,10 @@ impl<'a> Single<'a> {
             dial_off: 0.0,
             tx_ends: 0,
             after_tx: false,
+            round: Vec::new(),
+            round_peaks: Vec::new(),
+            round_locks: Vec::new(),
+            side_min: 2,
             out: Vec::new(),
         }
     }
@@ -361,6 +441,12 @@ impl<'a> Single<'a> {
         for &v in x {
             self.hist[self.n % HIST] = v;
             self.n += 1;
+        }
+        if !self.tx {
+            self.round.extend_from_slice(x);
+            if self.round.len() > ROUND_MAX {
+                self.round.drain(..self.round.len() - ROUND_MAX);
+            }
         }
         if self.n % SEG == 0 && self.n - self.rx_from >= SEG {
             self.segment();
@@ -553,6 +639,22 @@ impl<'a> Single<'a> {
         let peaks = self.detect();
         self.last_peaks = peaks.clone();
         self.detections += 1;
+        let now = self.t();
+        for p in &peaks {
+            if self.cfg.pitch.is_some_and(|pt| (p.0 - pt).abs() > self.cfg.pitch_hz) {
+                continue;
+            }
+            match self.round_peaks.iter_mut().find(|q| (q.0 - p.0).abs() <= 12.0) {
+                Some(q) => {
+                    q.2 += 1;
+                    q.4 = now;
+                    if p.1 > q.1 {
+                        (q.0, q.1) = *p;
+                    }
+                }
+                None => self.round_peaks.push((p.0, p.1, 1, now, now)),
+            }
+        }
         // candidates: a peak within 20 Hz of one updates it (AFC-like); kept 4 s after last heard
         for &(fk, _) in &peaks {
             match self.cands.iter_mut().find(|c| (c.0 - fk).abs() <= 20.0) {
@@ -739,6 +841,7 @@ impl<'a> Single<'a> {
         self.f = Some(f);
         self.pinned = pinned;
         self.seen = self.t();
+        self.round_locks.push(f);
         if self.locks > 0 {
             self.out.push((b'\n', 1.0));
             self.last_out = b'\n';
@@ -748,7 +851,7 @@ impl<'a> Single<'a> {
         self.steer = Steer::new(f, self.cfg.bw / 2.0);
         // after our own transmission: a chunk of silence (the muted receiver) leads in, in
         // place of the noise lead below
-        let quiet_lead = core::mem::take(&mut self.after_tx) && self.dec.noise_ready();
+        let quiet_lead = core::mem::take(&mut self.after_tx) && self.dec.noise_ready() && self.cfg.lead;
         if quiet_lead {
             self.dec.fresh();
             self.dec.quiet_lead(1);
@@ -771,35 +874,8 @@ impl<'a> Single<'a> {
             self.steer.process(b, &mut y);
         }
         crate::prof::add(crate::prof::Part::Steer, t0);
-        if y.len() >= FS && !quiet_lead {
-            // the noise: the 25th percentile of 10 ms powers (the gaps between elements)
-            let mut e: Vec<f32> = y.chunks(32).map(|c| c.iter().map(|v| v * v).sum::<f32>() / c.len() as f32).collect();
-            e.sort_by(|a, b| a.total_cmp(b));
-            let target = e[e.len() / 4];
-            let mut st = Steer::new(self.steer.f, self.cfg.bw / 2.0);
-            let mut rng = 0x2545_F491_4F6C_DD1Du64;
-            let mut gauss = || {
-                // sum of 12 uniforms - 6: close enough to a normal deviate
-                let mut s = -6.0f32;
-                for _ in 0..12 {
-                    rng ^= rng << 13;
-                    rng ^= rng >> 7;
-                    rng ^= rng << 17;
-                    s += (rng >> 40) as f32 / (1u64 << 24) as f32;
-                }
-                s
-            };
-            let n: Vec<f32> = (0..FS).map(|_| gauss()).collect();
-            let mut lead = Vec::with_capacity(FS);
-            for b in n.chunks(320) {
-                st.process(b, &mut lead);
-            }
-            // the second half: the filter has settled
-            let lead = &lead[FS / 2..];
-            let p = lead.iter().map(|v| v * v).sum::<f32>() / lead.len() as f32;
-            let g = libm::sqrtf(target / p.max(1e-20));
-            let lead: Vec<f32> = lead.iter().map(|v| v * g).collect();
-            for b in lead.chunks(320) {
+        if !quiet_lead && self.cfg.lead {
+            for b in noise_lead(&y, self.steer.f, self.cfg.bw).chunks(320) {
                 self.dec.push(b);
             }
         }
@@ -842,11 +918,75 @@ impl<'a> Single<'a> {
             self.acc.clear();
             self.rx_from = self.n;
             self.next_det = self.t() + 0.5;
+            self.round.clear();
+            self.round_peaks.clear();
+            self.round_locks.clear();
             if let (true, Some(f)) = (self.cfg.keep_partner, self.partner.take()) {
                 self.lock(f, false, 0);
                 self.on_partner = true;
             }
         }
+    }
+
+    /// The stations that called in the last stretch of receive besides the one decoded, read
+    /// afterwards from the audio kept (`ROUND_MAX`): up to `max` of them, strongest first, as
+    /// (Hz, power, text). For the start of our own transmission, when the decoder rests and the
+    /// CPU is free: the operator answered one of the callers by ear, and the screen can show the
+    /// others' calls too (whom they answered is theirs to know, not ours to guess).
+    pub fn side_decode(&self, max: usize) -> Vec<(f64, f64, Vec<u8>)> {
+        self.side_jobs(max).iter().map(|j| (j.f, j.power, self.side_run(j))).collect()
+    }
+
+    /// `side_decode` in steps, for a device that reads one station at a time in the gaps:
+    /// the stations to read, each with its own audio (copied: the round is let go on receive).
+    pub fn side_jobs(&self, max: usize) -> Vec<SideJob> {
+        // seen at `side_min` detections at least (0.5 s apart): a noise peak seldom is
+        let mut c: Vec<_> = self
+            .round_peaks
+            .iter()
+            .filter(|p| p.2 >= self.side_min && !self.round_locks.iter().chain(self.f.iter()).any(|f| (f - p.0).abs() <= 20.0))
+            .copied()
+            .collect();
+        c.sort_by(|a, b| b.1.total_cmp(&a.1));
+        // the audio kept starts at this time (s)
+        let t_round = self.t() - self.round.len() as f64 / FS as f64;
+        c.iter()
+            .take(max)
+            .map(|&(f, power, _, first, last)| {
+                // only while it was heard: from 2 s before its first detection (a detection
+                // looks back 1.5 s) to 1 s after its last
+                let i0 = (((first - 2.0 - t_round) * FS as f64).max(0.0) as usize).min(self.round.len());
+                let i1 = (((last + 1.0 - t_round) * FS as f64).max(0.0) as usize).clamp(i0, self.round.len());
+                SideJob { f, power, audio: self.round[i0..i1].to_vec() }
+            })
+            .collect()
+    }
+
+    /// Read one `side_jobs` station with a decoder of its own: its text.
+    pub fn side_run(&self, job: &SideJob) -> Vec<u8> {
+        let mut r = self.side_reader(job);
+        while r.step() {}
+        r.text
+    }
+
+    /// `side_run` a step at a time (`SideReader::step`), for a device that must go back to the
+    /// audio in between.
+    pub fn side_reader(&self, job: &SideJob) -> SideReader<'a> {
+        let mut steer = Steer::new(job.f, self.cfg.bw / 2.0);
+        let mut y = Vec::with_capacity(job.audio.len());
+        for b in job.audio.chunks(320) {
+            steer.process(b, &mut y);
+        }
+        let mut feed = noise_lead(&y, job.f, self.cfg.bw);
+        feed.extend_from_slice(&y);
+        // the flush: silence to let the last chunks (and the look-ahead) out
+        feed.extend(core::iter::repeat(0.0).take(FS * 3 / 2));
+        SideReader { f: job.f, dec: Decoder::new(self.dec.model(), self.dec.reset_after_s), feed, at: 0, text: Vec::new() }
+    }
+
+    /// Our transmission is on and the decoder rests (`tx_tail_s` after it began): the CPU is free.
+    pub fn resting(&self) -> bool {
+        self.tx && self.t() - self.tx_at > self.cfg.tx_tail_s
     }
 
     /// The radio's dial moved (read over CI-V): every station in the audio moved by `shift` Hz

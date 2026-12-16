@@ -8,6 +8,8 @@
 # Corpora (made with scripts/make_wifi_eval.py; any that is missing is skipped):
 #   data/wifi_eval  the sweep          data/wifi_hard  --hard 20 --dur 120
 #   data/wifi_tune  --tune 10 (dial)   data/wifi_cq    --cq 40 --dur 150 (our own transmissions)
+# More with CORPORA="data/wifi_qso ..." (data/wifi_qso: --sweep 0 --qso 100 --seed 707, the S3 QSOs
+# for model comparisons with scripts/compare_models.py).
 # Logs go to <corpus>/host_<name>.log; the score of each corpus is printed with every log
 # already there, so runs of other models line up beside it. Extra arguments go to
 # decode_stream (e.g. --reset 4 --replay 2). ORT_LIB_PATH and friends as for the tiny tests.
@@ -22,7 +24,7 @@ if [[ $model == *.pt ]]; then
 else
   blob=$model
 fi
-for d in data/wifi_eval data/wifi_hard data/wifi_tune data/wifi_cq; do
+for d in data/wifi_eval data/wifi_hard data/wifi_tune data/wifi_cq ${CORPORA:-}; do
   [ -f $d/stream.wav ] || continue
   extra=()
   [ -f $d/dial.txt ] && extra+=(--dial "$PWD/$d/dial.txt")
