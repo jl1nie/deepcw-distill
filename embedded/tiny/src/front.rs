@@ -253,6 +253,22 @@ fn noise_lead(y: &[f32], f: f64, bw: f64) -> Vec<f32> {
 
 /// A caller to read afterwards (`Single::side_jobs`): its frequency (Hz), strongest power and
 /// the audio while it was heard (3200 Hz, the whole band).
+/// Whether the channel's audio (the station alone, at 3200 Hz) still holds keying in its last
+/// 0.4 s (longer than a gap between characters down to 12 wpm): 20 ms powers against the
+/// midpoint (in dB) of the keying level (95th percentile) and the noise (20th).
+fn keying_at_end(y: &[f32]) -> bool {
+    const W: usize = FS / 50;
+    let p: Vec<f32> = y.chunks_exact(W).map(|c| c.iter().map(|v| v * v).sum::<f32>() / W as f32 + 1e-20).collect();
+    if p.len() < 25 {
+        return true;
+    }
+    let mut s = p.clone();
+    s.sort_by(|a, b| a.total_cmp(b));
+    let (hi, lo) = (s[s.len() * 95 / 100], s[s.len() / 5]);
+    let th = libm::sqrtf(hi * lo);
+    p[p.len() - 20..].iter().any(|&v| v > th)
+}
+
 /// A side call is shown only if every character of it is at this confidence or above (the
 /// screen draws characters below it in amber).
 pub const SIDE_MIN_PROB: f32 = 0.6;
@@ -298,13 +314,29 @@ impl SideReader<'_> {
     /// only if the audio cannot have cut it there. A partial call is worse than none: the
     /// operator would take it for another station.
     pub fn calls(&self, min_prob: f32) -> Vec<String> {
+        self.calls_with(min_prob, self.cut_start, self.cut_end)
+    }
+
+    /// For checks: the cut flags and every word with its least confident character.
+    pub fn words_debug(&self) -> String {
+        let mut o = alloc::format!("cut {}{}", self.cut_start as u8, self.cut_end as u8);
+        for w in self.chars.split(|c| c.0 == b' ').filter(|w| !w.is_empty()) {
+            let t: String = w.iter().map(|c| c.0 as char).collect();
+            let p = w.iter().map(|c| c.1).fold(1.0f32, f32::min);
+            o += &alloc::format!(" {t}@{p:.2}");
+        }
+        o
+    }
+
+    /// `calls` with the cut flags given (for checks).
+    pub fn calls_with(&self, min_prob: f32, cut_start: bool, cut_end: bool) -> Vec<String> {
         let words: Vec<&[(u8, f32)]> = self.chars.split(|c| c.0 == b' ').filter(|w| !w.is_empty()).collect();
         let n = words.len();
         words
             .iter()
             .enumerate()
             .filter(|(i, w)| {
-                !(*i == 0 && self.cut_start) && !(*i + 1 == n && self.cut_end) && w.iter().all(|c| c.1 >= min_prob)
+                !(*i == 0 && cut_start) && !(*i + 1 == n && cut_end) && w.iter().all(|c| c.1 >= min_prob)
             })
             .map(|(_, w)| w.iter().map(|c| c.0 as char).collect::<String>())
             .filter(|w| is_call(w))
@@ -421,6 +453,9 @@ pub struct Single<'a> {
     round_locks: Vec<f64>,
     /// detections a station needs for `side_decode`
     pub side_min: usize,
+    /// skip, besides the station decoded, every one locked onto this stretch of receive (the
+    /// early start at the pitch included)
+    pub side_skip_locks: bool,
     /// characters as they come, (ASCII, confidence), across locks: b'\n' starts each new
     /// station (the caller drains it; the decoder's own `chars` are moved here)
     pub out: Vec<(u8, f32)>,
@@ -480,6 +515,7 @@ impl<'a> Single<'a> {
             round_peaks: Vec::new(),
             round_locks: Vec::new(),
             side_min: 2,
+            side_skip_locks: false,
             out: Vec::new(),
         }
     }
@@ -1035,14 +1071,20 @@ impl<'a> Single<'a> {
     /// (Hz, power, text, the whole calls in it at `min_prob`: `SIDE_MIN_PROB` on the device). For the start of our own transmission, when the decoder rests and the
     /// CPU is free: the operator answered one of the callers by ear, and the screen can show the
     /// others' calls too (whom they answered is theirs to know, not ours to guess).
-    pub fn side_decode(&self, max: usize, min_prob: f32) -> Vec<(f64, f64, Vec<u8>, Vec<String>)> {
+    pub fn side_decode(&self, max: usize, min_prob: f32) -> Vec<(f64, f64, Vec<u8>, Vec<String>, String)> {
         self.side_jobs(max)
             .iter()
             .map(|j| {
                 let r = self.side_run(j);
-                (j.f, j.power, r.text.clone(), r.calls(min_prob))
+                (j.f, j.power, r.text.clone(), r.calls(min_prob), r.words_debug())
             })
             .collect()
+    }
+
+    /// For checks: the stations seen this stretch of receive (Hz, power, detections) and the
+    /// frequencies locked onto.
+    pub fn round_seen(&self) -> (Vec<(f64, f64, usize)>, Vec<f64>) {
+        (self.round_peaks.iter().map(|p| (p.0, p.1, p.2)).collect(), self.round_locks.clone())
     }
 
     /// `side_decode` in steps, for a device that reads one station at a time in the gaps:
@@ -1052,7 +1094,13 @@ impl<'a> Single<'a> {
         let mut c: Vec<_> = self
             .round_peaks
             .iter()
-            .filter(|p| p.2 >= self.side_min && !self.round_locks.iter().chain(self.f.iter()).any(|f| (f - p.0).abs() <= 20.0))
+            .filter(|p| {
+                p.2 >= self.side_min
+                    && !(if self.side_skip_locks { &self.round_locks[..] } else { &[] })
+                        .iter()
+                        .chain(self.f.iter())
+                        .any(|f| (f - p.0).abs() <= 20.0)
+            })
             .copied()
             .collect();
         c.sort_by(|a, b| b.1.total_cmp(&a.1));
@@ -1092,6 +1140,11 @@ impl<'a> Single<'a> {
         for b in job.audio.chunks(320) {
             steer.process(b, &mut y);
         }
+        // the detector looks back 1.5 s, so a station that stopped just before our TX still
+        // counts as heard to the end: look at the channel itself
+        // (not at the start: the audio there begins with receive, where callers start at once,
+        // and a check there dropped 16 good calls of 55 and no wrong one)
+        let cut_end = job.cut_end && keying_at_end(&y);
         let mut feed = noise_lead(&y, job.f, self.cfg.bw);
         feed.extend_from_slice(&y);
         // the flush: silence to let the last chunks (and the look-ahead) out
@@ -1104,7 +1157,7 @@ impl<'a> Single<'a> {
             text: Vec::new(),
             chars: Vec::new(),
             cut_start: job.cut_start,
-            cut_end: job.cut_end,
+            cut_end,
         }
     }
 

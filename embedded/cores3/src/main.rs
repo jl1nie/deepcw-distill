@@ -488,9 +488,8 @@ struct Shared {
 /// this many, strongest first.
 const SIDE_MAX: usize = 3;
 /// Read them all even when receive is back before they are done (the decoder then falls
-/// behind for a while); else what is left is dropped, as the screen is not looked at while
-/// keying anyway and the list only has to be there by the next pause.
-const SIDE_FINISH: bool = true;
+/// behind for a while); else what is left waits for our next transmission.
+const SIDE_FINISH: bool = false;
 /// How long a call stays in the list after it was last read, s.
 const SIDE_KEEP_S: u64 = 60;
 
@@ -566,11 +565,16 @@ fn decode_task(model: &Model, rx: Receiver<Msg>, shared: &Mutex<Shared>) {
             Msg::Pitch(p) => s.set_pitch(p),
             Msg::Tx(on) => {
                 if on {
-                    jobs = s.side_jobs(SIDE_MAX).into();
+                    // after those still unread from the last transmission (a read takes about
+                    // as long as the audio: a short over does not leave time for all)
+                    jobs.extend(s.side_jobs(SIDE_MAX));
+                    while jobs.len() > 2 * SIDE_MAX {
+                        jobs.pop_front();
+                    }
                 } else if !SIDE_FINISH && (reader.is_some() || !jobs.is_empty()) {
-                    log::info!("[side] back on receive: {} left unread", jobs.len() + reader.is_some() as usize);
-                    jobs.clear();
-                    reader = None;
+                    // paused: read on in our next transmission (read during receive, they
+                    // held the decoder back up to 3.9 s)
+                    log::info!("[side] back on receive: {} left for the next transmission", jobs.len() + reader.is_some() as usize);
                 }
                 s.set_tx(on);
             }

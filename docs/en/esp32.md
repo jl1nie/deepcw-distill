@@ -145,7 +145,14 @@ over Wi-Fi, stored in NVS), never compiled in.
   grey, which could not be read: a doubtful character is the one to check by ear).
 - Below the text, after a `+`: the other callers of the last stretch of receive, read while we
   transmit. Only whole calls are listed (`SideReader::calls`): the shape of a callsign, no
-  amber character, and not cut by the ends of the audio kept.
+  amber character, and not cut by the ends of the audio kept (at the end judged from the
+  channel's own audio: keying in its last 0.4 s; the detector, looking back 1.5 s, marked
+  60% of reads as cut). Up to 3 stations seen at least twice are read, skipping only the one
+  decoded (skipping every frequency locked onto, the early start at the pitch included, had
+  left out the callers near the pitch). On the CQ corpus 58 of 66 calls shown are right
+  (88%) and 55 callers are found, against 19 of 21 and 18 before. Of the callers still
+  missed, most call within 20 Hz of the station we answer (inside its channel) or are
+  misread; reading 5 stations finds no more than 3.
 - Bottom: source, frequency and mode (CI-V), SNR, time per chunk, free memory.
 - Touch: a tap anywhere moves to the next station heard in the last 4 s, up in frequency
   (round to the lowest after the highest), and holds it. A strip right of the waterfall marks

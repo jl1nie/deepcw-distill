@@ -159,8 +159,9 @@ fn main() {
     let mut tx_was = false;
     let mut round_text = String::new();
     let side_prob: f32 = opt("--side-prob").map(|s| s.parse().expect("--side-prob")).unwrap_or(distillcw_tiny::front::SIDE_MIN_PROB);
-    let mut round_side: Vec<(f64, f64, Vec<u8>, Vec<String>)> = Vec::new();
+    let mut round_side: Vec<(f64, f64, Vec<u8>, Vec<String>, String)> = Vec::new();
     let mut round_at = 0.0;
+    s.side_skip_locks = a.iter().any(|x| x == "--side-skip-locks");
     if let Some(m) = opt("--side-min") {
         s.side_min = m.parse().expect("--side-min");
     }
@@ -187,11 +188,22 @@ fn main() {
             let on = k_tx < txrx.len() && txrx[k_tx].0 <= ts;
             if on && !tx_was && side > 0 {
                 round_side = s.side_decode(side, side_prob);
+                if a.iter().any(|x| x == "--side-debug") {
+                    let (pk, lk) = s.round_seen();
+                    let pk: Vec<String> = pk.iter().map(|p| format!("{:.0}:{:.1}:{}", p.0, 10.0 * p.1.log10(), p.2)).collect();
+                    let lk: Vec<String> = lk.iter().map(|f| format!("{f:.0}")).collect();
+                    println!("{:9.2} [seen] peaks {} locks {}", ts, pk.join(" "), lk.join(" "));
+                }
                 round_at = ts;
             }
             if !on && tx_was && side > 0 {
                 let c: Vec<String> =
-                    round_side.iter().map(|(f, p, t, _)| format!("{:.0}:{:.1}:{:?}", f, 10.0 * p.log10(), String::from_utf8_lossy(t))).collect();
+                    round_side.iter().map(|(f, p, t, _, _)| format!("{:.0}:{:.1}:{:?}", f, 10.0 * p.log10(), String::from_utf8_lossy(t))).collect();
+                if a.iter().any(|x| x == "--side-debug") {
+                    for x in &round_side {
+                        println!("{:9.2} [sidew] {:.0} {}", ts, x.0, x.4);
+                    }
+                }
                 let calls: Vec<String> = round_side.drain(..).flat_map(|x| x.3).collect();
                 println!("{:9.2} [round] {:.2} main {:?} side {} calls {:?}", ts, round_at, std::mem::take(&mut round_text), c.join(" "), calls.join(" "));
             }
