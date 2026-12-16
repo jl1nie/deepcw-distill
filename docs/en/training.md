@@ -91,7 +91,7 @@ model.
 **Keep the stacked context inside the training clips.** A layer attends to its own chunk
 and `left_chunks` before it, and its depthwise conv adds `conv_kernel` − 1 frames; layers
 stack, so an output depends on up to `layers × ((left_chunks + 1) · chunk + conv_kernel − 1)`
-frames of the past: 22.8 s for `st120la` (4 layers, 10 past chunks), 28.8 s with 6 layers.
+frames of the past: 22.8 s for `st120la` (4 layers, 10 past chunks), 34.2 s with 6 layers.
 Training clips are at most 12 s and every one starts from a zero state, so in training that
 window always holds the clip's start; on live audio past 12 s it never does, a state the
 loss never constrained. That is where the "noise stops a causal model" pitfall (section 9)
