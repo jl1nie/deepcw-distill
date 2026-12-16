@@ -397,5 +397,19 @@ over Wi-Fi, stored in NVS), never compiled in.
   since the return to receive, up to 3 s. In 8 of them the lock left the wanted station on a
   fade (another caller 1–2 dB louder for a moment, `switch_db`); that margin is control logic,
   to be tuned on the host.
+- Stage 4, back on receive, tuned (2026-12-16, st96x4, CQ corpus on the host and the CoreS3's
+  first 5 minutes). Most of the CER the early start had cost came from the relock leaving out
+  the chunk of silence: with it (`Config::lead_relock`) the CQ corpus reads 14.8% instead of
+  15.2% (14.4% without the early start). The relocks themselves are cut by choosing the
+  station by its power summed over the detections since receive (`strongest`, `accumulate`)
+  instead of by one detection: two or more relocks in a stretch 26 → 15, the wanted station
+  left on a fade 16 → 9, CQ CER 14.4% → 14.2%. A 3 dB switching margin did as much on its own
+  (19 and 10); 6 dB, or a 1.5 s window for switching, lost the station to switch to (16.0% and
+  18.2%). On the CoreS3 the decoder was over 0.8 s behind for 12 s in all (1.4 s at most),
+  against 25.5 s (2.9 s). The cost: on the QSO corpus 19.2% against 18.3% (+0.9, interval
+  −0.3 to +2.6), all of it in scenes with two stations near our partner, where the louder one
+  is taken; staying on the partner (`keep_partner`) made both corpora worse. Both settings are
+  on in the CoreS3 now. Training st96x4 50k steps more on the scenes where callers send once
+  (`models/s3/finetune.sh`) gave nothing (CQ +0.4, QSO +0.4, both within the intervals).
 - Stage 4, first plan: the IC-705 client is tested on the host against a simulated radio, then against
   the IC-705.

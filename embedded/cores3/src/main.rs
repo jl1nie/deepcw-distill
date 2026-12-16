@@ -502,7 +502,7 @@ fn decode_task(model: &Model, rx: Receiver<Msg>, shared: &Mutex<Shared>) {
         // on the air a station pauses while the other side of the contact sends: let go only
         // after 15 s without it (a held station never), and keep stations as candidates as long
         log::info!("[model] stacked context {:.1} s: idle reset {:?}", model.cfg.stacked_context_s(), model.cfg.idle_reset_s());
-        let s = Single::new(Decoder::new(model, model.cfg.idle_reset_s()), FrontConfig { pitch: Some(PITCH), release: 15.0, keep: 15.0, rx_at_pitch: true, ..FrontConfig::default() });
+        let s = Single::new(Decoder::new(model, model.cfg.idle_reset_s()), FrontConfig { pitch: Some(PITCH), release: 15.0, keep: 15.0, rx_at_pitch: true, lead_relock: true, strongest: true, accumulate: true, ..FrontConfig::default() });
         set_internal_limit(64 * 1024);
         s
     };

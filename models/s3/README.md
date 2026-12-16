@@ -24,6 +24,13 @@ On the CoreS3 (CQ corpus, first 5 minutes): a model step takes 316 ms (s3L2) or 
 (s3d96); core 0 is 16–35% or 29–44% idle; the decoder fell over 0.8 s behind for 29–31 s in
 all (3.0–3.9 s at most) or 19 s (2.9 s). s3d96 is the one flashed.
 
+## Fine-tuned on the new scenes: no gain (2026-12-16)
+
+`finetune.sh d96` (50k steps from `s3d96/best.pt` on the scenes where callers send once) chose
+step 2000 as best; scored with the CoreS3's front end (`--rx-pitch --lead-relock --strongest
+--accumulate`) neither it nor the final weights beat `s3d96` (CQ 14.7% and 14.6% against 14.2%,
+QSO 19.2% and 19.7% against 19.2%, all within the intervals). `s3d96` stays.
+
 ## Going on
 
 `bash models/s3/finetune.sh` trains both again for 50k steps from `best.pt` on the current
