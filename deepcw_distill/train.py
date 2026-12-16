@@ -110,7 +110,7 @@ def parse_args():
     ap.add_argument("--workers", type=int, default=8)
     ap.add_argument("--amp", choices=["bf16", "fp16", "none"], default="bf16")
     ap.add_argument("--compile-teacher", action="store_true",
-                    help="torch.compile the teacher too (CUDA; check its output with scripts/verify_teacher.py --compile)")
+                    help="torch.compile the teacher too (CUDA; check its output with scripts/verify_teacher.py --compile --amp bf16)")
     ap.add_argument("--compile-mode", default=None, choices=[None, "default", "reduce-overhead", "max-autotune-no-cudagraphs"],
                     help="torch.compile mode for --compile and --compile-teacher (reduce-overhead: CUDA graphs)")
     ap.add_argument("--mid-start", type=float, default=0.0,

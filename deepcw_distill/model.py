@@ -142,6 +142,67 @@ def _fake_quant(x: torch.Tensor, scale: float) -> torch.Tensor:
     return torch.clamp(torch.round(x / scale), 0, 255) * scale
 
 
+# Faster training on ROCm (docs/en/rocm_speed_plan.md). MIOpen runs the frontend's small
+# Conv2d weight gradients and the depthwise Conv1d on slow kernels; both are rewritten for
+# compiled training only. DEEPCW_FAST_CONV: "auto" (default: on with a ROCm build of torch),
+# "1" or "0"; read once at import. The gate also needs torch.compile to be tracing (so eager
+# runs, evaluations and ONNX export with dynamo=False keep the plain convs) and a GPU input.
+_FAST_CONV_ENV = os.environ.get("DEEPCW_FAST_CONV", "auto")
+_FAST_CONV = (_FAST_CONV_ENV == "1") or (_FAST_CONV_ENV == "auto" and torch.version.hip is not None)
+_SHIFT_SUM_MAX_TAPS = 17   # the depthwise convs (15, 17); not st120c's conv mixer (48-64 taps)
+
+
+def _fast_conv(x: torch.Tensor) -> bool:
+    return _FAST_CONV and x.is_cuda and torch.compiler.is_compiling()
+
+
+def _conv_taps(x: torch.Tensor, kh: int, kw: int, sh: int, sw: int, ho: int, wo: int) -> torch.Tensor:
+    """[B, C, H, W] (already padded) -> [B, C, kh*kw, ho, wo]: the input under each tap."""
+    return torch.stack([x[:, :, i:i + sh * (ho - 1) + 1:sh, j:j + sw * (wo - 1) + 1:sw]
+                        for i in range(kh) for j in range(kw)], 2)
+
+
+class _Conv2dGemmWGrad(torch.autograd.Function):
+    """A bias-free Conv2d whose weight gradient is one GEMM over (batch, positions), instead
+    of MIOpen's per-clip kernels. Forward and input gradient are the plain convolution, so
+    the output equals F.conv2d's to the bit. x and w arrive already cast to the compute dtype
+    (the caller does autocast's cast itself), and those cast tensors are what is saved."""
+
+    @staticmethod
+    def forward(ctx, x, w, stride, padding, w_dtype):
+        ctx.save_for_backward(x, w)
+        ctx.stride, ctx.padding, ctx.w_dtype = stride, padding, w_dtype
+        return F.conv2d(x, w, None, stride, padding)
+
+    @staticmethod
+    def backward(ctx, g):
+        x, w = ctx.saved_tensors
+        g = g.to(x.dtype)
+        gx = gw = None
+        if ctx.needs_input_grad[0]:
+            gx = torch.nn.grad.conv2d_input(x.shape, w, g, ctx.stride, ctx.padding)
+        if ctx.needs_input_grad[1]:
+            (sh, sw), (ph, pw) = ctx.stride, ctx.padding
+            o, c, kh, kw = w.shape
+            xp = F.pad(x, (pw, pw, ph, ph)) if (ph or pw) else x
+            b, _, ho, wo = g.shape
+            p = _conv_taps(xp, kh, kw, sh, sw, ho, wo)                    # [B, C, k, Ho, Wo]
+            p = p.permute(1, 2, 0, 3, 4).reshape(c * kh * kw, b * ho * wo)  # [C*k, B*Ho*Wo]
+            gm = g.permute(1, 0, 2, 3).reshape(o, b * ho * wo)              # [O, B*Ho*Wo]
+            gw = torch.mm(gm, p.t()).reshape(o, c, kh, kw).to(ctx.w_dtype)
+        return gx, gw, None, None, None
+
+
+def _conv2d_fast(conv: nn.Conv2d, x: torch.Tensor) -> torch.Tensor:
+    w = conv.weight
+    if torch.is_autocast_enabled(x.device.type):
+        dt = torch.get_autocast_dtype(x.device.type)
+        x, wc = x.to(dt), w.to(dt)
+    else:
+        wc = w.to(x.dtype)
+    return _Conv2dGemmWGrad.apply(x, wc, conv.stride, conv.padding, w.dtype)
+
+
 class Frontend(nn.Module):
     def __init__(self, cfg: ModelConfig):
         super().__init__()
@@ -170,7 +231,7 @@ class Frontend(nn.Module):
                 x = _fake_quant(x, self.act_scales[i])
             if self.causal:
                 x = F.pad(x, (1, 1, 2, 0))
-            x = F.relu(norm(conv(x)))
+            x = F.relu(norm(_conv2d_fast(conv, x) if _fast_conv(x) else conv(x)))
         b, c, t, f = x.shape
         return x.permute(0, 2, 1, 3).reshape(b, t, c * f)
 
@@ -210,25 +271,22 @@ class FeedForward(nn.Module):
         return self.dropout(self.linear2(self.dropout(F.silu(self.linear1(self.norm(x))))))
 
 
-# Off by default: under torch.compile on ROCm the fused shift-sum kernel gave NaN/huge
-# gradients for st96 on ~1 step in 5 (not st96la; not eager). ~7 % faster when it works.
-_DW_SHIFT = os.environ.get("DEEPCW_DW_SHIFT", "0") == "1"
-
-
 def _depthwise_shift_sum(conv: nn.Conv1d, y: torch.Tensor) -> torch.Tensor:
-    """The depthwise Conv1d written as a sum of shifted slices: same parameters and result
-    (max diff ~1e-6), but under torch.compile it fuses into one kernel and trains ~15 %
-    faster than MIOpen's depthwise conv on ROCm. Training only; eval/export use the Conv1d."""
+    """The depthwise Conv1d written as a sum of shifted slices: same parameters and maths, in
+    y's dtype (weight and bias are cast to it, as autocast casts them for the Conv1d; added in
+    fp32 the bias would promote the result to fp32). Under torch.compile it fuses into one
+    kernel, much faster than MIOpen's depthwise conv on ROCm. Used only under _fast_conv's
+    gate (compiled training and the compiled teacher); eager, eval and export use the Conv1d."""
     k, pad = conv.kernel_size[0], conv.padding[0]
     if pad:
         y = F.pad(y, (pad, pad))
     t = y.shape[-1] - k + 1
-    w = conv.weight[:, 0, :]
+    w = conv.weight[:, 0, :].to(y.dtype)
     out = y[..., 0:t] * w[None, :, 0:1]
     for j in range(1, k):
         out = out + y[..., j:j + t] * w[None, :, j:j + 1]
     if conv.bias is not None:
-        out = out + conv.bias[None, :, None]
+        out = out + conv.bias.to(y.dtype)[None, :, None]
     return out
 
 
@@ -256,7 +314,12 @@ class ConvModule(nn.Module):
         y = F.glu(self.pointwise_in(self.norm(x)), dim=-1).transpose(1, 2)
         if self.causal:
             y = F.pad(y, (self.kernel - 1 - self.right, self.right))
-        dw = _depthwise_shift_sum(self.depthwise, y) if (self.training and _DW_SHIFT) else self.depthwise(y)
+        if self.kernel <= _SHIFT_SUM_MAX_TAPS and _fast_conv(y):
+            if torch.is_autocast_enabled(y.device.type):
+                y = y.to(torch.get_autocast_dtype(y.device.type))
+            dw = _depthwise_shift_sum(self.depthwise, y)
+        else:
+            dw = self.depthwise(y)
         y = F.silu(self.dw_norm(dw)).transpose(1, 2)
         return self.dropout(self.pointwise_out(y))
 
