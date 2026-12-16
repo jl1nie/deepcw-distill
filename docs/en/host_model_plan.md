@@ -48,7 +48,7 @@ CPU per second of audio (`app.md`), 20 ms/s for 12 channels.
 
 1. **Stacked context well inside the training clips.** The ratio of steady-state frames to
    clip length is what matters; the measured safe point is 7.4 s with 12 s clips. Acceptance
-   is measured, not assumed (section 5, test 2).
+   is measured, not assumed (section 5).
 2. **Keep chunk attention, short reach.** Chunk 16 (0.48 s), RoPE, one chunk of look-ahead on
    the top layer, prosign tokens: the app's streaming contract and latency stay as now.
 3. **Spend the host's CPU on width**, which does not lengthen the context; layers and reach
@@ -57,6 +57,27 @@ CPU per second of audio (`app.md`), 20 ms/s for 12 channels.
    reach costs.
 5. The skimmer's existing bar (`training.md`, section 7): strong-signal sets 0, W1AW, pileup
    scenes, and QSO/h in the app's demo not lower.
+6. **No reliance on the idle reset.** A model must read continuously with the 4 s idle reset
+   off. The decoder is restarted only where its input really breaks: the channel moves to
+   another station, or the receiver is muted. Each of those is kept only if measured to help.
+7. **Audio in, nothing else, by default.** The decoder does not use the radio's transmit state
+   (CI-V) or the knowledge that we called CQ. Those belong to a keyer function, if one is
+   built, and are designed with it. The receiver's mute while we transmit (digital silence,
+   no noise) is handled from the audio alone: frames far below the noise floor do not enter
+   the noise estimate (what CI-V's transmit state does now through `hold_noise`).
+
+## 3a. The receive environment assumed
+
+| Part | Assumed | Not assumed |
+|---|---|---|
+| Radio filter | CW filter of 300, 500 or 1000 Hz, centred near the pitch | NR, NB, APF, PBT shifts, SSB filters |
+| Radio AGC | ordinary AGC (fast to slow) or off | |
+| Radio audio | the receiver's audio only; muted (silent) while we transmit | transmit state, CW messages sent |
+| Decoder view | the model's 400-1200 Hz at 3200 Hz (the teacher's contract); a channel of 50 Hz on the CoreS3, 25/50/100 Hz in the app | |
+
+Robustness is required across this, not only at the operating point: with one station and
+no interference the CER must not depend on the radio filter or the decoder's channel width,
+even with both wide.
 
 ## 4. Two levers and the candidates
 
@@ -86,21 +107,46 @@ All candidates are new widths, so they train from scratch on the st96la_c recipe
 look-ahead/prosign and skimmer-channel stages. About 3.5 h a candidate at the current
 14.3 it/s on the 7900 XTX, less after the ROCm plan.
 
-## 5. Tests
+## 5. Evaluation
 
-1. **The usual bar**: strong-signal sets 0; W1AW; `scripts/eval_pileup.py`; the QSO corpus
-   `data/wifi_qso` through `scripts/compare_models.py`, split by speed and fading.
-2. **No dependence on the reset**: on the sweep (`data/wifi_eval`) and the QSO corpus, CER
-   with the reset off within 0.3 points of CER with it.
-3. **Long transmissions**: whole W1AW practice recordings (`data/w1aw/raw`, minutes of
-   continuous text at 10-40 WPM, with noise added at a few SNRs) through the app's streaming
-   path with the reset off; and the same with pauses of 2, 4 and 8 s of noise cut in at word
-   gaps. The text after each pause must be read as well as without the pause.
-4. **The app's demo**: `scripts/distillcw_demo_matrix.py` as in `training.md` 7.4.
-5. **CPU**: per channel per second of audio, against the 1.6 ms now.
+**How models are judged.** A per-clip evaluation, where every clip starts a fresh decoder on
+noise as in training, once said 12.5% where the same pileup audio decoded as one stream said
+30.3% (93% without the reset; `docs/ja/wifi_eval.md`, 2026-12-14). So:
 
-Test 3 is run first on the current models (`st120la`, `st96la_c`, and `st96x4` for
-comparison): it sizes the problem and is the baseline.
+- Pass or fail is decided only by evaluations that decode as the device does: one continuous
+  stream, the real front end, the idle reset off, audio made by code apart from the training
+  data's (`rigsim.py`) or recorded. Per-clip evaluations (`log.jsonl`, `eval_pileup.py`,
+  `eval_hallucination.py`) stay as regression guards.
+- `best.pt` is chosen by per-clip sets today. A continuous-stream evaluation of a few minutes
+  through the streaming path is added to `train.py`'s evaluation, so the choice of checkpoint
+  sees the same thing.
+
+**What is measured**, each on continuous streams, with its bar:
+
+| # | Viewpoint | Measured how | Bar |
+|---|---|---|---|
+| 1 | No change with time | the same transmissions inserted 1, 10 and 60 minutes into a stream | the same text each time |
+| 2 | Stable against small shifts | start offsets of 0-480 ms, pitch 400-900 Hz, level ±10 dB / AGC gain | CER within 0.3 points; no transmission lost whole |
+| 3 | Nothing read that is not there | an hour of noise, QRN, carriers, a neighbour outside the channel | characters an hour, and confident ones, no higher than now; no callsign-like word |
+| 4 | Recovery | a QRN burst, a carrier, a deep fade, a strong neighbour pumping the AGC, mid-transmission | seconds until characters are right again |
+| 5 | Delay | keying to character, from the stream's timing | the distribution, not longer than now |
+| 6 | Strong signals | +20 dB transmissions inside long streams | 0 errors |
+| 7 | Operating result | calls copied and wrong calls (CQ and QSO corpora); QSO/h and busted QSOs in the app's demo | not worse than now |
+| 8 | Real signals | real QSOs recorded from the IC-705's network audio (hand keys, real filters and AGC), transcribed by hand, about 30 minutes | CER and calls; and the simulator's corpora rank models the same way |
+
+Plus the receive-environment grid: one station; radio filter 300 / 500 / 1000 Hz × decoder
+channel 50 / 100 / 200 Hz / the whole view × interference none / far (150 Hz and more) / near
+(within 50 Hz). Bar: with none, CER flat across widths (strong signals 0); with far, read at
+the narrow channels; with near, nothing from the other station is copied as the wanted one.
+
+The usual numbers stay as context: strong-signal sets 0, W1AW, the QSO corpus by speed and
+fading (`scripts/compare_models.py`), CPU per channel against 1.6 ms a second.
+
+**First runs**, on the current models (`st120la`, `st96la_c`, and `st96x4`): viewpoint 1 and
+whole W1AW recordings with pauses of 2, 4 and 8 s of noise cut in at word gaps, reset off.
+They size the problem and are the baseline. For the CoreS3, the CQ and QSO corpora are also
+scored without the transmit state (`decode_stream` without `--txrx`) against with it: if the
+difference is within the interval, the CoreS3 goes audio-only by default too.
 
 ## 6. Then
 
