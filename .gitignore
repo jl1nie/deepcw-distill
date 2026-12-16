@@ -14,3 +14,6 @@ data/
 # golden data for the Rust tests (synthetic audio only)
 !apps/distillcw/core/tests/data/
 !apps/distillcw/models/*.onnx
+# the S3 models, kept so training can go on elsewhere (models/s3/README.md)
+!models/s3/*/*.pt
+!models/s3/*/*.onnx

@@ -384,5 +384,18 @@ over Wi-Fi, stored in NVS), never compiled in.
   only for a model whose stacked context is over 12 s (`Config::idle_reset_s`): st120la with
   2 left chunks (7.4 s) needs none. `scripts/decode_parallel.py` decodes a corpus one scene
   per process (2 minutes instead of 20; within 0.1 point of a whole-stream run).
+- Stage 4, a narrower model (2026-12-16). st96x4 (width 96, 4 layers, 2 past chunks, 0.63 M
+  parameters against st120la's 0.96 M) trained from scratch for 150k steps reads as well as
+  st120la with 2 past chunks on the regenerated corpora: CQ 15.0% CER against 15.2%, QSO 18.2%
+  against 18.1% (both within the 95% intervals). On the CoreS3 a model step takes 251 ms
+  instead of 316, core 0 is 29–44% idle instead of 16–35%, and over the CQ corpus's first 5
+  minutes the decoder was over 0.8 s behind for 19 s in all (2.9 s at most) instead of 29–31 s
+  (3.0–3.9 s). It is the model flashed now; both are kept in `models/s3/` with their training
+  state and recipes (`models/s3/finetune.sh` goes on with both on the current training
+  scenes). What is left of the delay comes after our transmissions where the lock moves twice
+  or more within one stretch of receive (26 of 452 stretches): each move replays the audio
+  since the return to receive, up to 3 s. In 8 of them the lock left the wanted station on a
+  fade (another caller 1–2 dB louder for a moment, `switch_db`); that margin is control logic,
+  to be tuned on the host.
 - Stage 4, first plan: the IC-705 client is tested on the host against a simulated radio, then against
   the IC-705.
