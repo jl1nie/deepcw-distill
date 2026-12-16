@@ -139,6 +139,9 @@ fn main() {
                                           accumulate: a.iter().any(|x| x == "--accumulate"),
                                           decide_after_s: opt("--decide").map(|s| s.parse().expect("--decide")).unwrap_or(0.0),
                                           lead: !a.iter().any(|x| x == "--no-lead"),
+                                          rx_at_pitch: a.iter().any(|x| x == "--rx-pitch"),
+                                          early_keep_hz: opt("--early-keep").map(|s| s.parse().expect("--early-keep")).unwrap_or(20.0),
+                                          lead_relock: a.iter().any(|x| x == "--lead-relock"),
                                           switch_db: opt("--switch").map(|s| s.parse().expect("--switch")).unwrap_or(Config::default().switch_db),
                                           ..Config::default() });
     s.set_pitch(pitch); // a pitch away from 700 Hz widens the band searched, as on the device
@@ -155,7 +158,8 @@ fn main() {
     let side: usize = opt("--side").map(|s| s.parse().expect("--side")).unwrap_or(0);
     let mut tx_was = false;
     let mut round_text = String::new();
-    let mut round_side: Vec<(f64, f64, Vec<u8>)> = Vec::new();
+    let side_prob: f32 = opt("--side-prob").map(|s| s.parse().expect("--side-prob")).unwrap_or(distillcw_tiny::front::SIDE_MIN_PROB);
+    let mut round_side: Vec<(f64, f64, Vec<u8>, Vec<String>)> = Vec::new();
     let mut round_at = 0.0;
     if let Some(m) = opt("--side-min") {
         s.side_min = m.parse().expect("--side-min");
@@ -182,13 +186,14 @@ fn main() {
         if !txrx.is_empty() {
             let on = k_tx < txrx.len() && txrx[k_tx].0 <= ts;
             if on && !tx_was && side > 0 {
-                round_side = s.side_decode(side);
+                round_side = s.side_decode(side, side_prob);
                 round_at = ts;
             }
             if !on && tx_was && side > 0 {
                 let c: Vec<String> =
-                    round_side.drain(..).map(|(f, p, t)| format!("{:.0}:{:.1}:{:?}", f, 10.0 * p.log10(), String::from_utf8_lossy(&t))).collect();
-                println!("{:9.2} [round] {:.2} main {:?} side {}", ts, round_at, std::mem::take(&mut round_text), c.join(" "));
+                    round_side.iter().map(|(f, p, t, _)| format!("{:.0}:{:.1}:{:?}", f, 10.0 * p.log10(), String::from_utf8_lossy(t))).collect();
+                let calls: Vec<String> = round_side.drain(..).flat_map(|x| x.3).collect();
+                println!("{:9.2} [round] {:.2} main {:?} side {} calls {:?}", ts, round_at, std::mem::take(&mut round_text), c.join(" "), calls.join(" "));
             }
             tx_was = on;
             s.set_tx(on);

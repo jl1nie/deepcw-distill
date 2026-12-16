@@ -19,6 +19,7 @@
 
 use alloc::vec;
 use alloc::collections::VecDeque;
+use alloc::string::String;
 use alloc::vec::Vec;
 use core::f64::consts::PI;
 use libm::{cos, sin};
@@ -174,6 +175,15 @@ pub struct Config {
     /// lead the decoder in with 0.5 s of the channel's noise at a lock (or a chunk of silence
     /// after our TX): models whose stacked context is longer than their training clips need it
     pub lead: bool,
+    /// back on receive after our TX, start decoding at the pitch at once (no wait for the
+    /// detector, so no catch-up burst); the first station found within 20 Hz just moves the
+    /// channel onto it, one farther is locked onto as before (with its catch-up)
+    pub rx_at_pitch: bool,
+    /// how near the pitch the station found must be for the early start to go on with it
+    /// (moving the channel only), Hz; farther, it is locked onto afresh with its catch-up
+    pub early_keep_hz: f64,
+    /// the lead again when the early start hands over to a station farther off
+    pub lead_relock: bool,
     /// `strongest` compares the power each station has shown since we went back on receive
     /// (summed over the detections), not one detection's: a single look catches one station
     /// in a dah and another between characters
@@ -195,7 +205,7 @@ pub struct Config {
 
 impl Default for Config {
     fn default() -> Self {
-        Self { bw: 50.0, lo: 400.0, hi: 1200.0, thresh_db: 6.0, release: 5.0, afc: 0.3, pitch: None, pitch_hz: 100.0, keep: 4.0, nudge: 50.0, strong_db: 0.0, strong_cq: true, window_only: true, tx_tail_s: 1.5, hurry_s: 1.5, shed_s: 4.0, reselect_s: 3.0, keep_partner: false, strongest: false, decide_after_s: 0.0, switch_db: 1.0, accumulate: false, lead: true }
+        Self { bw: 50.0, lo: 400.0, hi: 1200.0, thresh_db: 6.0, release: 5.0, afc: 0.3, pitch: None, pitch_hz: 100.0, keep: 4.0, nudge: 50.0, strong_db: 0.0, strong_cq: true, window_only: true, tx_tail_s: 1.5, hurry_s: 1.5, shed_s: 4.0, reselect_s: 3.0, keep_partner: false, strongest: false, decide_after_s: 0.0, switch_db: 1.0, accumulate: false, lead: true, rx_at_pitch: false, early_keep_hz: 20.0, lead_relock: false }
     }
 }
 
@@ -243,10 +253,18 @@ fn noise_lead(y: &[f32], f: f64, bw: f64) -> Vec<f32> {
 
 /// A caller to read afterwards (`Single::side_jobs`): its frequency (Hz), strongest power and
 /// the audio while it was heard (3200 Hz, the whole band).
+/// A side call is shown only if every character of it is at this confidence or above (the
+/// screen draws characters below it in amber).
+pub const SIDE_MIN_PROB: f32 = 0.6;
+
 pub struct SideJob {
     pub f: f64,
     pub power: f64,
     pub audio: Vec<f32>,
+    /// the station may have been keying already where the audio starts (the kept audio did
+    /// not reach back far enough), or still where it ends (it was heard up to our TX)
+    pub cut_start: bool,
+    pub cut_end: bool,
 }
 
 /// A `SideJob` being read: `step` feeds the next 0.1 s (a model step at most, every fifth).
@@ -256,6 +274,10 @@ pub struct SideReader<'a> {
     feed: Vec<f32>,
     at: usize,
     pub text: Vec<u8>,
+    /// the same characters with their confidence
+    pub chars: Vec<(u8, f32)>,
+    cut_start: bool,
+    cut_end: bool,
 }
 
 impl SideReader<'_> {
@@ -264,8 +286,56 @@ impl SideReader<'_> {
         let end = (self.at + 320).min(self.feed.len());
         self.dec.push(&self.feed[self.at..end]);
         self.at = end;
-        self.text.extend(self.dec.chars.drain(..).map(|c| c.ch));
+        for c in self.dec.chars.drain(..) {
+            self.text.push(c.ch);
+            self.chars.push((c.ch, c.prob));
+        }
         self.at < self.feed.len()
+    }
+
+    /// The calls read, once `step` is done: the words that look like a callsign (`is_call`),
+    /// every character at `min_prob` or above, and whole: a word at the start (end) of the text
+    /// only if the audio cannot have cut it there. A partial call is worse than none: the
+    /// operator would take it for another station.
+    pub fn calls(&self, min_prob: f32) -> Vec<String> {
+        let words: Vec<&[(u8, f32)]> = self.chars.split(|c| c.0 == b' ').filter(|w| !w.is_empty()).collect();
+        let n = words.len();
+        words
+            .iter()
+            .enumerate()
+            .filter(|(i, w)| {
+                !(*i == 0 && self.cut_start) && !(*i + 1 == n && self.cut_end) && w.iter().all(|c| c.1 >= min_prob)
+            })
+            .map(|(_, w)| w.iter().map(|c| c.0 as char).collect::<String>())
+            .filter(|w| is_call(w))
+            .collect()
+    }
+}
+
+/// Whether a word has the shape of an amateur callsign: an optional prefix and '/', then a
+/// prefix of 1-3 letters and digits (one letter at least, or a digit-letter pair as 8J, 3D2),
+/// a digit and a suffix of 1-4 letters, then an optional '/' and 1-3 letters or digits (/P,
+/// /QRP, /7). Loose on purpose: which prefixes exist is not checked.
+pub fn is_call(w: &str) -> bool {
+    let parts: Vec<&str> = w.split('/').collect();
+    if parts.len() > 3 || parts.iter().any(|p| p.is_empty() || !p.bytes().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())) {
+        return false;
+    }
+    let core = |p: &str| -> bool {
+        let b = p.as_bytes();
+        // the last digit before a letter-only suffix of 1-4
+        let Some(d) = b.iter().rposition(|c| c.is_ascii_digit()) else { return false };
+        let (pre, suf) = (&b[..d], &b[d + 1..]);
+        (1..=4).contains(&suf.len())
+            && suf.iter().all(|c| c.is_ascii_uppercase())
+            && (1..=3).contains(&pre.len())
+            && pre.iter().any(|c| c.is_ascii_uppercase())
+    };
+    match parts.len() {
+        1 => core(parts[0]),
+        // CALL/P or PREFIX/CALL
+        2 => (core(parts[0]) && parts[1].len() <= 3) || (core(parts[1]) && parts[0].len() <= 4),
+        _ => core(parts[1]) && parts[0].len() <= 4 && parts[2].len() <= 3,
     }
 }
 
@@ -306,6 +376,8 @@ pub struct Single<'a> {
     tx: bool,
     /// the sample count when we last went back to receive: nothing before it is looked at
     rx_from: usize,
+    /// decoding at the pitch since the return to receive, no station found yet (`rx_at_pitch`)
+    early: bool,
     /// when we went back on receive (s), for `reselect_s`
     rx_at: Option<f64>,
     /// the station held when our transmission began
@@ -385,6 +457,7 @@ impl<'a> Single<'a> {
             locks: 0,
             tx: false,
             rx_from: 0,
+            early: false,
             rx_at: None,
             partner: None,
             tx_at: 0.0,
@@ -741,6 +814,23 @@ impl<'a> Single<'a> {
                 }
             }
         }
+        // decoding at the pitch since the return to receive: the first station found moves the
+        // channel onto it if it is within 20 Hz (the decoder has been hearing it), else a lock
+        // chosen as from no lock (the same rule, the same wait)
+        if self.early && self.f.is_some() && t >= self.wait {
+            if let Some(g) = pick(self, &peaks) {
+                let f = self.f.unwrap();
+                self.early = false;
+                if (g - f).abs() <= self.cfg.early_keep_hz {
+                    self.seen = t;
+                    self.f = Some(g);
+                    self.steer.f = g;
+                } else {
+                    self.lock(g, false, cur);
+                }
+                return;
+            }
+        }
         // started at the pitch after a dial move (step): the first detection puts the channel
         // on the station actually there (the dial lands within some 30 Hz), decoder running on
         if self.f.is_some() && self.settled {
@@ -834,6 +924,8 @@ impl<'a> Single<'a> {
     /// Lock onto f (Hz), from now on (pinned: it stays until replaced); catches up on the
     /// last 3 s except the `cur` newest samples.
     fn lock(&mut self, f: f64, pinned: bool, cur: usize) {
+        // a lock out of the early start at the pitch is still the first after our TX
+        let was_early = core::mem::take(&mut self.early);
         self.asked_next = false;
         self.on_partner = false;
         self.settled = false;
@@ -851,10 +943,17 @@ impl<'a> Single<'a> {
         self.steer = Steer::new(f, self.cfg.bw / 2.0);
         // after our own transmission: a chunk of silence (the muted receiver) leads in, in
         // place of the noise lead below
-        let quiet_lead = core::mem::take(&mut self.after_tx) && self.dec.noise_ready() && self.cfg.lead;
-        if quiet_lead {
+        // (without `lead` the noise estimate is still kept after our TX: only the lead goes)
+        // the lead goes in once, at the return to receive: not again when the early start at
+        // the pitch hands over to a station farther off (its catch-up is lag enough)
+        let from_tx = core::mem::take(&mut self.after_tx);
+        let after_tx = (from_tx || was_early) && self.dec.noise_ready();
+        let quiet_lead = after_tx && (from_tx || self.cfg.lead_relock) && self.cfg.lead;
+        if after_tx {
             self.dec.fresh();
-            self.dec.quiet_lead(1);
+            if quiet_lead {
+                self.dec.quiet_lead(1);
+            }
         } else {
             self.dec.restart();
         }
@@ -874,7 +973,7 @@ impl<'a> Single<'a> {
             self.steer.process(b, &mut y);
         }
         crate::prof::add(crate::prof::Part::Steer, t0);
-        if !quiet_lead && self.cfg.lead {
+        if !after_tx && self.cfg.lead {
             for b in noise_lead(&y, self.steer.f, self.cfg.bw).chunks(320) {
                 self.dec.push(b);
             }
@@ -924,17 +1023,26 @@ impl<'a> Single<'a> {
             if let (true, Some(f)) = (self.cfg.keep_partner, self.partner.take()) {
                 self.lock(f, false, 0);
                 self.on_partner = true;
+            } else if let (true, Some(p)) = (self.cfg.rx_at_pitch, self.cfg.pitch) {
+                self.lock(p, false, 0);
+                self.early = true;
             }
         }
     }
 
     /// The stations that called in the last stretch of receive besides the one decoded, read
     /// afterwards from the audio kept (`ROUND_MAX`): up to `max` of them, strongest first, as
-    /// (Hz, power, text). For the start of our own transmission, when the decoder rests and the
+    /// (Hz, power, text, the whole calls in it at `min_prob`: `SIDE_MIN_PROB` on the device). For the start of our own transmission, when the decoder rests and the
     /// CPU is free: the operator answered one of the callers by ear, and the screen can show the
     /// others' calls too (whom they answered is theirs to know, not ours to guess).
-    pub fn side_decode(&self, max: usize) -> Vec<(f64, f64, Vec<u8>)> {
-        self.side_jobs(max).iter().map(|j| (j.f, j.power, self.side_run(j))).collect()
+    pub fn side_decode(&self, max: usize, min_prob: f32) -> Vec<(f64, f64, Vec<u8>, Vec<String>)> {
+        self.side_jobs(max)
+            .iter()
+            .map(|j| {
+                let r = self.side_run(j);
+                (j.f, j.power, r.text.clone(), r.calls(min_prob))
+            })
+            .collect()
     }
 
     /// `side_decode` in steps, for a device that reads one station at a time in the gaps:
@@ -955,18 +1063,25 @@ impl<'a> Single<'a> {
             .map(|&(f, power, _, first, last)| {
                 // only while it was heard: from 2 s before its first detection (a detection
                 // looks back 1.5 s) to 1 s after its last
-                let i0 = (((first - 2.0 - t_round) * FS as f64).max(0.0) as usize).min(self.round.len());
-                let i1 = (((last + 1.0 - t_round) * FS as f64).max(0.0) as usize).clamp(i0, self.round.len());
-                SideJob { f, power, audio: self.round[i0..i1].to_vec() }
+                // (from 3 s before: a weak station is found a while after it begins)
+                let a0 = (first - 3.0 - t_round) * FS as f64;
+                let a1 = (last + 1.0 - t_round) * FS as f64;
+                let i0 = (a0.max(0.0) as usize).min(self.round.len());
+                let i1 = (a1.max(0.0) as usize).clamp(i0, self.round.len());
+                // the kept audio starts at the return to receive (nobody keys before it) unless
+                // it was trimmed to ROUND_MAX
+                let cut_start = a0 < 0.0 && self.round.len() >= ROUND_MAX;
+                let cut_end = a1 > self.round.len() as f64;
+                SideJob { f, power, audio: self.round[i0..i1].to_vec(), cut_start, cut_end }
             })
             .collect()
     }
 
-    /// Read one `side_jobs` station with a decoder of its own: its text.
-    pub fn side_run(&self, job: &SideJob) -> Vec<u8> {
+    /// Read one `side_jobs` station with a decoder of its own, to the end.
+    pub fn side_run(&self, job: &SideJob) -> SideReader<'a> {
         let mut r = self.side_reader(job);
         while r.step() {}
-        r.text
+        r
     }
 
     /// `side_run` a step at a time (`SideReader::step`), for a device that must go back to the
@@ -981,7 +1096,16 @@ impl<'a> Single<'a> {
         feed.extend_from_slice(&y);
         // the flush: silence to let the last chunks (and the look-ahead) out
         feed.extend(core::iter::repeat(0.0).take(FS * 3 / 2));
-        SideReader { f: job.f, dec: Decoder::new(self.dec.model(), self.dec.reset_after_s), feed, at: 0, text: Vec::new() }
+        SideReader {
+            f: job.f,
+            dec: Decoder::new(self.dec.model(), self.dec.reset_after_s),
+            feed,
+            at: 0,
+            text: Vec::new(),
+            chars: Vec::new(),
+            cut_start: job.cut_start,
+            cut_end: job.cut_end,
+        }
     }
 
     /// Our transmission is on and the decoder rests (`tx_tail_s` after it began): the CPU is free.
@@ -1085,5 +1209,20 @@ impl<'a> Single<'a> {
         self.f = None;
         self.pinned = false;
         self.prev_peaks.clear();
+    }
+}
+
+#[cfg(test)]
+mod call_tests {
+    use super::is_call;
+
+    #[test]
+    fn callsign_shapes() {
+        for c in ["JA2IXY", "JA2I", "8J5VO", "K1A", "W1AW", "JH6ZK/P", "DL/JA1ABC", "3D2XX", "VK2/JA1ABC/P", "JA1ABC/7", "UA2JFH"] {
+            assert!(is_call(c), "{c}");
+        }
+        for c in ["599", "5NN", "TU", "DE", "AB", "73", "JA1ABCDE", "ABCD1", "1ABC", "JA1/", "/JA1A"] {
+            assert!(!is_call(c), "{c}");
+        }
     }
 }

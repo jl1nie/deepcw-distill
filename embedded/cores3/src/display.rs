@@ -70,7 +70,8 @@ const SIDE_Y: usize = TEXT_Y + TEXT_ROWS * 20 + 2;
 const TEXT_COLS: usize = W / 10;
 const FOOT_Y: usize = H - 12;
 
-/// Characters below this confidence are drawn faint.
+/// Characters below this confidence are drawn in amber, to stand out: a doubtful character is
+/// the one the operator should check by ear (a faint one could not be read at all).
 const FAINT_BELOW: f32 = 0.6;
 /// Wait for each SPI transfer in a busy loop (no queued DMA transactions).
 const SPI_POLLING: bool = true;
@@ -335,7 +336,7 @@ impl Screen {
     /// Draw the text area's cells that changed.
     fn cells(&mut self, want: &[(u8, bool)]) {
         let bright = MonoTextStyle::new(&FONT_10X20, Rgb565::WHITE);
-        let faint = MonoTextStyle::new(&FONT_10X20, Rgb565::new(12, 24, 12));
+        let faint = MonoTextStyle::new(&FONT_10X20, Rgb565::new(31, 36, 0));
         for (i, (&w, s)) in want.iter().zip(self.shown.iter_mut()).enumerate() {
             if w == *s {
                 continue;

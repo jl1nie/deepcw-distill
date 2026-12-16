@@ -141,7 +141,11 @@ over Wi-Fi, stored in NVS), never compiled in.
 ## 5. Screen
 
 - Top: a waterfall of the passband with the locked frequency.
-- Middle: the decoded text, large; characters below 60% confidence faint.
+- Middle: the decoded text, large; characters below 60% confidence in amber (they were faint
+  grey, which could not be read: a doubtful character is the one to check by ear).
+- Below the text, after a `+`: the other callers of the last stretch of receive, read while we
+  transmit. Only whole calls are listed (`SideReader::calls`): the shape of a callsign, no
+  amber character, and not cut by the ends of the audio kept.
 - Bottom: source, frequency and mode (CI-V), SNR, time per chunk, free memory.
 - Touch: a tap anywhere moves to the next station heard in the last 4 s, up in frequency
   (round to the lowest after the highest), and holds it. A strip right of the waterfall marks
@@ -353,5 +357,25 @@ over Wi-Fi, stored in NVS), never compiled in.
   With the dial moving, the decoder runs 1.1 model steps per chunk (restarts and replays),
   and the delay grew to 5–12 s over 20 minutes: too little margin yet. Without dial moves the
   delay stays at 0.2–1.6 s.
+- Stage 4, back on receive after our CQ (2026-12-16). The delay on the CoreS3 rose to
+  0.9–1.9 s for 3–5 s after 20 of our 25 transmissions in the CQ corpus's first 5 minutes,
+  about 2 s into receive, just as the caller sends the call. The lock came at the first
+  detection after receive, and the 2 s of audio since then, plus one chunk of silence (the
+  lead), were decoded in one burst: about 1.5 s of computing with a few percent of the CPU
+  free. Now (`Config::rx_at_pitch`) the decoder starts at the pitch the moment receive is
+  back, with the lead; the first station found within 20 Hz just moves the channel onto it,
+  one farther is locked onto with its catch-up but no second lead. On the CoreS3 over the
+  same 5 minutes: 7 delays over 0.8 s instead of 20, 1.5 s at most, 15 s in all instead of
+  60. On the host, the CQ corpus's CER went from 14.4% to 15.2% (+0.8, 95% interval
+  0.0–1.7: short low-SNR calls); the QSO corpus is unchanged (18.1%). Tried and dropped:
+  without the lead 3 transmissions of 315 were missed instead of 1; a second lead at the
+  relock gave 14.8% but twice the delay; keeping the noise estimate frozen until the station
+  is chosen, or moving the channel only within 5 or 10 Hz, did not help. Two mistakes made on
+  the way: a relock out of the early start had thrown the noise estimate away (the first
+  seconds of receive are mostly the caller's keying, so its 90% point is the signal), and
+  `--no-lead` had changed `fresh()` to `restart()` as well. The 4 s idle reset is now kept
+  only for a model whose stacked context is over 12 s (`Config::idle_reset_s`): st120la with
+  2 left chunks (7.4 s) needs none. `scripts/decode_parallel.py` decodes a corpus one scene
+  per process (2 minutes instead of 20; within 0.1 point of a whole-stream run).
 - Stage 4, first plan: the IC-705 client is tested on the host against a simulated radio, then against
   the IC-705.

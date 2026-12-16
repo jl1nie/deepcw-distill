@@ -494,20 +494,6 @@ const SIDE_FINISH: bool = true;
 /// How long a call stays in the list after it was last read, s.
 const SIDE_KEEP_S: u64 = 60;
 
-/// The words of a side text that look like calls: letters and digits (or a '/'), at least 4.
-fn calls_in(text: &str) -> Vec<String> {
-    text.split_whitespace()
-        .filter(|w| {
-            w.len() >= 4
-                && w.len() <= 12
-                && w.bytes().any(|c| c.is_ascii_digit())
-                && w.bytes().any(|c| c.is_ascii_uppercase())
-                && w.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'/')
-        })
-        .map(String::from)
-        .collect()
-}
-
 /// The decode task: lock, channel filter, model, at a lower priority than the screen task,
 /// which preempts it every 20 ms or so.
 fn decode_task(model: &Model, rx: Receiver<Msg>, shared: &Mutex<Shared>) {
@@ -516,7 +502,8 @@ fn decode_task(model: &Model, rx: Receiver<Msg>, shared: &Mutex<Shared>) {
         // the receiver's CW pitch: the demo clips put the wanted station at 700 Hz
         // on the air a station pauses while the other side of the contact sends: let go only
         // after 15 s without it (a held station never), and keep stations as candidates as long
-        let s = Single::new(Decoder::new(model, Some(4.0)), FrontConfig { pitch: Some(PITCH), release: 15.0, keep: 15.0, ..FrontConfig::default() });
+        log::info!("[model] stacked context {:.1} s: idle reset {:?}", model.cfg.stacked_context_s(), model.cfg.idle_reset_s());
+        let s = Single::new(Decoder::new(model, model.cfg.idle_reset_s()), FrontConfig { pitch: Some(PITCH), release: 15.0, keep: 15.0, rx_at_pitch: true, ..FrontConfig::default() });
         set_internal_limit(64 * 1024);
         s
     };
@@ -549,7 +536,7 @@ fn decode_task(model: &Model, rx: Receiver<Msg>, shared: &Mutex<Shared>) {
                         let text = String::from_utf8_lossy(&r.text).into_owned();
                         log::info!("[side] {:.0} Hz ({secs:.1} s): {text:?} after {} ms, {} ms reading, {between} blocks between", r.f, t0.elapsed().as_millis(), busy / 1000);
                         (busy, between) = (0, 0);
-                        for c in calls_in(&text) {
+                        for c in r.calls(distillcw_tiny::front::SIDE_MIN_PROB) {
                             side.retain(|x| x.0 != c);
                             side.insert(0, (c, Instant::now()));
                         }
@@ -950,11 +937,17 @@ struct View {
     /// how far the decoder is behind the audio, s; the most so far
     behind: f64,
     worst_behind: f64,
+    /// the block at which a lag over LAG_LOG_S was last logged
+    lag_logged: usize,
 }
+
+/// Log the lag (with the stream time, to line up with the scene's TX/RX times) while it is
+/// over this, every 0.5 s.
+const LAG_LOG_S: f64 = 0.8;
 
 impl View {
     fn new() -> Self {
-        Self { frames: Frames::new(), band_lo: 400.0, noise: 0.0, k: 0, blocks: 0, text: Vec::new(), shown: usize::MAX, side: Vec::new(), behind: 0.0, worst_behind: 0.0 }
+        Self { frames: Frames::new(), band_lo: 400.0, noise: 0.0, k: 0, blocks: 0, text: Vec::new(), shown: usize::MAX, side: Vec::new(), behind: 0.0, worst_behind: 0.0, lag_logged: 0 }
     }
 }
 
@@ -997,6 +990,10 @@ impl Ui<'_> {
         // audio handed to the decoder and not yet decoded (this block included)
         v.behind = (v.blocks + 1).saturating_sub(done) as f64 * 0.1;
         v.worst_behind = v.worst_behind.max(v.behind);
+        if v.behind > LAG_LOG_S && v.blocks >= v.lag_logged + 5 {
+            v.lag_logged = v.blocks;
+            log::info!("[lag] {:.1} s into the audio: behind {:.1} s", v.blocks as f64 * 0.1, v.behind);
+        }
         self.screen.waterfall(&cols, f, &cands, window);
         // a new pitch (the operator's taste) may need the waterfall lower: from the next block
         if let Some(lo) = window.map(|w| display::band_lo(w.0)).filter(|&lo| lo != v.band_lo) {

@@ -80,10 +80,12 @@ def _wpm(r: np.random.Generator) -> float:
 
 
 def _call_text(r: np.random.Generator, call: str) -> str:
+    # a caller sends the call once (POTA's CW guide; pileup etiquette), twice or after DE now
+    # and then
     u = r.random()
-    if u < 0.40:
+    if u < 0.07:
         return f"{call} {call}"
-    if u < 0.50:
+    if u < 0.15:
         return f"DE {call}"
     return call
 

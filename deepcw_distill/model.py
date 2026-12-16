@@ -92,6 +92,10 @@ PRESETS: dict[str, dict] = {
     # the fixed station's (a PC: the skimmer app): st128 with the look-ahead, about twice st120la
     "st128la": dict(d_model=128, num_layers=6, num_heads=4, frontend_channels=(24, 48, 64), conv_kernel=15,
                     causal=True, frontend_norm="batch", pos="rope", chunk=16, left_chunks=10, lookahead_chunks=1),
+    # the S3 model's layout (st120la, 2 past chunks: stacked context 7.4 s) at width 96: linear
+    # layers, most of the CoreS3's time, about 36% cheaper
+    "st96x4": dict(d_model=96, num_layers=4, num_heads=4, frontend_channels=(16, 32, 48), conv_kernel=15,
+                   causal=True, frontend_norm="batch", pos="rope", chunk=16, left_chunks=2, lookahead_chunks=1),
     # the attention-free ablation of st120la with left_chunks=2: same span per layer (48 frames back)
     "st120c": dict(d_model=120, num_layers=4, num_heads=4, frontend_channels=(16, 32, 48), conv_kernel=15,
                    causal=True, frontend_norm="batch", pos="rope", chunk=16, left_chunks=2, lookahead_chunks=1,

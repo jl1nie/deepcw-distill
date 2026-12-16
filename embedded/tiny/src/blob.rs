@@ -26,6 +26,21 @@ pub struct Config {
     pub mixer_kernel: usize,
 }
 
+impl Config {
+    /// How far back (s) an output can depend on: every layer adds its attention's past
+    /// (own chunk + left chunks; the conv mixer's kernel instead) and its depthwise conv.
+    /// Longer than the 12 s training clips, the model needs the idle reset (training.md, 3).
+    pub fn stacked_context_s(&self) -> f64 {
+        let mix = if self.mixer_kernel > 0 { self.mixer_kernel - 1 } else { (self.left_chunks + 1) * self.chunk };
+        (self.num_layers * (mix + self.conv_kernel - 1)) as f64 * 0.03
+    }
+
+    /// The idle reset this model needs: 4 s if its stacked context outlives the training clips.
+    pub fn idle_reset_s(&self) -> Option<f64> {
+        (self.stacked_context_s() > 12.0).then_some(4.0)
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct Tensor<'a> {
     pub shape: [usize; 4],

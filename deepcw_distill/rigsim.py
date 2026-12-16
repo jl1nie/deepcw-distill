@@ -229,7 +229,9 @@ def s3_over_text(r: np.random.Generator, me: str, other: str, first: bool) -> st
     rst = str(r.choice(RST))
     name = synth.random_word(r)
     if first or u < 0.12:                      # a chaser opens with their call
-        return f"{me} {me}" if r.random() < 0.6 else f"DE {me} {me} K"
+        # mostly the call once (POTA's CW guide); a ragchewer's DE ... K now and then
+        u = r.random()
+        return me if u < 0.8 else f"DE {me}" if u < 0.9 else f"{me} {me}" if u < 0.97 else f"DE {me} {me} K"
     if u < 0.25:
         return f"R R UR {rst} {rst} TU BK"
     if u < 0.37:
@@ -630,10 +632,11 @@ def make_cq_scene(r: np.random.Generator, cond: dict, dur: float = 120.0, pitch:
             fist = draw_fist(r, kind, float(r.uniform(*WPM[kind])) + (4 if kind == "keyer" else 0))
             u = r.random()
             if wide:
-                text = (call if u < 0.4 else f"{call} {call}" if u < 0.75 else f"{call} {call} {call}" if u < 0.85
-                        else f"DE {call}" if u < 0.95 else f"DE {call} {call}")
+                text = (call if u < 0.78 else f"{call} {call}" if u < 0.88 else f"{call} {call} {call}" if u < 0.9
+                        else f"DE {call}" if u < 0.98 else f"DE {call} {call}")
             else:
-                text = call if u < 0.55 else f"{call} {call}" if u < 0.9 else f"DE {call}"
+                # the call once, as POTA's CW guide and pileup etiquette have it; twice now and then
+                text = call if u < 0.82 else f"{call} {call}" if u < 0.9 else f"DE {call}"
             t0 = first + (0.0 if i == 0 else float(r.uniform(0.0, 2.5 if wide else 1.2)))
             n_st += 1
             plan.append((t0, text.split(), fist, pitch + offs[i], snrs[i], i == best, n_st))
