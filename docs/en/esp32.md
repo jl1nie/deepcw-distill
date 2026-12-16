@@ -411,5 +411,20 @@ over Wi-Fi, stored in NVS), never compiled in.
   is taken; staying on the partner (`keep_partner`) made both corpora worse. Both settings are
   on in the CoreS3 now. Training st96x4 50k steps more on the scenes where callers send once
   (`models/s3/finetune.sh`) gave nothing (CQ +0.4, QSO +0.4, both within the intervals).
+- Stage 4, staying on the QSO partner (2026-12-16, st96x4, host only; not on the CoreS3 yet).
+  On the QSO corpus the lock left the partner in the middle of its transmission 25 times in
+  386, and was not on it 0.5 s into the transmission 161 times: every return to receive chose
+  the station again, as after a CQ, and a fade let a nearby station win. A channel fixed at
+  the pitch (`--fixed`, no AFC, no choice) is no answer: CQ callers spread over ±100 Hz (the
+  POTA CW guide asks hunters to call 20-100 Hz off), so fixed at 50, 100 and 200 Hz wide the
+  CQ corpus reads 43.6%, 32.4% and 17.4% against 14.2%; 200 Hz holds several stations and the
+  model then reads any of them (QSO with two nearby stations 43.2% against 33.9%).
+  `partner_hold_s` (`--partner --partner-hold 1.5`) keeps the station text was read from before
+  our transmission, waits for it that long, and once it is found never leaves it during the
+  stretch. QSO corpus 15.6% against 19.2% (−3.6, interval −7.6 to −0.1; with two stations near
+  the partner 16.5% against 33.9%), but the CQ corpus 17.0% against 14.2% (+2.8, interval +1.1
+  to +4.7): after our CQ the last partner is waited for, and a new caller within 20 Hz of it
+  is taken for it. Next: tell CQ from QSO (the length of our transmission, or a key on the
+  screen), or let a caller found elsewhere in the first second win over a partner not yet seen.
 - Stage 4, first plan: the IC-705 client is tested on the host against a simulated radio, then against
   the IC-705.

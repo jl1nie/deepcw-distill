@@ -161,6 +161,12 @@ pub struct Config {
     /// back on receive, decode at once on the station held before our transmission (in a QSO
     /// the other station stays put); `reselect_s` still moves to a caller found elsewhere
     pub keep_partner: bool,
+    /// with `keep_partner`: the station kept is left only if it has not been found once in
+    /// this long (s) back on receive (it answers some 0.3-1.5 s after we stop); once found it
+    /// is never left for another during the stretch (a fade is no reason to jump to an
+    /// interferer). 0: left at the first detection without it. Only a station some text was
+    /// read from before our transmission is kept.
+    pub partner_hold_s: f64,
     /// choose the strongest station within `pitch_hz` of the pitch (the one most likely to be
     /// copied; callers answer a CQ within some 100 Hz), not the one nearest the pitch. The
     /// snap after a dial move still takes the nearest (the operator tuned to it).
@@ -184,6 +190,9 @@ pub struct Config {
     pub early_keep_hz: f64,
     /// the lead again when the early start hands over to a station farther off
     pub lead_relock: bool,
+    /// decode at the pitch only: the channel never moves (no AFC), no station is chosen or
+    /// switched to; after our TX it starts afresh there (with `lead`)
+    pub fixed: bool,
     /// `strongest` compares the power each station has shown since we went back on receive
     /// (summed over the detections), not one detection's: a single look catches one station
     /// in a dah and another between characters
@@ -205,7 +214,7 @@ pub struct Config {
 
 impl Default for Config {
     fn default() -> Self {
-        Self { bw: 50.0, lo: 400.0, hi: 1200.0, thresh_db: 6.0, release: 5.0, afc: 0.3, pitch: None, pitch_hz: 100.0, keep: 4.0, nudge: 50.0, strong_db: 0.0, strong_cq: true, window_only: true, tx_tail_s: 1.5, hurry_s: 1.5, shed_s: 4.0, reselect_s: 3.0, keep_partner: false, strongest: false, decide_after_s: 0.0, switch_db: 1.0, accumulate: false, lead: true, rx_at_pitch: false, early_keep_hz: 20.0, lead_relock: false }
+        Self { bw: 50.0, lo: 400.0, hi: 1200.0, thresh_db: 6.0, release: 5.0, afc: 0.3, pitch: None, pitch_hz: 100.0, keep: 4.0, nudge: 50.0, strong_db: 0.0, strong_cq: true, window_only: true, tx_tail_s: 1.5, hurry_s: 1.5, shed_s: 4.0, reselect_s: 3.0, keep_partner: false, partner_hold_s: 0.0, strongest: false, decide_after_s: 0.0, switch_db: 1.0, accumulate: false, lead: true, rx_at_pitch: false, early_keep_hz: 20.0, lead_relock: false, fixed: false }
     }
 }
 
@@ -425,6 +434,10 @@ pub struct Single<'a> {
     pub shed_blocks: usize,
     /// the lock is that remembered station, not yet seen to be gone
     on_partner: bool,
+    /// the kept station has been found since back on receive
+    partner_seen: bool,
+    /// characters read since the last lock
+    chars: usize,
     /// power seen per station since back on receive: (Hz, summed power)
     acc: Vec<(f64, f64)>,
     /// the operator asked for the next station (`next`): it may lie outside the window
@@ -501,6 +514,8 @@ impl<'a> Single<'a> {
             replay: 0,
             shed_blocks: 0,
             on_partner: false,
+            partner_seen: false,
+            chars: 0,
             acc: Vec::new(),
             asked_next: false,
             last_peaks: Vec::new(),
@@ -561,6 +576,9 @@ impl<'a> Single<'a> {
             self.segment();
         }
         let t = self.t();
+        if let (true, None, false, Some(p)) = (self.cfg.fixed, self.f, self.tx, self.cfg.pitch) {
+            self.lock(p, false, 0);
+        }
         if let (Some(ts), Some(p)) = (self.settle_at, self.cfg.pitch) {
             if t >= ts {
                 self.settle_at = None;
@@ -737,6 +755,7 @@ impl<'a> Single<'a> {
             }
         }
         self.last_char = Some(t);
+        self.chars += 1;
         self.last_out = ch;
         self.out.push((ch, prob));
     }
@@ -773,6 +792,12 @@ impl<'a> Single<'a> {
         }
         let keep = self.cfg.keep;
         self.cands.retain(|c| t - c.1 <= keep);
+        if self.cfg.fixed {
+            if self.f.is_some() {
+                self.seen = t;
+            }
+            return;
+        }
         if self.cfg.accumulate {
             for &(fk, pk) in &peaks {
                 match self.acc.iter_mut().find(|c| (c.0 - fk).abs() <= 10.0) {
@@ -828,7 +853,16 @@ impl<'a> Single<'a> {
             }
         }
         if let (Some(f), false, Some(r)) = (self.f, self.pinned, self.rx_at) {
-            if t - r <= self.cfg.reselect_s && self.on_partner {
+            if self.on_partner && self.cfg.partner_hold_s > 0.0 {
+                if peaks.iter().any(|p| (p.0 - f).abs() <= 20.0) {
+                    self.partner_seen = true;
+                } else if !self.partner_seen && t - r >= self.cfg.partner_hold_s {
+                    if let Some(g) = pick(self, &peaks).or_else(|| self.anywhere(&peaks)).filter(|g| (g - f).abs() > 20.0) {
+                        self.lock(g, false, cur);
+                        return;
+                    }
+                }
+            } else if t - r <= self.cfg.reselect_s && self.on_partner {
                 // the station of our QSO: it stays while it is there; gone (we called CQ and
                 // someone answered elsewhere, perhaps off our frequency), choose as from no lock
                 if peaks.iter().any(|p| (p.0 - f).abs() <= 20.0) {
@@ -964,6 +998,8 @@ impl<'a> Single<'a> {
         let was_early = core::mem::take(&mut self.early);
         self.asked_next = false;
         self.on_partner = false;
+        self.partner_seen = false;
+        self.chars = 0;
         self.settled = false;
         self.dial_off = 0.0;
         self.f = Some(f);
@@ -1036,7 +1072,7 @@ impl<'a> Single<'a> {
         self.tx = on;
         self.dec.hold_noise = on;
         if on {
-            self.partner = self.f;
+            self.partner = self.f.filter(|_| self.cfg.partner_hold_s <= 0.0 || self.chars > 0);
             self.tx_at = self.t();
         }
         if !on {
@@ -1059,7 +1095,7 @@ impl<'a> Single<'a> {
             if let (true, Some(f)) = (self.cfg.keep_partner, self.partner.take()) {
                 self.lock(f, false, 0);
                 self.on_partner = true;
-            } else if let (true, Some(p)) = (self.cfg.rx_at_pitch, self.cfg.pitch) {
+            } else if let (true, Some(p)) = (self.cfg.rx_at_pitch || self.cfg.fixed, self.cfg.pitch) {
                 self.lock(p, false, 0);
                 self.early = true;
             }

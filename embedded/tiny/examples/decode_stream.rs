@@ -142,6 +142,9 @@ fn main() {
                                           rx_at_pitch: a.iter().any(|x| x == "--rx-pitch"),
                                           early_keep_hz: opt("--early-keep").map(|s| s.parse().expect("--early-keep")).unwrap_or(20.0),
                                           lead_relock: a.iter().any(|x| x == "--lead-relock"),
+                                          fixed: a.iter().any(|x| x == "--fixed"),
+                                          partner_hold_s: opt("--partner-hold").map(|s| s.parse().expect("--partner-hold")).unwrap_or(0.0),
+                                          bw: opt("--bw").map(|s| s.parse().expect("--bw")).unwrap_or(50.0),
                                           switch_db: opt("--switch").map(|s| s.parse().expect("--switch")).unwrap_or(Config::default().switch_db),
                                           ..Config::default() });
     s.set_pitch(pitch); // a pitch away from 700 Hz widens the band searched, as on the device
