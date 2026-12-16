@@ -9,6 +9,7 @@ Unlabeled real audio (--real-dir) contributes only the KL term.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import copy
 import json
 import math
@@ -118,6 +119,12 @@ def parse_args():
     ap.add_argument("--fused-adam", action="store_true", help="AdamW's fused CUDA kernel (fewer launches)")
     ap.add_argument("--teacher-amp", action="store_true", help="run the teacher under autocast too (default fp32)")
     ap.add_argument("--compile", action="store_true")
+    ap.add_argument("--time-parts", type=int, default=0, metavar="N",
+                    help="after 60 warm-up steps, time N steps by part without the profiler: the CPU's "
+                         "time in each part and the GPU's (CUDA events, no waits added); print and stop")
+    ap.add_argument("--profile", type=int, default=0, metavar="N",
+                    help="after 50 warm-up steps, profile N steps (GPU and CPU time by part of the step), "
+                         "write <out>/profile.txt and a trace, and stop")
     ap.add_argument("--ema", type=float, default=0.999)
     ap.add_argument("--eval-every", type=int, default=2000)
     ap.add_argument("--eval-clips", type=int, default=64)
@@ -144,6 +151,40 @@ def parse_args():
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     return ap.parse_args()
+
+
+class PartTimer:
+    """CPU time (perf_counter) and GPU time (CUDA events, which add no waits) of each part of a
+    training step, averaged over the steps it is told to keep."""
+
+    def __init__(self):
+        self.rec, self.keep = [], False
+
+    @contextlib.contextmanager
+    def part(self, name):
+        if not self.keep:
+            yield
+            return
+        e0, e1 = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+        t0 = time.perf_counter(); e0.record()
+        yield
+        e1.record(); t1 = time.perf_counter()
+        self.rec.append((name, t0, t1, e0, e1))
+
+    def report(self, steps: int) -> str:
+        torch.cuda.synchronize()
+        cpu, gpu, n = {}, {}, {}
+        for name, t0, t1, e0, e1 in self.rec:
+            cpu[name] = cpu.get(name, 0.0) + (t1 - t0) * 1e3
+            gpu[name] = gpu.get(name, 0.0) + e0.elapsed_time(e1)
+            n[name] = n.get(name, 0) + 1
+        starts = [t0 for name, t0, *_ in self.rec if name == "step"]
+        wall = (starts[-1] - starts[0]) * 1e3 / (len(starts) - 1)
+        lines = [f"wall {wall:.1f} ms/step ({1e3 / wall:.2f} it/s) over {len(starts)} steps; "
+                 f"per step: CPU ms in the part (includes its waits) | GPU ms from the part's start to end on the stream"]
+        for name in cpu:
+            lines.append(f"  {name:20s} cpu {cpu[name] / n[name]:7.2f}   gpu {gpu[name] / n[name]:7.2f}   ({n[name] / len(starts):.2f} a step)")
+        return "\n".join(lines)
 
 
 def kd_loss(s_logp: torch.Tensor, t_logp: torch.Tensor, tau: float, blank_weight: float, mask: torch.Tensor | None = None):
@@ -407,25 +448,46 @@ def main():
     t0 = time.time()
     nonfinite = 0
     student.train()
+    prof, sec = None, (lambda name: contextlib.nullcontext())
+    timer = None
+    if a.time_parts:
+        timer = PartTimer()
+        sec = timer.part
+        timer_start, timer_end = step + 60, step + 60 + a.time_parts
+    if a.profile:
+        from torch.profiler import ProfilerActivity, profile as _profile, record_function, schedule
+        prof = _profile(activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA],
+                        schedule=schedule(wait=50, warmup=5, active=a.profile, repeat=1))
+        prof.start()
+        sec = record_function
+        prof_end = step + 55 + a.profile
     for batch in loader:
-        if step >= a.steps:
+        if step >= a.steps or (prof is not None and step >= prof_end):
             break
+        if timer is not None:
+            timer.keep = timer_start <= step <= timer_end      # one more "step" start for the wall time
+            if step > timer_end:
+                print(timer.report(a.time_parts))
+                return
+        _step_ctx = sec("step"); _step_ctx.__enter__()
         if a.compile_mode == "reduce-overhead":
             torch.compiler.cudagraph_mark_step_begin()     # last step's graph outputs may be reused
+        _s = sec("features"); _s.__enter__()
         audio = batch["audio"].to(device, non_blocking=True)
         x_ref = feat(audio, a.peak_floor)            # the teacher always gets the reference features
         x = feat_train(audio, a.peak_floor, a.norm_causal, a.norm_jitter_p, a.norm_jitter) \
             if a.norm_jitter_p or a.norm_causal else x_ref
+        _s.__exit__(None, None, None)
         is_long = bool(batch.get("long", False))   # long recordings: beyond the teacher's 12 s window, CTC only
         if not is_long:
-            with torch.no_grad(), torch.autocast(device.type, dtype=amp_dtype,
+            with sec("teacher"), torch.no_grad(), torch.autocast(device.type, dtype=amp_dtype,
                                                  enabled=a.teacher_amp and amp_dtype is not None):
                 x_t = feat(batch["teacher_audio"].to(device, non_blocking=True), a.peak_floor) \
                     if "teacher_audio" in batch else x_ref
                 t_lp = t_fwd(x_t).float()
                 if a.compile_mode == "reduce-overhead":
                     t_lp = t_lp.clone()        # a CUDA graph's output: the student's graph may reuse it
-        with torch.autocast(device.type, dtype=amp_dtype, enabled=amp_dtype is not None):
+        with sec("student_fwd"), torch.autocast(device.type, dtype=amp_dtype, enabled=amp_dtype is not None):
             s_lp = fwd(x).float()
         snr = batch["snr"].to(device, non_blocking=True)
         # NaN SNR (real audio) compares False, so real clips always keep the KL term.
@@ -443,7 +505,9 @@ def main():
         if is_long:
             kd = torch.zeros((), device=device)
         else:
-            kd = kd_fn(s_lp, t_lp, kd_mask)
+            with sec("kd_loss"):
+                kd = kd_fn(s_lp, t_lp, kd_mask)
+        _s = sec("ctc_loss_and_gate"); _s.__enter__()
         ctc = torch.zeros((), device=device)
         gated = 0
         if a.alpha > 0 and bool(batch["labeled"].any()):     # the CPU copy: no wait for the GPU
@@ -467,9 +531,12 @@ def main():
             else:
                 ctc = per.mean()
         loss = ctc if is_long else a.alpha * ctc + (1 - a.alpha) * kd
+        _s.__exit__(None, None, None)
 
         opt.zero_grad(set_to_none=True)
-        scaler.scale(loss).backward()
+        with sec("backward"):
+            scaler.scale(loss).backward()
+        _s = sec("optimizer_ema"); _s.__enter__()
         scaler.unscale_(opt)
         gn = torch.nn.utils.clip_grad_norm_(student.parameters(), 5.0)
         if branchless:
@@ -493,6 +560,7 @@ def main():
             # BatchNorm statistics that this forward pass already updated
             nonfinite += 1
             opt.zero_grad(set_to_none=True)
+            scaler.update()     # fp16: lowers the scale (and clears unscale_'s record); no-op otherwise
             sched.step()
             with torch.no_grad():
                 for be, bs in zip(ema.buffers(), student.buffers()):
@@ -510,7 +578,26 @@ def main():
                     torch._foreach_lerp_(ema_bf, stu_bf, 1 - a.ema)
                 for be, bs in ema_bi:
                     be.copy_(bs)
+        _s.__exit__(None, None, None)
+        _step_ctx.__exit__(None, None, None)
         step += 1
+        if prof is not None:
+            prof.step()
+            if step == prof_end:
+                torch.cuda.synchronize() if device.type == "cuda" else None
+                prof.stop()
+                out.mkdir(parents=True, exist_ok=True)
+                ka = prof.key_averages()
+                txt = ka.table(sort_by="self_device_time_total", row_limit=40)
+                parts = [e for e in ka if e.key in ("step", "features", "teacher", "student_fwd", "kd_loss",
+                                                    "ctc_loss_and_gate", "backward", "optimizer_ema")]
+                summ = "\n".join(f"{e.key:20s} cpu {e.cpu_time_total / 1e3 / a.profile:8.2f} ms/step   "
+                                  f"device {e.device_time_total / 1e3 / a.profile:8.2f} ms/step" for e in parts)
+                (out / "profile.txt").write_text(summ + "\n\n" + txt)
+                prof.export_chrome_trace(str(out / "trace.json"))
+                print(summ)
+                print(txt)
+                return
 
         if step % 100 == 0:
             if branchless:

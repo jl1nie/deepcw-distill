@@ -177,6 +177,7 @@ the whole clip.
 | `--scene-mix` | `skimmer` | Which operating scenes `--pileup-frac` draws: `skimmer` (dense pileups) or `s3` (the CoreS3's, section 5) |
 | `--channel-bw LO HI` | 40 100 | Width range of the channel view, Hz, for `--channel-synth` and the scenes (the CoreS3 uses 50; its run used 40 70) |
 | `--ema` | 0.999 | EMA of the weights (what is evaluated and exported) |
+| `--time-parts N`, `--profile N` | off | Time N steps by part of the step (CPU time and GPU time from CUDA events) / profile N steps with `torch.profiler` (`<out>/profile.txt`, `trace.json`); each prints and stops. Used for the ROCm plan, [rocm_speed_plan.md](rocm_speed_plan.md) |
 | `--workers` | 8 | Data-generation processes; raise it if it/s is CPU-bound |
 | `--seed` | 0 | |
 
@@ -285,6 +286,10 @@ The GUI embeds the model at build time. `.venv-gui` is a small torch-free enviro
   more workers gave nothing. Losses are the same to 4 digits at step 600, and 5,000 steps
   from scratch had no non-finite step. Use
   `--workers 8 --teacher-amp --compile --compile-teacher --fused-adam --compile-mode reduce-overhead`.
+- **Speed on ROCm** (RX 7900 XTX, st96x4, 2026-12-17): 14.3 it/s with
+  `--teacher-amp --compile --compile-teacher --fused-adam`; `reduce-overhead` (HIP graphs) is
+  slower there (10.7). The step is bound by MIOpen's small convolutions; the plan to
+  speed them up is in [rocm_speed_plan.md](rocm_speed_plan.md).
 - **Farnsworth spacing** blurs character and word gaps. A 20% share up to 2.5× made the
   model run words together; 5% up to 1.8× is used now.
 - **The teacher does not hear overlaps the student hears.** In pileup scenes the teacher
