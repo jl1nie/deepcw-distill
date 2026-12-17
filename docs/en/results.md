@@ -95,3 +95,15 @@ Every model is about the same on both, so they set the next work.
   costs 13.3% at −8 dB on average (19.7% at −10, 28.3% at −12): good and moderate fading are
   within 1-5 points of that, poor fading 11 points above it, flutter far above. Single-station
   training clips have slow QSB only; Watterson fading is in the pileup scenes alone.
+- **Fading in the long clips (2026-12-17).** H0 and S1 fine-tuned 4k steps more with
+  `--long-fading 0.5` (`runs/train_fad.sh`, seeds 47 and 48; final EMA): call them H0f and S1f.
+  Paired scenes at −8 dB (H0 → H0f, S1 → S1f): poor fading 24.1 → 18.0% and 23.1 → 16.1%,
+  moderate 16.4 → 14.1% and 15.0 → 13.0%, QRN 11.4 → 8.0% and 9.8 → 6.7%; good and deep QSB
+  unchanged, no fading 0.6 → 0.8% and 0.7 → 0.8%. Corpora (paired): QSO −0.8 (−1.5 to −0.2) and
+  −0.7 (−1.2 to −0.1), below −5 dB −1.7 and −1.0; CQ −0.8 (−1.5 to −0.1) and −0.4 (−1.0 to +0.1);
+  start of an over 0 and 0; carriers an hour 0 and 0; demo (H0f) 184.8 QSO/h against 178.2
+  (paired +6.6, −2.4 to +16.8), 0 busted; streaming check 2.5e-5. Strong signals: on the first
+  corpus H0f 2 → 1 errors, S1f 3 → 7 (`R R` read as one `R` three times, +0.1, 0.0 to +0.2); on
+  a second one (`data/wifi_strong2`, seed 1012, 60 scenes) S1f 19 → 22 (within the interval)
+  and H0f 14 → 20 (+0.1, 0.0 to +0.2), all of H0f's in one 45 wpm station (`EA8TK` read as
+  `EA8TQ` three times, which S1 and S1f also miss twice). Neither repeats on the other corpus.

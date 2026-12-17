@@ -143,6 +143,7 @@ preparation; for now [docs/ja/notes.md](../ja/notes.md) and `docs/training_plan.
 | The CoreS3's scenes | `--scene-mix s3` (with `--pileup-frac`) | Instead of the skimmer's mix (`pileup.SCENES`: 40% dense pileups of 3–10 callers), the scenes of a SOTA/POTA activation (`pileup.SCENES_S3`). 60% are callers after our CQ: 1–3 stations (50/30/20%), 70% within 30 Hz of our pitch and all within 100 Hz, calling 0.3–1.5 s into the clip. The strongest is the wanted one (we answer it); a caller in the same channel is at least 6 dB down, and 0–2 more stations call 150–600 Hz away. 28% are QSOs, 12% have nobody in the channel. In every scene a caller sends the call once (85%; 7% twice, 8% `DE` and the call), as POTA's CW guide and pileup etiquette have it: until 2026-12-16 it was twice in 40% |
 | Long clips | `--long-frac P --long-dur S` | Clips of S seconds with stretches of noise between transmissions |
 | Carriers in them | `--long-carrier P` | Chance that a stretch of noise of 3 s or more holds an unkeyed carrier, labelled as nothing (0.5 for H0 and S1) |
+| Fading in them | `--long-fading P` | Chance that a transmission comes through Watterson fading (CCIR good, moderate or poor); long clips are CTC only, so the teacher (worse on fading) teaches nothing there (0.5 tried) |
 | Real recordings | `--real-dir DIR --real-frac P` | Unlabelled `.wav` files: KL only |
 
 The spectrogram normalisation is perturbed for the student only (`--norm-causal`,

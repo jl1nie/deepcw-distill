@@ -101,6 +101,9 @@ def parse_args():
     ap.add_argument("--long-carrier", type=float, default=0.0,
                     help="chance that a stretch of noise (3 s or more) in a long clip holds an unkeyed carrier, "
                          "labelled as nothing (synth.make_long_clip carrier_p; 0.5 tried)")
+    ap.add_argument("--long-fading", type=float, default=0.0,
+                    help="chance that a transmission in a long clip comes through Watterson fading (CCIR good, "
+                         "moderate or poor; synth.make_long_clip fading_p)")
     ap.add_argument("--channel-bp", type=float, default=0.8,
                     help="share of pileup clips seen as a skimmer channel (40-100 Hz, station at 800 Hz); "
                          "the rest through a ~500 Hz rig filter")
@@ -393,7 +396,7 @@ def main():
     durations = [float(x) for x in a.durations.split(",")]
     loader = DataLoader(CWBatches(a.batch, durations, seed=a.seed + step, real_dir=a.real_dir, real_frac=a.real_frac,
                                   pileup_frac=a.pileup_frac, channel_bp=a.channel_bp, channel_synth=a.channel_synth,
-                                  channel_err=a.channel_err, long_frac=a.long_frac, long_dur=a.long_dur, long_carrier=a.long_carrier,
+                                  channel_err=a.channel_err, long_frac=a.long_frac, long_dur=a.long_dur, long_carrier=a.long_carrier, long_fading=a.long_fading,
                                   zerobeat_frac=a.zerobeat_frac, scene_mix=a.scene_mix,
                                   channel_bw=tuple(a.channel_bw)),
                         batch_size=None, num_workers=a.workers, pin_memory=device.type == "cuda",

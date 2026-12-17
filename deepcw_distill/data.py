@@ -63,7 +63,7 @@ class CWBatches(IterableDataset):
     def __init__(self, batch_size: int, durations: list[float], seed: int = 0,
                  real_dir: str | None = None, real_frac: float = 0.0, empty_prob: float = 0.03,
                  pileup_frac: float = 0.0, channel_bp: float = 0.8, channel_err: float = 22.0,
-                 channel_synth: float = 0.0, long_frac: float = 0.0, long_dur: float = 36.0, long_carrier: float = 0.0,
+                 channel_synth: float = 0.0, long_frac: float = 0.0, long_dur: float = 36.0, long_carrier: float = 0.0, long_fading: float = 0.0,
                  zerobeat_frac: float = 0.0, scene_mix: str = "skimmer",
                  channel_bw: tuple[float, float] = (40.0, 100.0)):
         self.batch_size = batch_size
@@ -84,6 +84,7 @@ class CWBatches(IterableDataset):
         self.long_frac = long_frac
         self.long_dur = long_dur
         self.long_carrier = long_carrier   # synth.make_long_clip's carrier_p
+        self.long_fading = long_fading     # synth.make_long_clip's fading_p
         self.scene_mix = pileup.SCENE_MIXES[scene_mix]   # which operating scenes (pileup.py)
         self.channel_bw = channel_bw                      # the channel view's width range, Hz
 
@@ -100,7 +101,7 @@ class CWBatches(IterableDataset):
             no_kd = []     # indices of clips the teacher can't be asked about (masked zero beat)
             for _ in range(self.batch_size):
                 if is_long:
-                    c = synth.make_long_clip(r, dur, self.long_carrier)
+                    c = synth.make_long_clip(r, dur, self.long_carrier, self.long_fading)
                     a = c.audio
                     if self.channel_synth and r.random() < self.channel_synth:
                         err = float(r.normal(0, 4) if r.random() < 0.5 else r.uniform(-self.channel_err, self.channel_err))

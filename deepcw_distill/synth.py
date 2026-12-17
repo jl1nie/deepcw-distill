@@ -308,7 +308,8 @@ def make_clip(
     return Clip(_normalise(audio), " ".join(words), snr_db, wpm, skip, f0=f0)
 
 
-def make_long_clip(r: np.random.Generator, duration: float = 36.0, carrier_p: float = 0.0) -> Clip:
+def make_long_clip(r: np.random.Generator, duration: float = 36.0, carrier_p: float = 0.0,
+                   fading_p: float = 0.0) -> Clip:
     """A long stretch of one receiver channel: short transmissions (1-6 words, each its own
     station, keying and level, all within +/-10 Hz of the channel pitch) separated by 1-15 s
     of noise, after a noise-only lead of up to 15 s.
@@ -321,7 +322,13 @@ def make_long_clip(r: np.random.Generator, duration: float = 36.0, carrier_p: fl
     (a tune-up, 1-20 s, -5 to +20 dB, half of them within 40 Hz of the channel pitch). It is
     labelled as nothing: no training data had a carrier, and every model read some as '0'
     (docs/en/model_family_plan.md, viewpoint 4). Drawn after the transmissions, so clips with
-    carrier_p 0 are as before."""
+    carrier_p 0 are as before.
+
+    `fading_p`: the chance that a transmission comes through Watterson fading (CCIR good,
+    moderate or poor, one each third; channel.draw_channel). With no fading H0 read 0.6% at
+    -8 dB, with it 14.6-24.1%, poor 11 points above what a Rayleigh fade costs
+    (docs/en/results.md); no single-station clip had it. Long clips are CTC only, so the
+    teacher's reading of a faded signal (worse than the student's) is never taught."""
     n = int(duration * FS)
     base = float(r.choice([r.uniform(-15, -6), r.uniform(-6, 10), r.uniform(10, 35), 99.0], p=[0.4, 0.35, 0.2, 0.05]))
     f0 = float(r.uniform(450, 1150))
@@ -347,7 +354,12 @@ def make_long_clip(r: np.random.Generator, duration: float = 36.0, carrier_p: fl
         snr = base if base >= 99 else base + float(r.uniform(-6, 6))
         amp = 1.0 if base >= 99 else float(np.sqrt(4 * 10 ** (snr / 10) * 2500.0 / (FS / 2)))
         f = f0 + float(r.uniform(-10, 10))
-        sig[lead: lead + len(env)] += amp * env * tone(len(env), f, 0.0, r)
+        seg = amp * env * tone(len(env), f, 0.0, r)
+        if fading_p and r.random() < fading_p:
+            from . import channel
+            cls = str(r.choice(["good", "moderate", "poor"]))
+            seg = channel.watterson(seg, r, *channel.draw_channel(r, cls)).astype(np.float32)
+        sig[lead: lead + len(env)] += seg
         words_all += words[: keep[-1] + 1]
         skip += [(t + s, t + e) for s, e in kp.spans if lead + e * FS <= lead + len(env)]
         wpm = kp.wpm
