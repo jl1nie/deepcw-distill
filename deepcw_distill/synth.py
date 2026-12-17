@@ -309,7 +309,7 @@ def make_clip(
 
 
 def make_long_clip(r: np.random.Generator, duration: float = 36.0, carrier_p: float = 0.0,
-                   fading_p: float = 0.0) -> Clip:
+                   fading_p: float = 0.0, flutter_p: float = 0.0, repeat_p: float = 0.0) -> Clip:
     """A long stretch of one receiver channel: short transmissions (1-6 words, each its own
     station, keying and level, all within +/-10 Hz of the channel pitch) separated by 1-15 s
     of noise, after a noise-only lead of up to 15 s.
@@ -328,7 +328,12 @@ def make_long_clip(r: np.random.Generator, duration: float = 36.0, carrier_p: fl
     moderate or poor, one each third; channel.draw_channel). With no fading H0 read 0.6% at
     -8 dB, with it 14.6-24.1%, poor 11 points above what a Rayleigh fade costs
     (docs/en/results.md); no single-station clip had it. Long clips are CTC only, so the
-    teacher's reading of a faded signal (worse than the student's) is never taught."""
+    teacher's reading of a faded signal (worse than the student's) is never taught.
+    `flutter_p`: of those, the share with auroral flutter (10 Hz Doppler spread) instead.
+
+    `repeat_p`: the chance that a word is sent twice (R R, 5NN 5NN, a call twice), as on the
+    air. With fading alone S1 (st96x4) began to read `R R` as one `R` on strong signals
+    (docs/en/results.md)."""
     n = int(duration * FS)
     base = float(r.choice([r.uniform(-15, -6), r.uniform(-6, 10), r.uniform(10, 35), 99.0], p=[0.4, 0.35, 0.2, 0.05]))
     f0 = float(r.uniform(450, 1150))
@@ -345,6 +350,14 @@ def make_long_clip(r: np.random.Generator, duration: float = 36.0, carrier_p: fl
         short_word_gaps(r, kp)
         kp.rise_ms = float(r.uniform(2, 8))
         words = [callsign(r) if r.random() < 0.5 else random_word(r) for _ in range(int(r.integers(1, 7)))]
+        if repeat_p:
+            # half the repeats are the short words operators double (no WORDS entry is R or E)
+            def twice(w: str) -> list[str]:
+                if r.random() >= 0.5:
+                    return [w, w]
+                v = str(r.choice(["R", "E", "TU", "5NN", "599", "R", "E"]))
+                return [w, v, v] if r.random() < 0.5 else [v, v, w]
+            words = [v for w in words for v in (twice(w) if r.random() < repeat_p else [w])]
         env, ends = keying_envelope(r, words, kp)
         lead = int(t * FS)
         keep = [i for i, e in enumerate(ends) if lead + e <= n - int(0.3 * FS)]
@@ -357,7 +370,7 @@ def make_long_clip(r: np.random.Generator, duration: float = 36.0, carrier_p: fl
         seg = amp * env * tone(len(env), f, 0.0, r)
         if fading_p and r.random() < fading_p:
             from . import channel
-            cls = str(r.choice(["good", "moderate", "poor"]))
+            cls = "flutter" if flutter_p and r.random() < flutter_p else str(r.choice(["good", "moderate", "poor"]))
             seg = channel.watterson(seg, r, *channel.draw_channel(r, cls)).astype(np.float32)
         sig[lead: lead + len(env)] += seg
         words_all += words[: keep[-1] + 1]

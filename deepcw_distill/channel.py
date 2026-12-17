@@ -16,7 +16,8 @@ import numpy as np
 
 from .synth import FS
 
-CCIR = {"awgn": (0.0, 0.0), "good": (0.1, 0.5), "moderate": (0.5, 1.0), "poor": (1.0, 2.0)}
+CCIR = {"awgn": (0.0, 0.0), "good": (0.1, 0.5), "moderate": (0.5, 1.0), "poor": (1.0, 2.0),
+        "flutter": (10.0, 0.5)}     # auroral flutter (CCIR), as rigsim.FADING
 
 
 def draw_channel(r: np.random.Generator, cls: str) -> tuple[float, float]:
@@ -42,9 +43,10 @@ def analytic(x: np.ndarray) -> np.ndarray:
 def _gain_process(r: np.random.Generator, n: int, fdop: float) -> np.ndarray:
     """Complex Gaussian gain with a Gaussian Doppler spectrum (std ~ fdop), unit mean power.
 
-    Generated at FS/DEC (50 Hz: the spectrum is negligible beyond ~5 Hz for fdop <= 1.4 Hz)
-    and linearly interpolated, which is ~60x cheaper than filtering at the audio rate."""
-    dec = 64
+    Generated at FS/DEC (50 Hz: the spectrum is negligible beyond ~5 Hz for fdop <= 1.4 Hz;
+    200 Hz above 2 Hz, for flutter) and linearly interpolated, which is ~60x cheaper than
+    filtering at the audio rate."""
+    dec = 16 if fdop > 2 else 64
     m = n // dec + 4
     w = r.standard_normal(m) + 1j * r.standard_normal(m)
     f = np.fft.fftfreq(m, dec / FS)

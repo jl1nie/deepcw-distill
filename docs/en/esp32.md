@@ -454,6 +454,11 @@ over Wi-Fi, stored in NVS), never compiled in.
   H0: QSO −2.0 (−4.0 to −0.5), CQ +0.9 (−0.2 to +2.6). Keeping it unless the last word closes
   the QSO (a misread word keeps it) did better on S1's QSO (−3.1) but worse on CQ (+0.9, +0.8
   against `--turnover`), so it was dropped. The CoreS3 now runs with `keep_partner`,
-  `partner_hold_s` 1.5 and `partner_turnover` (built, not yet run on the board).
+  `partner_hold_s` 1.5 and `partner_turnover`. On the board (S1, 20 minutes of the QSO
+  corpus via `fake_radio`, 13 scenes): one login, at most 2.4 s behind; 54 transmissions,
+  board 17.5%, host 14.1% with the same settings, host without them 20.7%. The board's excess
+  is one scene both read as garbage (+34 of the difference; per scene −0.6 to +9.8 points,
+  within noise). S1f the same way: board 15.1%, host 13.2%. The board runs S1 with these
+  settings.
 - Stage 4, first plan: the IC-705 client is tested on the host against a simulated radio, then against
   the IC-705.

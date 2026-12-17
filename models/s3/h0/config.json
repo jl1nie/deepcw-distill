@@ -39,7 +39,7 @@
     "heads": null,
     "attn_left": null,
     "attn_right": null,
-    "out": "runs/h0_car",
+    "out": "runs/h0_flt",
     "steps": 4000,
     "batch": 64,
     "durations": "8,12,12",
@@ -72,6 +72,8 @@
     "long_frac": 0.3,
     "long_dur": 36.0,
     "long_carrier": 0.5,
+    "long_fading": 0.5,
+    "long_flutter": 0.1,
     "channel_bp": 1.0,
     "scene_mix": "s3",
     "channel_bw": [
@@ -104,7 +106,7 @@
     "clean_max": 0.3,
     "keep_every": 10000,
     "init": "models/s3/h0/best.pt",
-    "seed": 45,
+    "seed": 47,
     "device": "cuda"
   }
 }
