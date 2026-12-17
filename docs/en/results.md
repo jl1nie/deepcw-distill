@@ -122,3 +122,43 @@ Every model is about the same on both, so they set the next work.
   with QSO −2.3 and fading as B. Strong signals come first, so the CoreS3 keeps S1.
 - **Adopted:** H0's B is the app's model (`models/s3/h0`, `apps/distillcw/models`); demo 180.6
   QSO/h against 178.2 (paired +2.4, −9.6 to +15.0), 0 busted.
+
+## Pileup demo: how far rules go (2026-12-17)
+
+`distillcw-cli --demo 10`, 10 callers unless said, 30 seeds (0-29), paired by seed with a
+bootstrap 95% interval; every run below has 0 busted QSOs.
+
+| | QSO/h |
+|---|---|
+| The release's model (st96la_c) and picker (θ 0.9, no "TU alone after a correction") | 161.6 |
+| st96la_c, today's picker | 162.4 |
+| H0b (the app), today's picker | 175.4 |
+| **H0b, words end on a quiet channel while we wait for calls (now the default)** | **182.8** |
+| Oracle decoder | 277.4 |
+
+The 174.6 QSO/h that `notes.md` gives for st96la_c with θ 0.7 does not come back: with the
+code of that day (e9628fd) and today's, it is 162-164 on these seeds.
+
+- **Where the time goes.** Per QSO the oracle takes 12.9 s, H0b 19.9 s: about 3.3 s go to
+  answering a wrong call, AGN? and partial calls (mostly calls copied with another caller
+  within 60 Hz), 1.3 s to answering later after the call ends (the 1.5 s word gap), 1.1 s to
+  the exchange.
+- **The decoder changed, the rules did not get in the way.** H0b reads more calls at 0.97 or
+  more (224 against 178 on 10 seeds) and fewer of them are wrong (2.2% against 4.5%); between
+  0.7 and 0.9 more are wrong (40% against 32%). Undoing the rules tuned on st96la_c one at a
+  time changes nothing (θ 0.9, TU after a correction, call-twice credit: +0.4 each, intervals
+  across 0): θ 0.9 trades 40 wrong calls for 49 more AGN?.
+- **Adopted: a quiet channel ends a call (`DISTILLCW_QUIET_CALLS`, default on; `=0` off).**
+  While we wait for calls, a word also ends once its channel has been quiet for 3 dits
+  (`DISTILLCW_QUIET_DITS`, at least 0.2 s), so we answer 0.6 s after the call ends instead of
+  1.3 s. +7.4 (+1.2 to +13.2) on seeds 0-29, +5.0 (−0.8 to +10.6) on seeds 30-59; with 3
+  callers +12.6 (+4.6 to +20.8). The same in the exchange busts QSOs: a call sent back
+  (`PY4ASY`) ended early as `PY4A` confirmed the `PY4A` we had sent.
+- **Not adopted.** Closing the exchange on a report still being copied on a quiet channel
+  (`DISTILLCW_EARLY_EXCH`): +5.0 and +3.0 on seeds 0-29 (10 and 3 callers), +3.8 and −4.6 with
+  one bust on seeds 30-59. `--prefer-clear`, `--crowd 60`, `--conf-first`,
+  `--reliable-first`, θ 0.6 or 0.8, `DISTILLCW_LOOSE_REPORT`: −2 to +2; a shorter word gap
+  (1.0 s −14, 0.8 s −53), `--no-late` −6, `DISTILLCW_LOCKOVER` −4, `--shortcut 0.9` busts.
+- **What is left is the model's.** Every picker rule trades a wrong call for an AGN? or the
+  other way: the calls copied wrong next to another caller within 60 Hz are wrong in the
+  copy itself. 190-200 QSO/h needs the decoder to read those better.

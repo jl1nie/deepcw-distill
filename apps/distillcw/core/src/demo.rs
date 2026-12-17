@@ -840,7 +840,19 @@ impl Token {
     }
 }
 
-fn collect_tokens(e: &mut Engine, asm: &mut HashMap<u64, Assembler>, chars: &mut Vec<f64>) -> Vec<Token> {
+/// The channel has been quiet for `dits` dits (at the word's speed) since the word's last
+/// character: the word has most likely ended.
+fn channel_quiet(ch: &crate::engine::Channel, a: &Assembler, dits: f64) -> bool {
+    if a.cur.is_empty() {
+        return false;
+    }
+    let horizon = ch.frame_time(ch.dec.frames_out);
+    let dit = dit_of(&a.cur).unwrap_or(0.06).clamp(0.03, 0.12);
+    let need = (dits * dit).max(env_f("DISTILLCW_QUIET_MIN", 0.2));
+    horizon - a.last_t >= need && ch.quiet_since(a.last_t, need, env_f("DISTILLCW_QUIET_SNR", 8.0), env_f("DISTILLCW_QUIET_FRAC", 0.5))
+}
+
+fn collect_tokens(e: &mut Engine, asm: &mut HashMap<u64, Assembler>, chars: &mut Vec<f64>, quiet_ok: bool) -> Vec<Token> {
     let mut out = vec![];
     for ch in e.channels.iter_mut() {
         let ev = ch.dec.events.as_mut().map(std::mem::take).unwrap_or_default();
@@ -881,11 +893,7 @@ fn collect_tokens(e: &mut Engine, asm: &mut HashMap<u64, Assembler>, chars: &mut
             }
         }
         let horizon = ch.frame_time(ch.dec.frames_out);
-        let quiet = quiet_end() && !a.cur.is_empty() && {
-            let dit = dit_of(&a.cur).unwrap_or(0.06).clamp(0.03, 0.12);
-            let need = (env_f("DISTILLCW_QUIET_DITS", 5.0) * dit).max(env_f("DISTILLCW_QUIET_MIN", 0.3));
-            horizon - a.last_t >= need && ch.quiet_since(a.last_t, need, env_f("DISTILLCW_QUIET_SNR", 8.0), env_f("DISTILLCW_QUIET_FRAC", 0.5))
-        };
+        let quiet = quiet_ok && channel_quiet(ch, a, env_f("DISTILLCW_QUIET_DITS", 3.0));
         if !a.cur.is_empty() && (horizon - a.last_t > word_gap() || quiet) {
             // no more characters, but the carrier is still on: the rest may be lost
             let open = !quiet && ch.on_after(a.last_t + 0.2, 8.0);
@@ -907,6 +915,9 @@ pub struct Heard {
     pub words: Vec<Token>,
     /// words still being copied
     pub pending: Vec<Token>,
+    /// words still being copied whose channel has gone quiet for `Listener::quiet_dits` dits
+    /// (the word has most likely ended; the decoder has not yet said so)
+    pub quiet_pending: Vec<Token>,
     /// when characters were decoded (any channel)
     pub chars: Vec<f64>,
     /// the engine's time now
@@ -917,6 +928,9 @@ pub struct Heard {
 #[derive(Default)]
 pub struct Listener {
     asm: HashMap<u64, Assembler>,
+    /// end a word once its channel has gone quiet (`quiet_end`), not only after WORD_GAP of
+    /// decoded audio; None: as DISTILLCW_QUIET says
+    pub quiet: Option<bool>,
 }
 
 impl Listener {
@@ -924,9 +938,17 @@ impl Listener {
     pub fn take(&mut self, e: &mut Engine, my: &str) -> Heard {
         e.record_events = true;
         let mut chars = vec![];
-        let words = collect_tokens(e, &mut self.asm, &mut chars);
+        let words = collect_tokens(e, &mut self.asm, &mut chars, self.quiet.unwrap_or_else(quiet_end));
         let pending = pending_tokens(e, &self.asm).iter().flat_map(|k| split_runon(k, my)).collect();
-        Heard { words, pending, chars, now: e.t() }
+        let dits = env_f("DISTILLCW_EARLY_DITS", 3.0);
+        let quiet_pending = pending_tokens(e, &self.asm)
+            .into_iter()
+            .filter(|k| {
+                let (Some(ch), Some(a)) = (e.channels.iter().find(|c| Some(c.id) == k.ch), k.ch.and_then(|id| self.asm.get(&id))) else { return false };
+                channel_quiet(ch, a, dits)
+            })
+            .collect();
+        Heard { words, pending, quiet_pending, chars, now: e.t() }
     }
 }
 
@@ -1420,6 +1442,8 @@ pub struct Operator {
     id_every: usize,
     /// words on screen not yet ended; read once the caller has stopped (by ear)
     pending: Vec<Token>,
+    /// pending words on a quiet channel (see `Heard::quiet_pending`)
+    pub quiet_pending: Vec<Token>,
     /// who to pick up: the operator answers what it advises
     pub picker: Picker,
     /// the station sent its call back with the report and we copied it this sure: log it and
@@ -1456,6 +1480,7 @@ impl Operator {
             since_id: 0,
             id_every: 4,
             pending: vec![],
+            quiet_pending: vec![],
             picker: Picker::new(my, Rounds::Tx),
             shortcut: None,
         }
@@ -1578,6 +1603,18 @@ impl Operator {
             return;
         }
         if let Some(pick) = call {
+            if env_flag("DISTILLCW_PICKLAT") {
+                // when the round's callers' calls ended (truth), against when we answer
+                let ends: Vec<(String, f64)> = w.txs.iter()
+                    .filter(|x| !x.who.is_empty() && x.t0 >= listen_from - 0.5 && x.t0 <= t)
+                    .map(|x| (x.who.clone(), x.t1)).collect();
+                let first = ends.iter().map(|e| e.1).fold(f64::INFINITY, f64::min);
+                let last = ends.iter().map(|e| e.1).fold(f64::NEG_INFINITY, f64::max);
+                let its = ends.iter().find(|e| e.0 == pick.text).map(|e| e.1);
+                eprintln!("PICKLAT over {} conf {:.2} t {:.2} first_end {:.2} last_end {:.2} its_end {} word_end {:.2} n {}",
+                    over, pick.conf, t - listen_from, first - listen_from, last - listen_from,
+                    its.map_or("none".into(), |v| format!("{:.2}", v - listen_from)), pick.t_end - listen_from, ends.len());
+            }
             self.sent = pick.text.clone();
             self.lock_f = Some(pick.f);
             self.lock_ch = pick.ch;
@@ -1707,13 +1744,33 @@ impl Operator {
         } else {
             heard.iter().any(|k| is_report(k) || (self.corrected > 0 && k.text == "TU"))
         };
+        // DISTILLCW_EARLY_EXCH=1: the report (or "TU" alone after a correction) still being
+        // copied on the station's channel, now quiet, closes the QSO without waiting for the
+        // decoder to end the word. A call sent back before it is judged on whole words, as
+        // with a report already ended (`unread` below; a bust in 4 of 30 runs without that).
+        let early_tok: Vec<Token> = if env_flag("DISTILLCW_EARLY_EXCH") && !got_exch {
+            self.quiet_pending
+                .iter()
+                .filter(|k| {
+                    let on = self.lock_f.is_none_or(|f| (k.f - f).abs() <= 30.0) && k.t_end >= self.listen_from;
+                    let w = k.text.as_str();
+                    on && if tu_only { w == "TU" && !heard.iter().any(|k| is_report(k)) } else { REPORT.contains(&w) || (self.corrected > 0 && w == "TU") }
+                })
+                .cloned()
+                .collect()
+        } else {
+            vec![]
+        };
+        let early = !early_tok.is_empty();
+        let got_exch = got_exch || early;
+        let early = early && corr.is_none();
         // a call-like word near ours came back with the report but could not be read (unsure,
         // or 3 off: "JI4LT 5NN" copied "2I4LT 5NN" after we sent JI4R): send ours again to
         // hear it once more. A garbled "5NN" ("55ESES") is too far off ours to count.
-        let report_end = heard.iter().filter(|k| is_report(k)).map(|k| k.t_end).fold(f64::INFINITY, f64::min);
+        let report_end = heard.iter().filter(|k| is_report(k)).map(|k| k.t_end).chain(early_tok.iter().map(|k| k.t_end)).fold(f64::INFINITY, f64::min);
         // Also a fragment before the report that is no garbled "5NN" ("ZL 5DI 5NN" after we sent
         // ZL6D: ZL6DI was sending its call back).
-        let report_start = heard.iter().filter(|k| is_report(k)).map(|k| k.start()).fold(f64::INFINITY, f64::min);
+        let report_start = heard.iter().filter(|k| is_report(k)).map(|k| k.start()).chain(early_tok.iter().map(|k| k.start())).fold(f64::INFINITY, f64::min);
         let unread = extended || !exact
             && heard.iter().any(|k| {
                 let w = k.text.as_str();
@@ -1729,7 +1786,7 @@ impl Operator {
         let heard_t = heard.iter().map(|k| format!("{}({:.0}% {:.0}Hz {:.2}-{:.2})", k.text, k.conf * 100.0, k.f, k.start(), k.t_end)).collect::<Vec<_>>().join(" ");
         let heard_s = heard.iter().map(|k| format!("{}({:.0}%)", k.text, k.conf * 100.0)).collect::<Vec<_>>().join(" ");
         let corr = corr.or_else(|| by_unread.then(|| self.sent.clone()));
-        if over != Some(true) && !(got_exch && corr.is_none() && t - self.last_arrival >= 0.3) {
+        if over != Some(true) && !early && !(got_exch && corr.is_none() && t - self.last_arrival >= 0.3) {
             if over.is_none() {
                 self.retry(w, t);
             }
@@ -1923,11 +1980,20 @@ impl Demo {
             }
         }
         let my = self.op.my.clone();
+        // While we wait for calls, a word also ends once its channel has been quiet for 3 dits
+        // (not only after WORD_GAP of decoded audio): we answer 0.6 s sooner, +7 QSO/h in the
+        // pileup demo (60 seeds, 0 busted; 2026-12-17). Not in the exchange: a call sent back
+        // must be heard whole (a quiet end cut "PY4ASY" sent back to "PY4A", which then
+        // confirmed the "PY4A" we had sent: busted). DISTILLCW_QUIET_CALLS=0: off.
+        if std::env::var("DISTILLCW_QUIET_CALLS").map_or(true, |v| v != "0") {
+            self.ears.quiet = Some(self.op.state == State::Calls);
+        }
         let h = self.ears.take(e, &my);
         if let Some(c) = self.copied.as_mut() {
             c.extend(h.words.iter().flat_map(|k| split_runon(k, &my)));
         }
         self.op.pending = h.pending.clone();
+        self.op.quiet_pending = h.quiet_pending.clone();
         self.op.picker.pending = h.pending;
         self.op.step(&mut self.world, self.t, h.words, &h.chars);
         Ok(())
