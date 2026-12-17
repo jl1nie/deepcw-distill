@@ -436,5 +436,11 @@ over Wi-Fi, stored in NVS), never compiled in.
   (20 minutes, 65 transmissions: board 10.3%, host 12.0%); two runs of the same blob differ as
   well, so the difference is the network audio's timing, not the model. S1 is the model flashed
   now.
+- Stage 4, the resampler (2026-12-17). The 8 kHz network audio was resampled with linear
+  interpolation, which put an image of a strong tone f at 1600 − f Hz (−30 dB for 900 Hz) and
+  made every model read garbage on a carrier 190 Hz above the lock; it now uses phase filters
+  (`docs/en/model_family_plan.md`, viewpoint 4; fewer products than before). S1 (the carrier
+  fine-tune) with it, 20 minutes of the CQ corpus via `fake_radio`: one login, over 0.8 s
+  behind for about 85 s (2.9 s at most), as before; 65 transmissions, board 10.9%, host 11.4%.
 - Stage 4, first plan: the IC-705 client is tested on the host against a simulated radio, then against
   the IC-705.
