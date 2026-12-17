@@ -426,5 +426,15 @@ over Wi-Fi, stored in NVS), never compiled in.
   to +4.7): after our CQ the last partner is waited for, and a new caller within 20 Hz of it
   is taken for it. Next: tell CQ from QSO (the length of our transmission, or a key on the
   screen), or let a caller found elsewhere in the first second win over a partner not yet seen.
+- Stage 4, the model S1 (2026-12-17). `s3d96` fine-tuned with long clips of several
+  transmissions (`models/s3/s1`, `docs/en/model_family_plan.md` step 4) no longer loses the
+  start of an over that follows another by a few seconds. On the CoreS3 with `fake_radio` and
+  the CQ corpus: in the first 5 minutes, S1 and `s3d96` were each over 0.8 s behind for about
+  12 s (1.6 s at most); over 20 minutes S1 was for 83 s (3.0 s at most). The board's text differs
+  from the host's (`decode_stream`, same blob and front-end settings) in a few words in either
+  model (5 minutes: S1 6 spots, `s3d96` 9; e.g. `VK2TEPWS` / `VK2TEPW`), and its CER is as close
+  (20 minutes, 65 transmissions: board 10.3%, host 12.0%); two runs of the same blob differ as
+  well, so the difference is the network audio's timing, not the model. S1 is the model flashed
+  now.
 - Stage 4, first plan: the IC-705 client is tested on the host against a simulated radio, then against
   the IC-705.

@@ -30,7 +30,7 @@ trained). Both were trained on the training scenes before callers sent their cal
 
 On the CoreS3 (CQ corpus, first 5 minutes): a model step takes 316 ms (s3L2) or 251 ms
 (s3d96); core 0 is 16–35% or 29–44% idle; the decoder fell over 0.8 s behind for 29–31 s in
-all (3.0–3.9 s at most) or 19 s (2.9 s). s3d96 is the one flashed.
+all (3.0–3.9 s at most) or 19 s (2.9 s). s3d96 was the one flashed until 2026-12-17; `s1` is now (`docs/en/esp32.md`, stage 4, the model S1).
 
 ## Fine-tuned on the new scenes: no gain (2026-12-16)
 

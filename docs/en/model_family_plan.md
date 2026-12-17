@@ -4,7 +4,7 @@ Status: planned 2026-12-17; revised the same day to measure only what can tell c
 apart and to answer from existing models what they can answer. Step 1 stopped (no speed gain,
 [rocm_speed_plan.md](rocm_speed_plan.md)); step 2 answered from the existing corpus (below):
 the reach is 2 past chunks and step 3 is skipped. Step 4 done (2026-12-17): H0 and S1 pass
-every primary metric (below). Step 5: H0 is in the app; S1 waits for the device.
+every primary metric (below). Step 5: H0 is in the app and S1 on the CoreS3.
 
 ## 1. The problem
 
@@ -190,8 +190,10 @@ Each step says what decides the next.
    float: the corpora were scored on the int8 path and the demo on float ONNX, both passing.
    S1 was also scored through the CoreS3's front-end settings (`models/s3/README.md`) and
    passes; both checkpoints are kept in `models/s3/h0` and `models/s3/s1`, and the tiny port
-   matches ONNX Runtime for both. Not done: S1 on the device (viewpoint 8) and the front-end
-   viewpoints (9).
+   matches ONNX Runtime for both. S1 on the device (viewpoint 8; `docs/en/esp32.md`, stage 4):
+   the delay as `s3d96`'s in the same 5 minutes (over 0.8 s for about 12 s, 1.6 s at most; 83 s
+   and 3.0 s at most over 20 minutes), and the board's text as close to the host's as
+   `s3d96`'s; S1 is flashed. Not done: the front-end viewpoints (9).
 
 ## 6. Evaluation
 
