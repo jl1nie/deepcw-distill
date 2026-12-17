@@ -125,11 +125,13 @@ Each step says what decides the next.
    reset.
 4. **Candidates**, one recipe (requirement 3), from the st96la_c and S3 recipes: the reach from
    step 2 or 3, `--durations 8,12,12`, `--mid-start 0.3`, the noise-reference jitter, look-ahead
-   and prosign tokens; channel widths and scene kinds from the receive-environment sweep (section 6).
+   and prosign tokens; channel widths and scene kinds from the receive-environment sweep (section 6);
+   and `--long-frac` (labelled transmissions with 1-15 s gaps, CTC only; 0.3-0.5 is what has been
+   tried), without which the start of an over after a gap of 2-6 s is lost (section 6, "Why").
 
    | Name | Size | Start | Why |
    |---|---|---|---|
-   | H0 | host, width 120, 4 layers | fine-tuned from the app's `st120la` | the route already proven on the S3 |
+   | H0 | host, width 120, 4 layers | fine-tuned from `s3L2` | already this shape, and 11 points better than the app's `st120la` (step 2); its S3-only premises are what the fine-tune changes |
    | S0 | CoreS3, `st96x4` | `s3d96` as it is | the baseline |
    | S1 | CoreS3, `st96x4` | fine-tuned from `s3d96` on the one recipe | the family member |
 
@@ -214,8 +216,32 @@ the strong corpus 7.5%, nearly all of it the first ~1 s of overs that start 2-6 
 previous one ended (`G0ZNZ DE` read as `NZ DE`), and no word space for the gap. It is the model:
 `--fixed` (no lock decisions) changes nothing, and running a whole scene at once with whole-scene
 normalisation (as in training) loses the same characters. The app's `st120la` loses about 5 s.
-Why is being checked (hypotheses first); the candidates' recipe will likely need clips with
-gaps of a few seconds between labelled text.
+
+**Why.** Hypotheses first, each with what would show it: (H1) the training data never has
+labelled text after a gap longer than ~1.5 s, so with the earlier transmission still in the
+model's context such a gap is unseen; (H2) a learned "K, KN, SK end the over"; (H3) the
+streaming normalisation or the rig's AGC; (H4) the streaming code. Reading settled part of it:
+in both models' recipes the only labelled text after a gap is the zero-beat tail-ender, 0.3-1.5 s
+after the wanted station (`pileup.py`); `synth.make_long_clip` (1-15 s gaps) is used only with
+`--long-frac`, which was 0 for `s3L2` and `st120la`. Whole-scene inference already excluded the
+normalisation and the streaming code. A sweep on clean synthetic clips (no rig, no AGC; whole
+clip at once; 20 clips per cell; the first transmission ends in `K` or in the ordinary `R`;
+characters lost at the start of the second):
+
+| Gap (s) | 0.5 | 1 | 1.5 | 2 | 3 | 4 | 6 | 8 | 10 | 13 |
+|---|---|---|---|---|---|---|---|---|---|---|
+| `s3L2` | 0 | 0 | 0 | 0.1 | 3.2 | 3.0 | 0 | 0 | 0 | 0 |
+| `st120la` | 0 | 0.1 | 1.3 | 4.3 | 9.4 | 12.3 | 11.2 | 9.8 | 9.2 | 8.8 |
+| `st96la_c` | 9.2 | 10.8 | 11.1 | 9.4 | 8.8 | 8.8 | 6.2 | 4.5 | 4.8 | 5.4 |
+| `st96la_l` (+4k steps, `--long-frac 0.3`) | 0 | 0 | 0 | 0 | 0 | 0 | 0.6 | 0 | 0.1 | 0 |
+| `st96la_l50` (+20k steps, `--long-frac 0.5`) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+
+(`K` row shown; `R` within 0.5 of it everywhere.) H1 holds: no loss up to the gaps seen in
+training, a loss beyond them while the earlier transmission is still in context (`s3L2` clears it
+by 6 s, `st120la` still loses at 13 s), and the long clips remove it. H2 is rejected (`K` and `R`
+the same), H3 too (no rig, whole-clip normalisation), H4 by whole-scene inference. Not explained:
+`st96la_c` loses characters even after 0.5 s; the long clips remove that as well. The
+candidates take `--long-frac` (step 4).
 
 ## 7. Not in this plan
 
