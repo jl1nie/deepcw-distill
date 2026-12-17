@@ -97,7 +97,10 @@ window always holds the clip's start; on live audio past 12 s it never does, a s
 loss never constrained. That is where the "noise stops a causal model" pitfall (section 9)
 comes from. With `--left-chunks 2` (7.4 s for 4 layers) and clips of 8 and 12 s, the later
 part of each clip trains the steady state, and the model no longer needs the idle reset
-(section 9).
+(section 9). Measured on continuous streams: `s3L2` without the reset beat `st120la` with it by
+11 points on the QSO corpus, and long clips of several transmissions (`--long-frac 0.3`)
+removed the remaining loss after short gaps (model_family_plan.md, steps 2 and 4). The app and
+the CoreS3 decide the reset from this figure (`needs_idle_reset`, `Config::idle_reset_s`).
 
 ## 4. The recipe for st96la_c
 

@@ -37,6 +37,16 @@ class Onset:
         self.ratio, self.min_rows, self.quiet_s, self.floor_s = ratio, min_rows, quiet_s, floor_s
 
 
+def needs_idle_reset(meta: dict) -> bool:
+    """Whether a streaming model needs the idle reset: only when its stacked context (every
+    layer's cached keys, own chunk and depthwise-conv history) outlives the 12 s training clips.
+    The same rule as distillcw-core's `Meta::needs_idle_reset` and distillcw-tiny's
+    `Config::idle_reset_s`."""
+    frames = sum(meta["state_shapes"][n][2] + meta["left_context_frames"] + meta["chunk_encoder_frames"]
+                 for n in meta["state_names"] if n.startswith("cv"))
+    return frames * 0.03 > 12.0
+
+
 class StreamingDecoder:
     def __init__(self, model_path: str, noise_window_s: float = 6.0, threads: int = 1,
                  reset_after_s: float | None = 4.0, replay_chunks: int = 2, onset: Onset | None = None):

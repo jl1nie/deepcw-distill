@@ -143,7 +143,7 @@ Changes apply at the next Start.
 | Setting | Default | What it does |
 |---|---|---|
 | Channel filter | 50 Hz | Width of each channel's filter. 25 Hz rejects close neighbours better; 100 Hz tolerates drift |
-| Reset after silence | on | A channel's decoder starts afresh after 4 s with no character (the model can otherwise stop decoding after a long stretch of noise). Leave it on |
+| Reset after silence | on | A channel's decoder starts afresh after 4 s with no character, for models that can otherwise stop decoding after a long stretch of noise. The built-in model does not need it, so the app skips the reset whatever this says; it matters only with another model. Leave it on |
 | Audio output | system default | Where WAV and demo audio is played |
 | Band | 300–1200 Hz | The pitch range the skimmer searches (up to 1550 Hz) |
 | Detection threshold | 6 dB | How far over the noise a signal must be to get a channel |

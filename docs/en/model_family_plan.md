@@ -4,7 +4,7 @@ Status: planned 2026-12-17; revised the same day to measure only what can tell c
 apart and to answer from existing models what they can answer. Step 1 stopped (no speed gain,
 [rocm_speed_plan.md](rocm_speed_plan.md)); step 2 answered from the existing corpus (below):
 the reach is 2 past chunks and step 3 is skipped. Step 4 done (2026-12-17): H0 and S1 pass
-every primary metric (below); step 5 next.
+every primary metric (below). Step 5: H0 is in the app; S1 waits for the device.
 
 ## 1. The problem
 
@@ -179,6 +179,18 @@ Each step says what decides the next.
    (`Blob::idle_reset_s`, `deepcw_gui/engine.py`, `core/src/engine.rs`, golden data
    regenerated); `blob.rs`'s reach and `training.md` section 3 get the measured values. Before
    adoption, the winner alone: int8 against float, the device (viewpoint 8), and the front-end
+   viewpoints (9).
+
+   **Done (2026-12-17).** H0 is `apps/distillcw/models/model_stream.onnx` (checked chunked
+   against whole: 1.4e-5, argmax 100%; golden data regenerated). The reset is not removed but
+   decided from the model, as the CoreS3 already did: `Meta::needs_idle_reset` in
+   `core/src/engine.rs` and `stream_decode.needs_idle_reset` in `deepcw_gui/engine.py` skip it
+   when the stacked context is within 12 s (H0: 7.4 s; the old `st120la` and st96la_c keep it).
+   The demo with the new default gives the same QSO/h as with `--no-reset`. Int8 against
+   float: the corpora were scored on the int8 path and the demo on float ONNX, both passing.
+   S1 was also scored through the CoreS3's front-end settings (`models/s3/README.md`) and
+   passes; both checkpoints are kept in `models/s3/h0` and `models/s3/s1`, and the tiny port
+   matches ONNX Runtime for both. Not done: S1 on the device (viewpoint 8) and the front-end
    viewpoints (9).
 
 ## 6. Evaluation

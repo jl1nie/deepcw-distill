@@ -9,21 +9,21 @@
  ],
  "spec_frames": 768,
  "logp_frames": 384,
- "text": "JNU",
+ "text": "R JNU",
  "resets": 1,
  "frames_out": 368,
  "engine": [
   [
    490.0,
-   "D"
+   "ANTL"
   ],
   [
    637.4,
-   ""
+   "R JNU"
   ],
   [
    717.0,
-   "JJ7E"
+   "JJ7T"
   ],
   [
    1145.9,

@@ -8,6 +8,14 @@ training can go on on another machine (2026-12-16).
 |---|---|---|---|
 | `s3L2/` | st120la, `--left-chunks 2` | 0.96 M | `best.pt` = step 14k of 50k (chosen by strong-signal CER), `last.pt` = step 50k with optimizer state |
 | `s3d96/` | st96x4 (width 96, 4 layers, 2 past chunks) | 0.63 M | `best.pt` = step 110k of 150k, `last.pt` = step 150k with optimizer state |
+| `h0/` | `s3L2` + 10k steps with `--long-frac 0.3`: the app's model since 2026-12-17 | 0.96 M | `best.pt` = step 6k, `last.pt` = step 10k |
+| `s1/` | `s3d96` + 10k steps with `--long-frac 0.3`: the CoreS3's next model | 0.63 M | `best.pt` = the EMA of step 10k (the run's `best.pt`, step 2k, missed the CQ bar), `last.pt` = step 10k |
+
+`h0` and `s1` are from `docs/en/model_family_plan.md` step 4: the long clips removed the loss of
+an over's start a few seconds after another over (strong corpus 248 → 4 and 331 → 7 errors),
+with the QSO and CQ corpora unchanged within ±1 point. S1 with the CoreS3's front end
+(`--reset 0 --rx-pitch --lead-relock --strongest --accumulate`) against `s3d96`: CQ +0.3
+(−0.3, +0.8), QSO −0.3 (−0.7, +0.1); still worse under −5 dB in the CQ corpus (+2.4, 9 characters).
 
 Each folder also holds the CoreS3 blob (`.dcwt`, from `best.pt`, `scripts/export_tiny.py`), the
 streaming ONNX with its metadata (`deepcw_distill.export`), `config.json` and `cmd.sh` (how it was

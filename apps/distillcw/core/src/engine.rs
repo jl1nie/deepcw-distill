@@ -127,6 +127,8 @@ pub struct Config {
     pub close_after: f64,
     /// single mode: let go of a station not heard for this long, s
     pub single_release: f64,
+    /// the idle reset (s with no character), used only if the model needs it
+    /// (`Meta::needs_idle_reset`)
     pub reset_after: Option<f64>,
     pub afc: f64,
     pub spec_seconds: f64,
@@ -432,7 +434,7 @@ impl Engine {
             f,
             pinned,
             st: Steer::new(f, self.cfg.bw / 2.0, OUT_PITCH),
-            dec: StreamingDecoder::new(self.model.clone(), self.cfg.reset_after),
+            dec: StreamingDecoder::new(self.model.clone(), self.cfg.reset_after.filter(|_| self.model.meta.needs_idle_reset())),
             opened: t,
             seen: t,
             lines: vec![],

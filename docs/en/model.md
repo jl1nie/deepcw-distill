@@ -121,8 +121,10 @@ follow. This is a property of the model, not of the streaming code: its stacked 
 context (22.8 s for st120la) is longer than its training clips (up to 12 s, each from a
 zero state), so on long audio it runs in states training never reached
 ([training.md](training.md), section 3). Every decoder that runs the released models
-(st96la_c, st120la) on live audio must therefore reset (models trained with 2 past chunks
-do not need it):
+(st96la_c, and the app's `st120la` before 2026-12-17) on live audio must therefore reset.
+Models whose stacked context is within 12 s (2 past chunks with 4 layers: 7.4 s, such as the
+app's current model) do not need it; `needs_idle_reset` in `scripts/stream_decode.py` computes
+this from the model's `.json` (the app does the same and skips the reset for such a model):
 
 1. Count output frames since the last non-space character.
 2. When that exceeds **4 s** (133 frames), set every state back to zeros, then run the last
@@ -227,9 +229,11 @@ attention keys and values (6 layers × 2 × 4 heads × 160 frames × 24). The we
 0.92 M parameters (3.7 MB as float32). One decoder needs about 1.6 ms of one desktop core
 per second of audio, so CPU is rarely the limit; memory for the state is.
 
-A model with 4 layers of width 120 (`st120la`), whose state is 17% smaller, is now the one
-the app in this repository embeds (`apps/distillcw/models/model_stream.onnx`); it reads the
-same inputs and metadata, so everything in this guide applies to it as well.
+The app in this repository now embeds a model with 4 layers of width 120 and 2 past chunks
+(H0, `st120la` with `--left-chunks 2`; `apps/distillcw/models/model_stream.onnx`). Its state
+is much smaller (keys and values of 32 frames instead of 160), and it needs no reset after
+silence (section 5). It reads the same inputs and metadata, so everything else in this guide
+applies to it as well.
 
 ## 8. Using it in place of DeepCW's `model.onnx`
 

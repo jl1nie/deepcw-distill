@@ -7,6 +7,7 @@ idle reset). In single mode there is one channel, placed by the user, that never
 """
 from __future__ import annotations
 
+import json
 import math
 import sys
 import time
@@ -18,7 +19,7 @@ import numpy as np
 _ROOT = Path(__file__).resolve().parents[1]
 if str(_ROOT / "scripts") not in sys.path:
     sys.path.insert(0, str(_ROOT / "scripts"))
-from stream_decode import StreamingDecoder  # noqa: E402
+from stream_decode import StreamingDecoder, needs_idle_reset  # noqa: E402
 
 from deepcw_distill.qsosim import Steer  # noqa: E402
 
@@ -55,7 +56,10 @@ class Engine:
         self.model, self.bw, self.lo, self.hi = model, bw, lo, hi
         self.decoder_kw = decoder_kw or {}   # more StreamingDecoder arguments (replay_chunks, onset)
         self.thresh, self.max_channels, self.close_after = thresh_db, max_channels, close_after
-        self.reset_after, self.afc = reset_after, afc
+        # the idle reset only if the model's reach needs it (stream_decode.needs_idle_reset)
+        meta = json.loads(Path(model + ".json").read_text())
+        self.reset_after = reset_after if needs_idle_reset(meta) else None
+        self.afc = afc
         self.spec_frames = int(spec_seconds * FS / 48)
         self.mode = "skimmer"               # or "single"
         self.buf = np.zeros(30 * FS, np.float32)

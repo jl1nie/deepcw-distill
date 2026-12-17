@@ -37,6 +37,8 @@ pub struct Meta {
     pub state_shapes: std::collections::HashMap<String, Vec<usize>>,
     #[serde(default)]
     pub lookahead_chunks: usize,
+    #[serde(default)]
+    pub left_context_frames: usize,
     // full-window models (deepcw-engine's model.onnx / model_narrow.onnx)
     #[serde(default)]
     pub num_classes: usize,
@@ -57,6 +59,22 @@ impl Meta {
     /// A full-window model, decoded with DeepCW's own stitcher (`stitch.rs`).
     pub fn full_window(&self) -> bool {
         self.state_names.is_empty()
+    }
+
+    /// How far back (s) an output can depend on, as `distillcw-tiny`'s
+    /// `Config::stacked_context_s`: every layer adds its attention's past (the cached keys plus
+    /// its own chunk) and its depthwise conv's history (the `cv` states).
+    pub fn stacked_context_s(&self) -> f64 {
+        let frames: usize = self.state_names.iter().filter(|n| n.starts_with("cv"))
+            .map(|n| self.state_shapes[n][2] + self.left_context_frames + self.chunk_encoder_frames)
+            .sum();
+        frames as f64 * 0.03
+    }
+
+    /// Whether the idle reset is needed: only when the stacked context outlives the 12 s
+    /// training clips (`training.md`, section 3). A full-window model never carries state.
+    pub fn needs_idle_reset(&self) -> bool {
+        !self.full_window() && self.stacked_context_s() > 12.0
     }
 }
 
