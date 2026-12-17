@@ -1,0 +1,80 @@
+# Results
+
+[日本語](../ja/results.md)
+
+Where the models stand now. How each step got here is in
+[model_family_plan.md](model_family_plan.md) (2026-12-17 on) and, before that, in the Japanese
+notes ([docs/ja/notes.md](../ja/notes.md)); a full history is in preparation.
+
+## Decode accuracy (2026-12-17)
+
+The models:
+
+- **H0**: the desktop app's model (`st120la`, 2 past chunks, long clips, carrier fine-tune).
+- **S1**: the CoreS3's model (`st96x4`, the same recipe).
+- **old app**: the app's previous model (`st120la`, 10 past chunks, reset after 4 s with no
+  character).
+- **s3L2** and **s3d96**: the CoreS3 models before H0 and S1.
+
+How they were measured:
+
+- The Wi-Fi corpora (`make_wifi_eval.py`: rig simulation, 8 kHz, as the IC-705's network
+  audio) through `decode_stream`, the CoreS3's pipeline with int8 weights.
+- The resampler is the one with phase filters, for every model.
+- S1 and s3d96 use the CoreS3's front-end flags (`--rx-pitch --lead-relock --strongest
+  --accumulate`).
+- No reset, except the old app (4 s).
+- Character error rate (CER, %), paired by scene with `compare_models.py`. Intervals are 95%
+  bootstrap intervals of the difference against H0 or S1; * marks one that excludes 0.
+
+### CER by corpus
+
+| Corpus | old app | s3L2 | **H0** | s3d96 | **S1** |
+|---|---|---|---|---|---|
+| Strong (≥ 10 dB, 104 transmissions) | 36.2 | 6.9 | **0.1** | 9.2 | **0.1** |
+| Start of an over after noise (120) | 30.0 | 4.1 | **0.0** | 4.9 | **0.0** |
+| QSO (386) | 30.2 | 18.5 | **17.8** | 20.2 | **20.0** |
+| QSO partner calls right, of 621 | 358 | 435 | **446** | 414 | **428** |
+| CQ (325) | 17.9 | 14.2 | **14.5** | 14.3 | **14.1** |
+
+- **H0 against the old app:** better on every corpus (strong −36.1*, start −30.0*, QSO −12.4*,
+  CQ −3.4*).
+- **H0 against s3L2:** strong −6.8*, start −4.1*, QSO −0.8* (−1.3 to −0.2); CQ +0.3 (−0.2 to
+  +0.8).
+- **S1 against s3d96:** strong −9.1*, start −4.9*; QSO −0.3 (−0.8 to +0.3), CQ −0.2 (−0.7 to
+  +0.4).
+
+### Characters read with no station (an hour)
+
+| | old app | s3L2 | **H0** | s3d96 | **S1** |
+|---|---|---|---|---|---|
+| Noise only (white, QRN, steps; 45 min) | 0 | 0 | **0** | 0 | **0** |
+| Carriers, corpus 1 (`data/wifi_empty`) | 60 | 32 | **0** | 32 | **4** |
+| Carriers, corpus 2 (`data/wifi_empty2`, 76 carriers) | 66 | 20 | **2** | 22 | **0** |
+
+No model read a callsign-like word.
+
+### Recovery after a disturbance
+
+`scripts/recovery.py`: seconds until the decoder reads right again; median / 90th percentile;
+float ONNX.
+
+| | old app → H0 | s3d96 → S1 |
+|---|---|---|
+| Static | 1.72/6.71 → 1.64/3.93 | 1.64/3.93 → 1.64/3.87 |
+| Carrier | 13.09/16.71 → 3.58/7.08 | 5.98/7.72 → 3.33/7.12 |
+| 30 dB fade | 6.57/15.54 → 1.18/2.77 | 3.90/6.18 → 1.27/3.40 |
+
+### Other checks
+
+- **App demo** (10 seeds): H0 178.8 QSO/h, the old app 177.6; 0 busted.
+- **On the CoreS3** (S1, 20 minutes of the CQ corpus via `fake_radio`): board 10.9%, host 11.4%.
+
+### Where errors remain
+
+H0 on the QSO corpus:
+
+- signals below −5 dB: 30.0%;
+- co-channel QRM within 50 Hz: 31.4%.
+
+Every model is about the same on both, so they set the next work.

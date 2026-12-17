@@ -29,7 +29,7 @@
 | −15 / −16 dB での文字誤り率 | 14.1% / 27.9% | 18.5% / 45.8% |
 | 10 局のパイルアップで目的局のコールを正しく読めた割合 | 83.3% | 66.2% |
 
-測り方と、ここまでに試したことは [docs/ja/results.md](docs/ja/results.md)（準備中。今は [docs/ja/notes.md](docs/ja/notes.md) の記録）にあります。
+測り方と、ここまでに試したことは [docs/ja/results.md](docs/ja/results.md)（今の成績。それより前の記録は [docs/ja/notes.md](docs/ja/notes.md)）にあります。
 
 ## どこから読むか
 

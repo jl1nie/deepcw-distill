@@ -37,7 +37,7 @@ each with a `.json` metadata file that must stay next to it.
 | Wanted station's call right, 10-station pileup through a 50 Hz channel | 83.3% | 66.2% |
 
 SNR here is the clip's mean signal power against noise in 2500 Hz, as in DeepCW's README.
-More results: [results.md](results.md) (in preparation).
+More results: [results.md](results.md).
 
 ## 2. The contract
 
