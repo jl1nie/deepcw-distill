@@ -308,14 +308,20 @@ def make_clip(
     return Clip(_normalise(audio), " ".join(words), snr_db, wpm, skip, f0=f0)
 
 
-def make_long_clip(r: np.random.Generator, duration: float = 36.0) -> Clip:
+def make_long_clip(r: np.random.Generator, duration: float = 36.0, carrier_p: float = 0.0) -> Clip:
     """A long stretch of one receiver channel: short transmissions (1-6 words, each its own
     station, keying and level, all within +/-10 Hz of the channel pitch) separated by 1-15 s
     of noise, after a noise-only lead of up to 15 s.
 
     A streaming student runs on a channel for ever, and its output depends on the last ~30 s
     (6 layers x 4.8 s of attention). Clips of <= 12 s starting with a signal never show it
-    "seconds of noise, then a station", after which it decoded nothing; these do."""
+    "seconds of noise, then a station", after which it decoded nothing; these do.
+
+    `carrier_p`: the chance that a stretch of noise of 3 s or more holds an unkeyed carrier
+    (a tune-up, 1-20 s, -5 to +20 dB, half of them within 40 Hz of the channel pitch). It is
+    labelled as nothing: no training data had a carrier, and every model read some as '0'
+    (docs/en/model_family_plan.md, viewpoint 4). Drawn after the transmissions, so clips with
+    carrier_p 0 are as before."""
     n = int(duration * FS)
     base = float(r.choice([r.uniform(-15, -6), r.uniform(-6, 10), r.uniform(10, 35), 99.0], p=[0.4, 0.35, 0.2, 0.05]))
     f0 = float(r.uniform(450, 1150))
@@ -323,6 +329,7 @@ def make_long_clip(r: np.random.Generator, duration: float = 36.0) -> Clip:
     words_all: list[str] = []
     skip: list[tuple[float, float]] = []
     t = float(r.uniform(0.2, 15.0)) if r.random() < 0.7 else float(r.uniform(0.2, 2.0))
+    gaps = [(0.0, t)]            # stretches of noise only (s)
     wpm = 20.0
     while t < duration - 1.5:
         kp = KeyingParams(wpm=float(r.uniform(12, 40)))
@@ -344,7 +351,22 @@ def make_long_clip(r: np.random.Generator, duration: float = 36.0) -> Clip:
         words_all += words[: keep[-1] + 1]
         skip += [(t + s, t + e) for s, e in kp.spans if lead + e * FS <= lead + len(env)]
         wpm = kp.wpm
-        t = (lead + len(env)) / FS + float(r.uniform(1.0, 15.0))
+        end = (lead + len(env)) / FS
+        t = end + float(r.uniform(1.0, 15.0))
+        gaps.append((end, min(t, duration)))
+    for a0, a1 in gaps:
+        if carrier_p and a1 - a0 >= 3.0 and r.random() < carrier_p:
+            c0 = a0 + 0.5 + float(r.uniform(0, max(0.0, a1 - a0 - 2.0 - 1.0)))
+            c1 = min(a1 - 0.5, c0 + float(r.uniform(1.0, 20.0)))
+            off = float(r.uniform(-40, 40)) if r.random() < 0.5 else float(r.uniform(40, 300)) * float(r.choice([-1.0, 1.0]))
+            i0, i1 = int(c0 * FS), int(c1 * FS)
+            env = np.ones(i1 - i0, np.float32)
+            k = min(int(0.005 * FS), len(env) // 2)
+            if k:
+                env[:k], env[-k:] = np.linspace(0, 1, k), np.linspace(1, 0, k)
+            snr = float(r.uniform(-5, 20))
+            amp = 1.0 if base >= 99 else float(np.sqrt(4 * 10 ** (snr / 10) * 2500.0 / (FS / 2)))
+            sig[i0:i1] += amp * env * tone(len(env), f0 + off, 0.0, r)
     if base >= 99:
         audio = sig + 0.001 * r.standard_normal(n).astype(np.float32)
     else:

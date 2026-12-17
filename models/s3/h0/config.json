@@ -39,8 +39,8 @@
     "heads": null,
     "attn_left": null,
     "attn_right": null,
-    "out": "runs/h0_long",
-    "steps": 10000,
+    "out": "runs/h0_car",
+    "steps": 4000,
     "batch": 64,
     "durations": "8,12,12",
     "lr": 0.0003,
@@ -71,6 +71,7 @@
     "channel_synth": 0.9,
     "long_frac": 0.3,
     "long_dur": 36.0,
+    "long_carrier": 0.5,
     "channel_bp": 1.0,
     "scene_mix": "s3",
     "channel_bw": [
@@ -102,8 +103,8 @@
     "select": "strong",
     "clean_max": 0.3,
     "keep_every": 10000,
-    "init": "models/s3/s3L2/best.pt",
-    "seed": 43,
+    "init": "models/s3/h0/best.pt",
+    "seed": 45,
     "device": "cuda"
   }
 }

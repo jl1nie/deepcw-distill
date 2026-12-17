@@ -305,6 +305,19 @@ carrier (`synth`, `pileup`, `channel`): no model was taught that a carrier is no
 how often each reads one varies from run to run. The fix is in the data (carriers labelled
 as nothing), for both sizes.
 
+**The fix (2026-12-17).** `--long-carrier 0.5`: a stretch of noise of 3 s or more in a long
+clip holds, half the time, an unkeyed carrier (1-20 s, −5 to +20 dB, half within 40 Hz of the
+channel pitch) labelled as nothing; long clips are CTC only, so the teacher's reading of a
+carrier is never taught. H0 and S1 fine-tuned 4k steps more with it (seeds 45 and 46; the
+final EMA weights), now H0 and S1 in `models/s3/` and the app. Carriers an hour, second
+corpus: H0 108 → 10, S1 42 → 6 (`st120la` 76, `s3d96` 32); first corpus: only the one
+garbage scene is left (64 each), still read by all models; noise still nothing. The primary
+metrics against the previous H0 and S1: strong 4 → 2 and 7 → 3 errors; lead 0; QSO −0.3
+(−0.7 to +0.1) and −0.1 (−0.6 to +0.4); CQ +0.3 (−0.2 to +0.7) and −0.2 (−0.7 to +0.3); demo
+178.8 QSO/h against 182.4 (paired −3.6, about −13 to +5), 0 busted. On the CoreS3 S1 boots and
+decodes as before (a step 288 ms at worst). Left: the garbage scene (a strong carrier 190 Hz
+off the lock with AGC mid), shared by every model.
+
 ## 7. Not in this plan
 
 **Audio-only front end.** The CoreS3's front end uses the radio's transmit state (`front.rs`

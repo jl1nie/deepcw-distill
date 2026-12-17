@@ -8,8 +8,8 @@ training can go on on another machine (2026-12-16).
 |---|---|---|---|
 | `s3L2/` | st120la, `--left-chunks 2` | 0.96 M | `best.pt` = step 14k of 50k (chosen by strong-signal CER), `last.pt` = step 50k with optimizer state |
 | `s3d96/` | st96x4 (width 96, 4 layers, 2 past chunks) | 0.63 M | `best.pt` = step 110k of 150k, `last.pt` = step 150k with optimizer state |
-| `h0/` | `s3L2` + 10k steps with `--long-frac 0.3`: the app's model since 2026-12-17 | 0.96 M | `best.pt` = step 6k, `last.pt` = step 10k |
-| `s1/` | `s3d96` + 10k steps with `--long-frac 0.3`: the CoreS3's next model | 0.63 M | `best.pt` = the EMA of step 10k (the run's `best.pt`, step 2k, missed the CQ bar), `last.pt` = step 10k |
+| `h0/` | `s3L2` + 10k steps with `--long-frac 0.3` (step 6k), + 4k with `--long-carrier 0.5`: the app's model since 2026-12-17 | 0.96 M | `best.pt` = the EMA of the last 4k run's end, `last.pt` = its state |
+| `s1/` | `s3d96` + 10k steps with `--long-frac 0.3`, + 4k with `--long-carrier 0.5`: the CoreS3's model | 0.63 M | `best.pt` = the EMA of the last 4k run's end (the first run's `best.pt`, step 2k, missed the CQ bar), `last.pt` = its state |
 
 `h0` and `s1` are from `docs/en/model_family_plan.md` step 4: the long clips removed the loss of
 an over's start a few seconds after another over (strong corpus 248 → 4 and 331 → 7 errors),

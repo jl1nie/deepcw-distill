@@ -101,10 +101,10 @@ docs/en, docs/ja  documentation (English is the original; Japanese is a translat
 - The app in this repository now embeds H0 (`st120la` with 2 past chunks, trained with
   long clips of several transmissions; [model_family_plan.md](docs/en/model_family_plan.md),
   step 4). It reads continuous audio without the reset after silence; on the simulated QSO
-  corpus its CER is 18.1% against 29.9% for the `st120la` it replaces (10 past chunks, with
-  the reset), and the start of an over that follows another by a few seconds is no longer
-  lost. In the demo it works 182 QSOs an hour against 178 (10 seeds, within noise), with no
-  busted QSOs. st96la_c stays in the repository as
+  corpus its CER is 17.8% against 29.9% for the `st120la` it replaces (10 past chunks, with
+  the reset), the start of an over that follows another by a few seconds is no longer lost,
+  and a tune-up carrier is seldom read as `0` any more. In the demo it works 179 QSOs an hour
+  against 178 (10 seeds, within noise), with no busted QSOs. st96la_c stays in the repository as
   `apps/distillcw/models/st96la_c_stream.onnx`. The tables above are still st96la_c's.
 - In progress: a stand-alone decoder on the M5Stack CoreS3 (ESP32-S3), see
   [docs/en/esp32.md](docs/en/esp32.md).
