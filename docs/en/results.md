@@ -26,6 +26,11 @@ How they were measured:
 - No reset, except the old app (4 s).
 - Character error rate (CER, %), paired by scene with `compare_models.py`. Intervals are 95%
   bootstrap intervals of the difference against H0 or S1; * marks one that excludes 0.
+- Callsigns are counted each time one is sent: a copy is right only with no error inside it
+  (`score_wifi_eval.py`, since 2026-12-18). Before, a call sent twice in one transmission was
+  right if either copy was, which hid errors (in the strong corpora 46% of transmissions send
+  a call twice: a ragchew over opens and closes with both calls); call counts in older
+  documents (esp32.md, model_family_plan.md) are the old count.
 
 ### CER by corpus
 
@@ -34,7 +39,7 @@ How they were measured:
 | Strong (≥ 10 dB, 104 transmissions) | 36.2 | 6.9 | **0.1** | 9.2 | **0.1** |
 | Start of an over after noise (120) | 30.0 | 4.1 | **0.0** | 4.9 | **0.0** |
 | QSO (386) | 30.2 | 18.5 | **17.8** | 20.2 | **20.0** |
-| QSO partner calls right, of 621 | 358 | 435 | **446** | 414 | **428** |
+| QSO partner calls right, of 621 | 320 | 412 | **421** | 393 | **407** |
 | CQ (325) | 17.9 | 14.2 | **14.5** | 14.3 | **14.1** |
 
 - **H0 against the old app:** better on every corpus (strong −36.1*, start −30.0*, QSO −12.4*,
@@ -186,7 +191,7 @@ code of that day (e9628fd) and today's, it is 162-164 on these seeds.
   | 1 s | +4.5* | +1.1* |
   | 0 s | +13.0* | +2.4* |
 
-  Calls read on the CQ corpus: 146 (3 s), 125 (1 s), 93 (0 s). With no catch-up at all the
+  Calls read on the CQ corpus: 144 (3 s), 120 (1 s), 86 (0 s). With no catch-up at all the
   model runs only 7% fewer steps. The default stays 3 s.
 - **S1's shape taught by H0b, not adopted.** `st96x4` from S1, H0b's checkpoint as the teacher
   (`--teacher models/s3/h0/best.pt`, frozen, its 46 classes as they are) with the KL term on
@@ -204,11 +209,13 @@ code of that day (e9628fd) and today's, it is 162-164 on these seeds.
   | Strong-signal errors (3 corpora) | 3 / 19 / 248 | 4 / 22 / 253 | 8 / 31 / 262* | 2 / 20 / 252 | |
 
   Characters read with no station: 0 for each (S1: 4 an hour). K4 loses `R R` and `E E E E`
-  to one letter as S1's B did; K4r keeps those but drops one letter at the start or end of a
-  callsign. On four new strong corpora (`data/wifi_strong4`-`7`, seeds 1014-1017, 240 scenes,
-  3,073 callsigns): callsigns read wrong S1 2, K4r 6 (+0.13 points, +0.03 to +0.27), H0b 4
-  (+0.07, −0.06 to +0.20); character errors S1 48, K4r 51, H0b 27 (−0.055, significant). K4r's
-  six are all one letter dropped at a word's edge (`JP2X` → `JP2`, `7K7J` → `7K7`, `JE8D` →
-  `E8D`, `JP9HBN` → `P9HBN`, `VE4UU` → `VE4U`); H0b drops the last letter of a call too
-  (`JP2X` → `JP2`, `JG3OX` → `JG3X`), and the smaller student takes that habit on more often.
-  Callsign errors come first, so the CoreS3 keeps S1.
+  to one letter as S1's B did; K4r keeps those but drops letters of callsigns. On four new
+  strong corpora (`data/wifi_strong4`-`7`, seeds 1014-1017, 240 scenes, 3,073 callsigns):
+  callsigns read wrong S1 8, K4r 15 (+0.23 points, +0.07 to +0.40), H0b 5 (−0.10, −0.30 to
+  +0.07); character errors S1 48, K4r 51, H0b 27 (−0.055, significant). Almost
+  all are a letter dropped. S1's are mostly the call's first letter (`JE8D` → `E8D`, `JK0TZ` →
+  `K0TZ`); K4r drops those too and letters anywhere in the call besides (`ZL3XPC`, `BY1ACS`,
+  `HL6DNK`, `K0AEQ` lose a middle letter, `JP2X` → `JP2`, `7K7J` → `7K7`); H0b's are a middle
+  or last letter (`JG3OX` → `JG3X`, `JP2X` → `JP2`). On the first three strong corpora S1 25,
+  K4r 27 (21 and 22 of them in the first seven transmissions of `data/wifi_strong3`, which
+  both lose whole). Callsign errors come first, so the CoreS3 keeps S1.

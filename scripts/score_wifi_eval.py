@@ -88,9 +88,16 @@ def score(manifest: dict, hyp_text: str) -> dict:
                 txs.append(dict(t, scene=si))
     # truth without spaces, with the transmission each character belongs to
     ref_chars, owner, first = [], [], set()
+    call_spans: list[list[tuple[int, int]]] = []   # per transmission: each callsign's [start, end) in ref
     for k, t in enumerate(txs):
         s = t["text"].replace(" ", "")
         first.add(len(ref_chars))
+        spans, p = [], len(ref_chars)
+        for w in t["text"].split():
+            if is_call(w):
+                spans.append((p, p + len(w)))
+            p += len(w)
+        call_spans.append(spans)
         ref_chars += list(s)
         owner += [k] * len(s)
     ref = "".join(ref_chars)
@@ -99,6 +106,13 @@ def score(manifest: dict, hyp_text: str) -> dict:
     err = np.zeros(len(txs))
     got = [[] for _ in txs]
     extra = defaultdict(int)       # scene -> characters written outside any transmission
+    wrong = np.zeros(len(ref) + 1, bool)       # reference character substituted or dropped
+    inserted = np.zeros(len(ref) + 1, bool)    # a character inserted before this one
+    for op, i, j in ops:
+        if op in "sd":
+            wrong[i] = True
+        elif op == "i":
+            inserted[i] = True
     for op, i, j in ops:
         if op == "i":
             # inside a transmission (not before its first character): its own error
@@ -117,9 +131,12 @@ def score(manifest: dict, hyp_text: str) -> dict:
     for k, t in enumerate(txs):
         n_ref = len(t["text"].replace(" ", ""))
         g = "".join(got[k])
-        calls = [w for w in t["text"].split() if is_call(w)]
+        # each time a callsign is sent it counts once, right only if that copy has no error
+        # (a call sent twice is not right because one of the two copies is)
+        spans = call_spans[k]
+        ok = sum(not wrong[a:b].any() and not inserted[a + 1:b].any() for a, b in spans)
         rows.append(dict(scene=t["scene"], t0=t["t0"], n=n_ref, err=int(err[k]), cer=err[k] / max(n_ref, 1),
-                         missed=len(g) < 0.2 * n_ref, calls=len(calls), calls_ok=sum(c in g for c in calls)))
+                         missed=len(g) < 0.2 * n_ref, calls=len(spans), calls_ok=int(ok)))
     return {"rows": rows, "extra": dict(extra), "chars_hyp": len(hyp), "chars_ref": len(ref)}
 
 
