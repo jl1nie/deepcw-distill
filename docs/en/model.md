@@ -63,7 +63,11 @@ them inside, and the export folds them back into the 42 classes above.
 
 ## 3. The spectrogram
 
-1. **Resample to 3200 Hz.** Low-pass below 1600 Hz first (DistillCW uses 1500 Hz).
+1. **Resample to 3200 Hz.** Low-pass below 1600 Hz first (DistillCW uses 1500 Hz), and do not
+   interpolate the low-passed signal linearly onto the 3200 Hz grid: from 8 kHz that leaves an
+   image of a strong tone f at 1600 − f Hz (−30 dB for 900 Hz), enough to make the model read
+   garbage. DistillCW evaluates the filter at each output instant from a table of phase
+   filters (`distillcw_core::resample`).
 2. **Frames.** Frame *i* is centred on sample *i*·48: it covers samples
    [*i*·48 − 128, *i*·48 + 128). For live audio, treat the 128 samples before the start as
    zeros. (Training padded each clip by reflection at both ends, like

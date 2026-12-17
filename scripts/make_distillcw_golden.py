@@ -45,6 +45,17 @@ def main():
         out.append(rs(x[i:i + n])); i += n; k += 1
     x.tofile(OUT / "resample_in.f32")
     np.concatenate(out).astype(np.float32).tofile(OUT / "resample_out.f32")
+    # 8 kHz (the IC-705's network audio): a tone at 700 Hz and a strong one at 900 Hz, whose
+    # image at 700 Hz the linear interpolation used to leave
+    fs8 = 8000
+    t8 = np.arange(int(0.5 * fs8)) / fs8
+    x8 = (0.1 * np.sin(2 * np.pi * 700 * t8) + 0.8 * np.sin(2 * np.pi * 900 * t8)).astype(np.float32)
+    rs, out, i, k = Resampler(fs8), [], 0, 0
+    while i < len(x8):
+        n = BLOCKS[k % len(BLOCKS)]
+        out.append(rs(x8[i:i + n])); i += n; k += 1
+    x8.tofile(OUT / "resample8_in.f32")
+    np.concatenate(out).astype(np.float32).tofile(OUT / "resample8_out.f32")
 
     # pileup audio from the QSO simulator (oracle decoder: no model involved)
     cap = {}

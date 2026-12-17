@@ -1,17 +1,31 @@
 //! Stateful resampler to 3200 Hz (port of `deepcw_gui.audio.Resampler`).
 //!
-//! Windowed-sinc low-pass at the input rate (cutoff 1500 Hz, Blackman window, 8·fs/cutoff
-//! taps), then linear interpolation onto the output grid. Blocks of any size give the same
-//! output as one long block.
+//! Each output sample is the input low-passed (windowed sinc, cutoff 1500 Hz, Blackman window
+//! over 8·fs/cutoff taps) evaluated at the output's own instant, k·step − c input samples
+//! (c = taps / 2, the filter's delay). fs_in/fs_out is rational for every usual rate
+//! (8000/3200 = 5/2, 44100/3200 = 441/32, 48000/3200 = 15), so an output falls at one of L
+//! phases between input samples; the L phase filters (taps + 1 coefficients each) are made
+//! once and picked by integer arithmetic. (Until 2026-12-17 the low-passed signal was
+//! interpolated linearly, which left an image of a strong tone f at 1600 − f Hz, −30 dB for
+//! 900 Hz, with 8 kHz input.) Blocks of any size give the same output as one long block.
 
 use crate::FS;
 
+/// Phases tried for a rational ratio; past this, the nearest of this many.
+const MAX_PHASES: i64 = 256;
+
 pub struct Resampler {
-    step: f64,
-    h: Option<Vec<f32>>,
-    hist: Vec<f32>,
-    pos: f64,
-    prev: f32,
+    /// None: fs_in is already 3200 Hz
+    table: Option<Vec<f32>>,
+    taps1: usize,
+    l: i64,
+    p: i64,
+    c: i64,
+    /// input samples from absolute index `base`
+    buf: Vec<f32>,
+    base: i64,
+    n: i64,
+    k: i64,
 }
 
 impl Resampler {
@@ -22,64 +36,59 @@ impl Resampler {
     pub fn with_cutoff(fs_in: f64, fs_out: f64, cutoff: f64) -> Self {
         let step = fs_in / fs_out;
         if step == 1.0 {
-            return Self { step, h: None, hist: vec![], pos: 1.0, prev: 0.0 };
+            return Self { table: None, taps1: 0, l: 1, p: 1, c: 0, buf: vec![], base: 0, n: 0, k: 0 };
         }
         let taps = ((8.0 * fs_in / cutoff) as usize) | 1;
-        let m = (taps - 1) as f64;
-        let mut h: Vec<f64> = (0..taps)
-            .map(|n| {
-                let k = n as f64 - (taps / 2) as f64;
-                let w = 0.42 - 0.5 * (2.0 * std::f64::consts::PI * n as f64 / m).cos()
-                    + 0.08 * (4.0 * std::f64::consts::PI * n as f64 / m).cos();
-                sinc(2.0 * cutoff / fs_in * k) * w
-            })
-            .collect();
-        let s: f64 = h.iter().sum();
-        h.iter_mut().for_each(|v| *v /= s);
-        Self {
-            step,
-            h: Some(h.into_iter().map(|v| v as f32).collect()),
-            hist: vec![0.0; taps - 1],
-            pos: 1.0,
-            prev: 0.0,
+        let c = (taps / 2) as i64;
+        let l = (1..=MAX_PHASES).find(|&l| (step * l as f64 - (step * l as f64).round()).abs() < 1e-9).unwrap_or(MAX_PHASES);
+        let p = (step * l as f64).round() as i64;
+        let taps1 = taps + 1;
+        let mut table = Vec::with_capacity(l as usize * taps1);
+        for ph in 0..l {
+            let row: Vec<f64> = (0..taps1)
+                .map(|m| {
+                    let t = ph as f64 / l as f64 + c as f64 - m as f64;
+                    if t.abs() > c as f64 {
+                        return 0.0;
+                    }
+                    let w = 0.42
+                        + 0.5 * (std::f64::consts::PI * t / c as f64).cos()
+                        + 0.08 * (2.0 * std::f64::consts::PI * t / c as f64).cos();
+                    sinc(2.0 * cutoff / fs_in * t) * w
+                })
+                .collect();
+            let s: f64 = row.iter().sum();
+            table.extend(row.iter().map(|v| (v / s) as f32));
         }
+        Self { table: Some(table), taps1, l, p, c, buf: vec![0.0; 2 * c as usize], base: -2 * c, n: 0, k: 0 }
     }
 
     pub fn process(&mut self, x: &[f32]) -> Vec<f32> {
-        let Some(h) = &self.h else { return x.to_vec() };
-        let taps = h.len();
-        let mut z = std::mem::take(&mut self.hist);
-        z.extend_from_slice(x);
-        // y[i] = sum_j z[i + j] * h[taps-1-j]  (h is symmetric)
-        let y: Vec<f32> = (0..x.len())
-            .map(|i| z[i..i + taps].iter().zip(h.iter().rev()).map(|(a, b)| a * b).sum())
-            .collect();
-        self.hist = z[z.len() - (taps - 1)..].to_vec();
-        // yy = [prev, y]: index 0 is the previous block's last sample
-        let len_yy = y.len() + 1;
-        let at = |i: usize| if i == 0 { self.prev } else { y[i - 1] };
-        let n_out = ((len_yy as f64 - 1.0 - self.pos) / self.step).floor() as i64 + 1;
-        let last = if y.is_empty() { self.prev } else { y[y.len() - 1] };
-        if n_out <= 0 {
-            self.pos -= y.len() as f64;
-            self.prev = last;
-            return vec![];
+        let Some(table) = &self.table else { return x.to_vec() };
+        self.buf.extend_from_slice(x);
+        self.n += x.len() as i64;
+        let (l, p, c) = (self.l, self.p, self.c);
+        let mut out = Vec::new();
+        loop {
+            let num = self.k * p - c * l;
+            let i = num.div_euclid(l);
+            if i + c + 1 > self.n - 1 {
+                break;
+            }
+            let ph = num.rem_euclid(l) as usize;
+            let first = (i - c - self.base) as usize;
+            let row = &table[ph * self.taps1..(ph + 1) * self.taps1];
+            let acc: f32 = self.buf[first..first + self.taps1].iter().zip(row).map(|(a, b)| a * b).sum();
+            out.push(acc);
+            self.k += 1;
         }
-        let mut out = Vec::with_capacity(n_out as usize);
-        let mut p = self.pos;
-        for k in 0..n_out {
-            p = self.pos + self.step * k as f64;
-            let i = p.floor() as usize;
-            let v = if i + 1 >= len_yy {
-                at(len_yy - 1) as f64
-            } else {
-                let fr = p - i as f64;
-                at(i) as f64 * (1.0 - fr) + at(i + 1) as f64 * fr
-            };
-            out.push(v as f32);
+        // keep what the next output needs
+        let next = (self.k * p - c * l).div_euclid(l) - c;
+        let drop = next - self.base;
+        if drop > 0 {
+            self.buf.drain(..drop as usize);
+            self.base += drop;
         }
-        self.pos = p + self.step - y.len() as f64;
-        self.prev = last;
         out
     }
 }

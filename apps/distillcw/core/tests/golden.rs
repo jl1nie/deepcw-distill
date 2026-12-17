@@ -24,19 +24,22 @@ fn max_diff(a: &[f32], b: &[f32]) -> f32 {
 fn resampler_matches_python() {
     let g = golden();
     let blocks: Vec<usize> = g["blocks"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap() as usize).collect();
-    let x = f32s("resample_in.f32");
-    let want = f32s("resample_out.f32");
-    let mut rs = Resampler::new(48000.0);
-    let (mut out, mut i, mut k) = (vec![], 0, 0);
-    while i < x.len() {
-        let n = blocks[k % blocks.len()].min(x.len() - i);
-        out.extend(rs.process(&x[i..i + n]));
-        i += n;
-        k += 1;
+    for (fs, inp, outp) in [(48000.0, "resample_in.f32", "resample_out.f32"), (8000.0, "resample8_in.f32", "resample8_out.f32")] {
+        let x = f32s(inp);
+        let want = f32s(outp);
+        let mut rs = Resampler::new(fs);
+        let (mut out, mut i, mut k) = (vec![], 0, 0);
+        while i < x.len() {
+            let n = blocks[k % blocks.len()].min(x.len() - i);
+            out.extend(rs.process(&x[i..i + n]));
+            i += n;
+            k += 1;
+        }
+        assert_eq!(out.len(), want.len(), "{fs}");
+        let d = max_diff(&out, &want);
+        println!("resampler {fs} Hz max diff {d:e}");
+        assert!(d < 1e-5, "{fs}");
     }
-    let d = max_diff(&out, &want);
-    println!("resampler max diff {d:e}");
-    assert!(d < 1e-5);
 }
 
 #[test]

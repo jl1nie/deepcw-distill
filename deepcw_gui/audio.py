@@ -1,9 +1,8 @@
 """Audio sources for the GUI: a WAV file or a sound card, both delivered at 3200 Hz.
 
 Resampling is stateful and numpy-only (no scipy in the binaries): a windowed-sinc low-pass
-at the input rate (cutoff 1500 Hz, well above the 400-1200 Hz the model looks at), then
-linear interpolation onto the 3200 Hz grid. The input is oversampled at least 2.5x relative
-to the passband, so the interpolation error stays far below the receiver noise.
+(cutoff 1500 Hz, well above the 400-1200 Hz the model looks at) evaluated at each 3200 Hz
+output instant from a table of phase filters (Resampler).
 """
 from __future__ import annotations
 
@@ -15,38 +14,66 @@ FS = 3200
 
 
 class Resampler:
+    """Stateful resampler to 3200 Hz. Each output sample is the input low-passed (windowed
+    sinc, cutoff 1500 Hz, Blackman window over 8*fs_in/cutoff taps) evaluated at the output's
+    own instant, k*step - c input samples (c = taps // 2, the filter's delay).
+
+    The ratio fs_in/fs_out is rational for every usual rate (8000/3200 = 5/2, 44100/3200 =
+    441/32, 48000/3200 = 15), so an output falls at one of L phases between input samples; the
+    L phase filters (taps + 1 coefficients each) are made once and picked by integer arithmetic.
+    Until 2026-12-17 the low-passed signal was interpolated linearly instead, which left an
+    image of a strong tone f at 1600 - f Hz (-30 dB for 900 Hz) with 8 kHz input (the IC-705's
+    network audio): docs/en/model_family_plan.md, viewpoint 4. Blocks of any size give the same
+    output as one long block."""
+
+    MAX_PHASES = 256
+
     def __init__(self, fs_in: float, fs_out: float = FS, cutoff: float = 1500.0):
         self.fs_in, self.fs_out = float(fs_in), float(fs_out)
         self.step = self.fs_in / self.fs_out          # input samples per output sample
         if self.step == 1.0:
-            self.h = None
-        else:
-            taps = int(8 * self.fs_in / cutoff) | 1
-            k = np.arange(taps) - taps // 2
-            h = np.sinc(2 * cutoff / self.fs_in * k) * np.blackman(taps)
-            self.h = (h / h.sum()).astype(np.float32)
-            self.hist = np.zeros(taps - 1, np.float32)
-        self.pos = 1.0                                 # next output position in yy (index 0 = previous block's last sample)
-        self.prev = np.zeros(1, np.float32)            # last filtered sample of the previous block
+            self.table = None
+            return
+        taps = int(8 * self.fs_in / cutoff) | 1
+        c = taps // 2
+        L = next((l for l in range(1, self.MAX_PHASES + 1)
+                  if abs(self.step * l - round(self.step * l)) < 1e-9), self.MAX_PHASES)
+        self.L, self.P, self.c = L, int(round(self.step * L)), c
+        m = np.arange(taps + 1)
+        t = np.arange(L)[:, None] / L + c - m[None, :]          # time from the tap to the output
+        w = np.where(np.abs(t) <= c, 0.42 + 0.5 * np.cos(np.pi * t / c) + 0.08 * np.cos(2 * np.pi * t / c), 0.0)
+        h = np.sinc(2 * cutoff / self.fs_in * t) * w
+        self.table = (h / h.sum(1, keepdims=True)).astype(np.float32)
+        self.buf = np.zeros(2 * c, np.float32)        # zeros before the input: the first output's taps
+        self.base = -2 * c                            # absolute index of buf[0]
+        self.n = 0                                    # input samples received
+        self.k = 0                                    # next output
 
     def __call__(self, x: np.ndarray) -> np.ndarray:
         x = np.asarray(x, np.float32)
-        if self.h is None:
+        if self.table is None:
             return x
-        z = np.concatenate([self.hist, x])
-        y = np.convolve(z, self.h, mode="valid")       # len(x) samples, delayed by taps//2
-        self.hist = z[-(len(self.h) - 1):]
-        # y[-1] of the previous block sits at index 0 of yy, so positions run from 0
-        yy = np.concatenate([self.prev, y])
-        n_out = int(np.floor((len(yy) - 1 - self.pos) / self.step)) + 1
-        if n_out <= 0:
-            self.pos -= len(y)
-            self.prev = yy[-1:]
+        self.buf = np.concatenate([self.buf, x])
+        self.n += len(x)
+        L, P, c = self.L, self.P, self.c
+        # output k sits at (k*P - c*L) / L input samples; it needs input up to floor of that + c + 1
+        k_end = self.k
+        while ((k_end * P - c * L) // L) + c + 1 <= self.n - 1:
+            k_end += 1
+        if k_end == self.k:
             return np.zeros(0, np.float32)
-        p = self.pos + self.step * np.arange(n_out)
-        out = np.interp(p, np.arange(len(yy)), yy).astype(np.float32)
-        self.pos = p[-1] + self.step - len(y)
-        self.prev = yy[-1:]
+        num = np.arange(self.k, k_end, dtype=np.int64) * P - c * L
+        i, ph = num // L, num % L
+        first = i - c - self.base                     # buf index of each output's first tap
+        win = self.buf[first[:, None] + np.arange(2 * c + 2)[None, :]]
+        out = np.einsum("ij,ij->i", win, self.table[ph]).astype(np.float32)
+        self.k = k_end
+        # keep what the next output needs
+        nxt = ((self.k * P - c * L) // L) - c
+        drop = nxt - self.base
+        if drop > 0:
+            self.buf = self.buf[drop:]
+            self.base += drop
         return out
 
 

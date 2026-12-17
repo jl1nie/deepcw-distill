@@ -318,6 +318,26 @@ metrics against the previous H0 and S1: strong 4 → 2 and 7 → 3 errors; lead 
 decodes as before (a step 288 ms at worst). Left: the garbage scene (a strong carrier 190 Hz
 off the lock with AGC mid), shared by every model.
 
+**The garbage scene was the resampler (2026-12-17).** Not the models: the scene alone, or with
+noise before or after it, and with the lock fixed, gave the same garbage, and stronger carriers
+further off did not. In the audio at the decoder's input there was a weak tone at 707 Hz, the
+lock's frequency, that the 8 kHz recording does not have: an image of the 891.8 Hz carrier at
+1600 − 891.8 Hz. The resampler (`deepcw_gui/audio.py`, `core/src/resample.rs`,
+`tiny/src/resample.rs`) low-passed at 1500 Hz and then interpolated linearly onto the 3200 Hz
+grid; at 8 kHz the interpolation leaves the image at 8000 − f, which folds to 1600 − f: −40 dB
+for 500 Hz, −30 dB for 900 Hz, −23 dB for 1300 Hz (44.1 kHz −61 to −80 dB, 48 kHz none, the
+ratio being whole). With AGC pulling the noise down under the carrier, the −30 dB image stood
+above the noise at the pitch. This touches the IC-705's network audio (8 kHz, the CoreS3) and
+the Wi-Fi corpora (8 kHz); the app's 48 kHz sound card and the training data (made at 3200 Hz)
+are not touched. Now each output sample is the low-passed input evaluated at its own instant,
+from a table of phase filters (8 kHz: 2 phases of 44 coefficients, fewer products than before);
+images −118 dB or lower at every rate tried. The three ports agree (golden data now has an
+8 kHz case). H0 and S1 again, `decode_stream`, paired against the old resampler: first carrier
+corpus 64 → 0 and 64 → 4 characters an hour, second 10 → 2 and 6 → 0; strong, lead unchanged
+(2 and 3 errors; 0); QSO +0.0 (−0.2 to +0.1) and +0.2 (−0.1 to +0.6); CQ +0.1 (−0.1 to +0.3)
+and +0.0 (−0.2 to +0.2). S1's QSO rises in two cells (QRM 50-150 Hz +0.3, SNR 0-10 dB +0.6,
+intervals just above 0), on one corpus only, so by the plan's rule it does not count.
+
 **Viewpoint 5: recovery (2026-12-17).** `scripts/recovery.py`: one station (keyer, 18-30 WPM,
 0 to +15 dB) sends about 30 s; 6-14 s in, a burst of static (0.5-2 s), an unkeyed carrier
 within 20 Hz of it and up to 3 times its level (1-5 s), or a 30 dB fade (1-4 s). Recovery is
