@@ -442,5 +442,18 @@ over Wi-Fi, stored in NVS), never compiled in.
   (`docs/en/model_family_plan.md`, viewpoint 4; fewer products than before). S1 (the carrier
   fine-tune) with it, 20 minutes of the CQ corpus via `fake_radio`: one login, over 0.8 s
   behind for about 85 s (2.9 s at most), as before; 65 transmissions, board 10.9%, host 11.4%.
+- Stage 4, the partner by its last word (2026-12-17, host). On the QSO corpus most errors with
+  another station within 150 Hz are the lock's, not the model's: transmissions where the lock
+  sat over 25 Hz off the wanted station for most of the time (30 of 277 with a log line in
+  them) hold 42% of H0's errors, and with the channel at the true frequency the cells read
+  19.4% (within 50 Hz) and 12.4% (50-150 Hz) against 31.1% and 21.0%. Waiting for the partner
+  (`--partner --partner-hold 1.5`) wins those back but loses the CQ corpus (S1 QSO −3.8, CQ
+  +2.9; H0 −1.7, +2.2). `partner_turnover` (`--turnover`) keeps the partner only when the last
+  word read from it hands the turn back (K, BK, KN, or a call alone); after TU, 73, 5NN or E E
+  its QSO is over and our CQ follows. S1: QSO −1.7 (−3.7 to −0.2), CQ +0.0 (−0.7 to +1.1);
+  H0: QSO −2.0 (−4.0 to −0.5), CQ +0.9 (−0.2 to +2.6). Keeping it unless the last word closes
+  the QSO (a misread word keeps it) did better on S1's QSO (−3.1) but worse on CQ (+0.9, +0.8
+  against `--turnover`), so it was dropped. The CoreS3 now runs with `keep_partner`,
+  `partner_hold_s` 1.5 and `partner_turnover` (built, not yet run on the board).
 - Stage 4, first plan: the IC-705 client is tested on the host against a simulated radio, then against
   the IC-705.

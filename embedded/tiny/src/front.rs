@@ -167,6 +167,12 @@ pub struct Config {
     /// interferer). 0: left at the first detection without it. Only a station some text was
     /// read from before our transmission is kept.
     pub partner_hold_s: f64,
+    /// with `keep_partner`: keep the partner only when the last word read from it before we
+    /// went back on receive hands the turn to us and expects it back (K, BK, KN, or its call
+    /// alone, a caller's answer): after `TU`, `73`, `5NN` or `E E` its QSO is over and the next
+    /// station may call anywhere (our CQ). The word is the one read when we are back on
+    /// receive, so the decoder's tail after our key-down (`tx_tail_s`) has written it.
+    pub partner_turnover: bool,
     /// choose the strongest station within `pitch_hz` of the pitch (the one most likely to be
     /// copied; callers answer a CQ within some 100 Hz), not the one nearest the pitch. The
     /// snap after a dial move still takes the nearest (the operator tuned to it).
@@ -214,7 +220,7 @@ pub struct Config {
 
 impl Default for Config {
     fn default() -> Self {
-        Self { bw: 50.0, lo: 400.0, hi: 1200.0, thresh_db: 6.0, release: 5.0, afc: 0.3, pitch: None, pitch_hz: 100.0, keep: 4.0, nudge: 50.0, strong_db: 0.0, strong_cq: true, window_only: true, tx_tail_s: 1.5, hurry_s: 1.5, shed_s: 4.0, reselect_s: 3.0, keep_partner: false, partner_hold_s: 0.0, strongest: false, decide_after_s: 0.0, switch_db: 1.0, accumulate: false, lead: true, rx_at_pitch: false, early_keep_hz: 20.0, lead_relock: false, fixed: false }
+        Self { bw: 50.0, lo: 400.0, hi: 1200.0, thresh_db: 6.0, release: 5.0, afc: 0.3, pitch: None, pitch_hz: 100.0, keep: 4.0, nudge: 50.0, strong_db: 0.0, strong_cq: true, window_only: true, tx_tail_s: 1.5, hurry_s: 1.5, shed_s: 4.0, reselect_s: 3.0, keep_partner: false, partner_hold_s: 0.0, partner_turnover: false, strongest: false, decide_after_s: 0.0, switch_db: 1.0, accumulate: false, lead: true, rx_at_pitch: false, early_keep_hz: 20.0, lead_relock: false, fixed: false }
     }
 }
 
@@ -438,6 +444,9 @@ pub struct Single<'a> {
     partner_seen: bool,
     /// characters read since the last lock
     chars: usize,
+    /// the word being read on this lock and the last whole one (`partner_turnover`)
+    word: Vec<u8>,
+    last_word: Vec<u8>,
     /// power seen per station since back on receive: (Hz, summed power)
     acc: Vec<(f64, f64)>,
     /// the operator asked for the next station (`next`): it may lie outside the window
@@ -516,6 +525,8 @@ impl<'a> Single<'a> {
             on_partner: false,
             partner_seen: false,
             chars: 0,
+            word: Vec::new(),
+            last_word: Vec::new(),
             acc: Vec::new(),
             asked_next: false,
             last_peaks: Vec::new(),
@@ -734,6 +745,7 @@ impl<'a> Single<'a> {
     /// word gap and the model gave none (the model sometimes runs words together).
     fn add_char(&mut self, ch: u8, prob: f32, t: f64) {
         if ch == b' ' {
+            self.end_word();
             self.last_char = None;
             if self.last_out != b' ' && self.last_out != b'\n' {
                 self.out.push((b' ', prob));
@@ -744,6 +756,7 @@ impl<'a> Single<'a> {
         if let Some(prev) = self.last_char {
             let dt = t - prev;
             if dt > self.gap_s() {
+                self.end_word();
                 if self.last_out != b' ' && self.last_out != b'\n' {
                     self.out.push((b' ', 1.0));
                 }
@@ -755,6 +768,9 @@ impl<'a> Single<'a> {
             }
         }
         self.last_char = Some(t);
+        if self.word.len() < 16 {
+            self.word.push(ch);
+        }
         self.chars += 1;
         self.last_out = ch;
         self.out.push((ch, prob));
@@ -991,6 +1007,19 @@ impl<'a> Single<'a> {
         }
     }
 
+    fn end_word(&mut self) {
+        if !self.word.is_empty() {
+            self.last_word = core::mem::take(&mut self.word);
+        }
+    }
+
+    /// Whether the last word read on this lock hands the turn back (`partner_turnover`).
+    fn turnover(&self) -> bool {
+        let w = if self.word.is_empty() { &self.last_word } else { &self.word };
+        let w = core::str::from_utf8(w).unwrap_or("");
+        matches!(w, "K" | "BK" | "KN") || is_call(w)
+    }
+
     /// Lock onto f (Hz), from now on (pinned: it stays until replaced); catches up on the
     /// last 3 s except the `cur` newest samples.
     fn lock(&mut self, f: f64, pinned: bool, cur: usize) {
@@ -1000,6 +1029,8 @@ impl<'a> Single<'a> {
         self.on_partner = false;
         self.partner_seen = false;
         self.chars = 0;
+        self.word.clear();
+        self.last_word.clear();
         self.settled = false;
         self.dial_off = 0.0;
         self.f = Some(f);
@@ -1076,6 +1107,9 @@ impl<'a> Single<'a> {
             self.tx_at = self.t();
         }
         if !on {
+            if self.cfg.partner_turnover && !self.turnover() {
+                self.partner = None;
+            }
             self.after_tx = true;
             self.tx_ends += 1;
             self.f = None;

@@ -78,3 +78,15 @@ H0 on the QSO corpus:
 - co-channel QRM within 50 Hz: 31.4%.
 
 Every model is about the same on both, so they set the next work.
+
+- **QRM within 150 Hz is mostly the front end's.** With the channel at the wanted station's
+  true frequency (clips around each transmission, whole-clip noise estimate), H0 reads 19.4%
+  within 50 Hz and 12.4% at 50-150 Hz, against 31.1% and 21.0% through the CoreS3's front end;
+  the transmissions where the lock sat on another station hold 42% of all errors. Keeping the
+  QSO partner by its last word (`esp32.md`, stage 4) takes QSO from 20.0% to 18.3% (S1) and
+  17.8% to 15.8% (H0), CQ unchanged.
+- **Weak signals are the model's.** With the true frequency H0 still reads 27.7% below −5 dB,
+  and the teacher does worse (35.5%), so distilling harder will not help. Below −5 dB the
+  errors gather where the noise floor moves: AGC fast or mid 34% against slow 20%, noise in
+  steps 35% against flat 24%, poor fading 43%. The training clips have fading and QRN but no
+  AGC and no noise steps.
