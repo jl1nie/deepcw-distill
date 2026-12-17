@@ -56,6 +56,11 @@ def main() -> None:
     ap.add_argument("--qso", type=int, default=0,
                     help="S3 QSO scenes: one chaser taking turns with us (rigsim.qso_conditions)")
     ap.add_argument("--tune", type=int, default=0, help="tuning scenes: the operator goes from station to station")
+    ap.add_argument("--strong", type=int, default=0,
+                    help="strong-signal scenes: +20 dB, clean, a keyer at 20-45 WPM, overs with prosigns")
+    ap.add_argument("--lead", type=int, default=0,
+                    help="lead triples: one over after ~4 s of noise, after 13 s more noise, and after a "
+                         "13 s carrier, from the same seed (scored by compare_models.py's 'before')")
     ap.add_argument("--freq", type=int, default=7_023_000, help="the dial at the start of each tuning scene, Hz (dial.txt)")
     ap.add_argument("--dur", type=float, default=90.0, help="length of each scene, s")
     ap.add_argument("--pitch", type=float, default=700.0,
@@ -76,26 +81,35 @@ def main() -> None:
     plan += [(f"hard{i:02d}", rigsim.hard_conditions(r)) for i in range(a.hard)]
     plan += [(f"tune{i:02d}", rigsim.tune_conditions(r)) for i in range(a.tune)]
     plan += [(f"qso{i:02d}", rigsim.qso_conditions(r)) for i in range(a.qso)]
+    plan += [(f"strong{i:02d}", rigsim.strong_conditions(r)) for i in range(a.strong)]
+    for i in range(a.lead):
+        c = rigsim.lead_conditions(r)
+        plan += [(f"lead{i:02d}{tag}", {**c, "pair": i, "lead": kind, "lead_s": s})
+                 for tag, kind, s in (("n0", "noise", 0.0), ("n13", "noise", 13.0), ("c13", "carrier", 13.0))]
     parts, scenes, t = [], [], 0.0
     txrx: list[tuple[float, float]] = []
     dial: list[tuple[float, float]] = []
     for i, (name, cond) in enumerate(plan):
         make = (rigsim.make_cq_scene if name.startswith("cq") else
                 rigsim.make_hard_scene if name.startswith(("hard", "qso")) else
-                rigsim.make_tune_scene if name.startswith("tune") else rigsim.make_scene)
-        sc = make(np.random.default_rng([a.seed, i]), cond, a.dur, a.pitch)
+                rigsim.make_tune_scene if name.startswith("tune") else
+                rigsim.make_lead_scene if name.startswith(("strong", "lead")) else rigsim.make_scene)
+        # the scenes of a lead triple share their seed; a lead scene is cut after its last over
+        seed = [a.seed, 100_000 + cond["pair"]] if "pair" in cond else [a.seed, i]
+        sc = make(np.random.default_rng(seed), cond, a.dur, a.pitch)
+        dur = len(sc.audio) / rigsim.FS
         txrx += [(t + t0, t + t1) for t0, t1 in sc.ours]
         dial += [(t + t0, a.freq + f) for t0, f in sc.dial]
         parts.append(sc.audio)
         m = sc.manifest()
-        m.update(name=name, offset_s=round(t, 3), dur_s=a.dur)
+        m.update(name=name, offset_s=round(t, 3), dur_s=round(dur, 3))
         scenes.append(m)
         if a.per_scene:
             write_wav(out / f"{i:02d}_{name.replace('=', '_')}.wav", sc.audio)
         n_t = sum(1 for x in sc.txs if x.target)
         print(f"{i:2d} {name:20s} {n_t} transmissions, {sum(len(x.text) for x in sc.txs if x.target)} chars"
               f"{', clipped %.2f%%' % (100 * sc.clipped) if sc.clipped else ''}")
-        t += a.dur
+        t += dur
     write_wav(out / "stream.wav", np.concatenate(parts))
     if dial:
         (out / "dial.txt").write_text("".join(f"{t0:.3f} {f:.0f}\n" for t0, f in dial))

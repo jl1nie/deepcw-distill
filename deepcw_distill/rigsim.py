@@ -502,6 +502,65 @@ def random_conditions(r: np.random.Generator) -> dict:
     return c
 
 
+# ---------------------------------------------------------------------------- clean overs after a lead
+# For docs/en/model_family_plan.md section 6: strong signals (primary metric 1) and what came
+# before a transmission (primary metric 3). One station, a keyer, no fading, QRN or QRM; the
+# scene is cut 3.5 s after its last over, so the next scene's lead is what the decoder heard.
+
+def strong_conditions(r: np.random.Generator) -> dict:
+    """Overs with prosigns from a strong, clean station (+20 dB) at 20-45 WPM, 2-6 s apart."""
+    return {**BASELINE, "family": "strong", "snr": 20.0, "wpm": float(r.uniform(20, 45)),
+            "lead": "noise", "lead_s": 0.0, "overs": 0}
+
+
+def lead_conditions(r: np.random.Generator) -> dict:
+    """One over at -3..+20 dB and 16-28 WPM. The caller sets `lead` (noise: nothing keyed;
+    carrier: the station's unkeyed tune-up on its own frequency, then 1 s of nothing) and
+    `lead_s`; built from the same seed, leads of different lengths give the same over."""
+    return {**BASELINE, "family": "lead", "snr": float(r.uniform(-3, 20)), "wpm": float(r.uniform(16, 28)),
+            "lead": "noise", "lead_s": 0.0, "overs": 1}
+
+
+def make_lead_scene(r: np.random.Generator, cond: dict, dur: float = 90.0, pitch: float = 700.0) -> Scene:
+    """Overs after `cond["lead_s"]` s of `cond["lead"]`; all `cond["overs"]` (0: as many as fit
+    in `dur`). Every draw that shapes the overs comes before anything the lead changes, and the
+    noise is drawn for the full `dur`, so a pair differs only by the lead."""
+    n = int(dur * FS)
+    sigma = 1.0
+    # on the pitch: the operator has tuned the station in, and every scene's station sits where
+    # the last one did, so the front end's lock is not moved between scenes (that is its test)
+    st = _Station(0, synth.callsign(r), pitch, float(cond["snr"]),
+                  draw_fist(r, cond["keying"], float(cond["wpm"])), FADING["none"], True)
+    other = synth.callsign(r)
+    sig = np.zeros(n, np.float32)
+    txs: list[Tx] = []
+    lead_s = float(cond["lead_s"])
+    t, k = lead_s + 0.5, 0
+    while t < dur - 4 and (cond["overs"] == 0 or k < cond["overs"]):
+        t, length = _lay_over(r, sig, txs, st, other, k == 0, t, dur)
+        t += length + float(r.uniform(2, 6))
+        k += 1
+    drift = float(r.uniform(-2, 2))
+    phase0 = r.random() * 2 * np.pi
+    if cond["lead"] == "carrier" and lead_s > 1.5:
+        a, b = int(0.3 * FS), int((lead_s - 1.0) * FS)
+        ramp = np.minimum(1.0, np.minimum(np.arange(b - a), np.arange(b - a)[::-1]) / (0.004 * FS))
+        sig[a:b] = ramp.astype(np.float32)
+    tt = np.arange(n) / FS
+    car = np.sin(2 * np.pi * np.cumsum(st.f0 + drift * tt / dur) / FS + phase0).astype(np.float32)
+    ps = sigma ** 2 * 10 ** (st.snr / 10) * 2500.0 / (FS / 2)
+    rx = sig * car * np.float32(math.sqrt(4 * ps))
+    y, rig_info = _rig(r, rx, cond, pitch, sigma)
+    end = int(min(n, (max(x.t1 for x in txs) + 3.5) * FS)) if txs else n
+    y = y[:end]
+    clipped = float(np.mean(np.abs(y) >= 1.0))
+    y = np.clip(y, -1.0, 1.0)
+    info = dict(cond, stations=[dict(idx=0, call=st.call, f0=round(st.f0, 1), snr=st.snr, target=True,
+                                     keying=st.fist.kind, wpm=round(st.fist.wpm, 1))], **rig_info)
+    txs.sort(key=lambda x: x.t0)
+    return Scene(y.astype(np.float32), pitch, info, txs, clipped)
+
+
 # ---------------------------------------------------------------------------- running CQ
 
 CQ_FADING = ["none", "good", "moderate", "poor", "deep_qsb"]

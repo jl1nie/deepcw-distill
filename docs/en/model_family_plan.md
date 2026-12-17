@@ -197,6 +197,26 @@ device's channel, no interference): radio filter 300 / 500 / 1000 Hz; decoder ch
 cross; a cross of two factors only where each moves CER beyond its interval. Wider channels (200 Hz,
 the whole view) are outside training and not used to judge anything.
 
+**Tools built (2026-12-17).** Of the tools above, only what the existing ones could not
+measure: `make_wifi_eval.py --strong N` (primary metric 1: +20 dB, clean, a keyer at 20-45 WPM,
+overs with prosigns 2-6 s apart; `data/wifi_strong`, 30 scenes, seed 808) and `--lead N`
+(primary metric 3: one over after ~4 s of noise, after 13 s more, and after a 13 s carrier, from
+the same seed; `data/wifi_lead`, 40 triples, seed 909); both put the station on the pitch so the
+front end's lock is not moved between scenes. `compare_models.py` gained the factors `before`
+(seconds since the wanted station's previous transmission, our muted transmissions left out)
+and `qrm` (distance to the nearest other station or carrier), and error counts. Not built: the
+decoder-channel sweep (the app and the CoreS3 both use 50 Hz), the 300 Hz radio filter, the
+continuous evaluator through the app's front end (the winner only, step 5).
+
+**Found with them: the start of an over after a short gap is lost.** `s3L2`, reset off: 13 s
+of noise before an over, 0 errors in 40 overs; the same overs ~4 s after another over, 7.7% CER;
+the strong corpus 7.5%, nearly all of it the first ~1 s of overs that start 2-6 s after the
+previous one ended (`G0ZNZ DE` read as `NZ DE`), and no word space for the gap. It is the model:
+`--fixed` (no lock decisions) changes nothing, and running a whole scene at once with whole-scene
+normalisation (as in training) loses the same characters. The app's `st120la` loses about 5 s.
+Why is being checked (hypotheses first); the candidates' recipe will likely need clips with
+gaps of a few seconds between labelled text.
+
 ## 7. Not in this plan
 
 **Audio-only front end.** The CoreS3's front end uses the radio's transmit state (`front.rs`
