@@ -1,8 +1,9 @@
 # Plan: one decoder design in two sizes (host and CoreS3)
 
 Status: planned 2026-12-17; revised the same day to measure only what can tell candidates
-apart and to answer from existing models what they can answer. Not started.
-[rocm_speed_plan.md](rocm_speed_plan.md) comes first, because it shortens the training runs here.
+apart and to answer from existing models what they can answer. Step 1 stopped (no speed gain,
+[rocm_speed_plan.md](rocm_speed_plan.md)); step 2 answered from the existing corpus (below):
+the reach is 2 past chunks and step 3 is skipped.
 
 ## 1. The problem
 
@@ -101,6 +102,19 @@ Each step says what decides the next.
    - `s3d96` as well, for the CoreS3 baseline.
    Decides: if `s3L2` is not worse at low speed (the upper end of the paired interval below
    +1.0 point), the reach is 2 past chunks for both sizes and step 3 is skipped.
+
+   **Result (2026-12-17), from `data/wifi_qso` as it is.** Before building the slow corpus,
+   the existing QSO corpus was decoded with both models (`decode_stream`, int8; logs
+   `host_app_reset4`, `host_s3L2_noreset`). Its transmissions under 18 WPM are keyer (14-18)
+   and hand (10-18), no bug (`rigsim.WPM_HARD`). `s3L2` without the reset against the app's
+   `st120la` with it: all 29.9 → 18.6% (−11.3, −14.2 to −8.7); under 18 WPM (86 transmissions)
+   42.5 → 24.3% (−18.2, −23.6 to −13.0); hand keying −17.7 (−23.1 to −12.2); every factor value
+   but transmissions under 6 s (−0.7, −4.2 to +2.8) better outside its interval. The upper end
+   at low speed is far below +1.0, so the speed-range corpus is not needed for this decision.
+   The recipes differ, so this does not say how much of the gain is the reach; the decision
+   does not need that. The +2.8 seen earlier was `s3_L10` against `s3_L2`, both on the S3
+   recipe, and those runs are gone. `s3d96` (the CoreS3 baseline) was not decoded here; it
+   decides nothing at this step.
 3. **Only if step 2 shows a loss: reach alone.** From the app's `st120la`, two fine-tunes with
    the same recipe, seed and steps, at 2 and at 4 past chunks (6.3 and 10.1 s), scored as in
    step 2 with the reset off. A second seed only if the difference is within twice its interval.
