@@ -162,3 +162,53 @@ code of that day (e9628fd) and today's, it is 162-164 on these seeds.
 - **What is left is the model's.** Every picker rule trades a wrong call for an AGN? or the
   other way: the calls copied wrong next to another caller within 60 Hz are wrong in the
   copy itself. 190-200 QSO/h needs the decoder to read those better.
+- **A pileup fine-tune of H0b, not adopted (2026-12-17).** H0b 4k steps more on the
+  skimmer's scenes (`--scene-mix skimmer`, `runs/train_pile.sh`): A plain, B with 30% zero-beat
+  pileups (`--zerobeat-frac 0.3 --zb-no-kd`). Demo against H0b: A +1.2 and −4.0 QSO/h (10 and 3
+  callers), B +4.8 and +0.6, every interval across 0. Strong-signal errors rose on all three
+  corpora (A 1 → 4, 24 → 32, 247 → 250; B 1 → 3, 24 → 27, 247 → 250).
+
+## CoreS3: H0b on the board, the catch-up, S1 taught by H0b (2026-12-18)
+
+- **H0b runs on the CoreS3 but falls further behind.** 20 minutes of the CQ corpus over the
+  network (fake_radio), the board's front end: 312 ms a model step against S1's 251 ms; over
+  0.8 s behind for 136 s in all (S1: 83 s), over 2 s for 36 s, 3.7 s at most (S1: 3.0 s). On
+  the host with the board's settings H0b reads CQ as S1 (14.1 against 14.2%) and QSOs better
+  (16.4 against 18.3%). The CoreS3 keeps S1.
+- **The catch-up is needed.** On a lock the front end replays the last 3 s of the new channel
+  (`Config::catchup_s`, `decode_stream --catchup S`); that burst of model steps is what puts
+  the decoder behind. Shorter, on the host with the board's settings (S1, CER against 3 s):
+
+  | Catch-up | CQ | QSO |
+  |---|---|---|
+  | 2 s | +0.2 | ±0 |
+  | 1.5 s | +0.3* | ±0 |
+  | 1 s | +4.5* | +1.1* |
+  | 0 s | +13.0* | +2.4* |
+
+  Calls read on the CQ corpus: 146 (3 s), 125 (1 s), 93 (0 s). With no catch-up at all the
+  model runs only 7% fewer steps. The default stays 3 s.
+- **S1's shape taught by H0b, not adopted.** `st96x4` from S1, H0b's checkpoint as the teacher
+  (`--teacher models/s3/h0/best.pt`, frozen, its 46 classes as they are) with the KL term on
+  the long clips too (`--kd-long`, `--kd-delay 0`: both models see one chunk ahead), otherwise
+  S1's B recipe (`runs/train_kdh0.sh`, `runs/train_kdh0r.sh`). K4: 4k steps; K12: 12k steps;
+  K4r: K4 with words sent twice (`--long-repeat 0.3`). Against S1, same front end:
+
+  | | S1 | K4 | K12 | K4r | H0b |
+  |---|---|---|---|---|---|
+  | QSO corpus | 20.0 | 18.3* | 17.5* | 17.7* | |
+  | CQ corpus | 14.1 | 14.1 | 14.0 | 14.0 | |
+  | −8 dB, poor fading | 23.1 | 17.5 | 16.2 | 16.6 | 18.8 |
+  | −8 dB, flutter | 70.6 | 40.7 | 35.0 | 40.1 | 40.3 |
+  | −8 dB, QRN | 9.8 | 6.3 | 6.9 | 5.9 | 7.6 |
+  | Strong-signal errors (3 corpora) | 3 / 19 / 248 | 4 / 22 / 253 | 8 / 31 / 262* | 2 / 20 / 252 | |
+
+  Characters read with no station: 0 for each (S1: 4 an hour). K4 loses `R R` and `E E E E`
+  to one letter as S1's B did; K4r keeps those but drops one letter at the start or end of a
+  callsign. On four new strong corpora (`data/wifi_strong4`-`7`, seeds 1014-1017, 240 scenes,
+  3,073 callsigns): callsigns read wrong S1 2, K4r 6 (+0.13 points, +0.03 to +0.27), H0b 4
+  (+0.07, −0.06 to +0.20); character errors S1 48, K4r 51, H0b 27 (−0.055, significant). K4r's
+  six are all one letter dropped at a word's edge (`JP2X` → `JP2`, `7K7J` → `7K7`, `JE8D` →
+  `E8D`, `JP9HBN` → `P9HBN`, `VE4UU` → `VE4U`); H0b drops the last letter of a call too
+  (`JP2X` → `JP2`, `JG3OX` → `JG3X`), and the smaller student takes that habit on more often.
+  Callsign errors come first, so the CoreS3 keeps S1.

@@ -199,6 +199,8 @@ pub struct Config {
     /// decode at the pitch only: the channel never moves (no AFC), no station is chosen or
     /// switched to; after our TX it starts afresh there (with `lead`)
     pub fixed: bool,
+    /// how much of the new channel's past audio a lock catches up on (s, at most 3)
+    pub catchup_s: f64,
     /// `strongest` compares the power each station has shown since we went back on receive
     /// (summed over the detections), not one detection's: a single look catches one station
     /// in a dah and another between characters
@@ -220,7 +222,7 @@ pub struct Config {
 
 impl Default for Config {
     fn default() -> Self {
-        Self { bw: 50.0, lo: 400.0, hi: 1200.0, thresh_db: 6.0, release: 5.0, afc: 0.3, pitch: None, pitch_hz: 100.0, keep: 4.0, nudge: 50.0, strong_db: 0.0, strong_cq: true, window_only: true, tx_tail_s: 1.5, hurry_s: 1.5, shed_s: 4.0, reselect_s: 3.0, keep_partner: false, partner_hold_s: 0.0, partner_turnover: false, strongest: false, decide_after_s: 0.0, switch_db: 1.0, accumulate: false, lead: true, rx_at_pitch: false, early_keep_hz: 20.0, lead_relock: false, fixed: false }
+        Self { bw: 50.0, lo: 400.0, hi: 1200.0, thresh_db: 6.0, release: 5.0, afc: 0.3, pitch: None, pitch_hz: 100.0, keep: 4.0, nudge: 50.0, strong_db: 0.0, strong_cq: true, window_only: true, tx_tail_s: 1.5, hurry_s: 1.5, shed_s: 4.0, reselect_s: 3.0, keep_partner: false, partner_hold_s: 0.0, partner_turnover: false, strongest: false, decide_after_s: 0.0, switch_db: 1.0, accumulate: false, lead: true, rx_at_pitch: false, early_keep_hz: 20.0, lead_relock: false, fixed: false, catchup_s: 3.0 }
     }
 }
 
@@ -1061,7 +1063,8 @@ impl<'a> Single<'a> {
             self.dec.restart();
         }
         // hurried: 1.5 s, the least that still gives the noise lead below its 1 s to measure
-        let mut h = self.recent(if self.hurry { 3 * FS / 2 } else { HIST });
+        let full = ((self.cfg.catchup_s * FS as f64) as usize).min(HIST);
+        let mut h = self.recent(if self.hurry { full.min(3 * FS / 2) } else { full });
         h.truncate(h.len().saturating_sub(cur));
         // The model was only ever taught clips that open with noise; started in the middle of
         // a transmission it can stay silent for good (its resets replay from the middle

@@ -33,7 +33,12 @@ from .teacher import load_teacher
 
 def parse_args():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--teacher", default="third_party/deepcw-engine/model.onnx")
+    ap.add_argument("--teacher", default="third_party/deepcw-engine/model.onnx",
+                    help="DeepCW's ONNX, or a checkpoint of ours (.pt, e.g. models/s3/h0/best.pt: a streaming "
+                         "model run over the whole clip, whose chunk masks give the streaming output)")
+    ap.add_argument("--kd-long", action="store_true",
+                    help="the KL term on the long clips too (a .pt teacher with a short reach reads them; "
+                         "DeepCW's 12 s window does not)")
     ap.add_argument("--preset", default="s128x6",
                     help="s128x6 / s128x4 / s96x6 / s64x6 (from scratch), svdR e.g. svd48 (teacher factorised "
                          "to rank R), st96 / st128 (streaming)")
@@ -340,7 +345,16 @@ def main():
     cfg = make_config(a.preset, d_model=a.d_model, num_layers=a.layers, num_heads=a.heads,
                       attn_left=a.attn_left, attn_right=a.attn_right, chunk=a.chunk, left_chunks=a.left_chunks,
                       num_classes=46 if a.prosign_tokens else None)
-    teacher = load_teacher(a.teacher).to(device)
+    if a.teacher.endswith(".pt"):
+        from .export import load_checkpoint
+        teacher = load_checkpoint(a.teacher)
+        for p in teacher.parameters():
+            p.requires_grad_(False)
+        teacher = teacher.to(device)
+    else:
+        teacher = load_teacher(a.teacher).to(device)
+    if a.kd_long and not a.teacher.endswith(".pt"):
+        raise SystemExit("--kd-long needs a .pt teacher (DeepCW cannot read the long clips)")
     if cfg.rank is not None and a.preset.startswith("svd"):
         student = svd_student(teacher.cpu(), cfg.rank, cfg.dropout).to(device)
         teacher.to(device)
@@ -447,9 +461,12 @@ def main():
     D = a.kd_delay
 
     def _kd(s_lp, t_lp, mask):
+        # a 42-class teacher (DeepCW): prosign tokens folded onto their first letter; a 46-class
+        # one (ours) teaches them as they are
+        s_k = fold_kd(s_lp) if t_lp.shape[-1] != s_lp.shape[-1] else s_lp
         if D > 0:
-            return kd_loss(fold_kd(s_lp)[:, D:], t_lp[:, :-D], a.tau, a.blank_weight, mask[:, D:])
-        return kd_loss(fold_kd(s_lp), t_lp, a.tau, a.blank_weight, mask)
+            return kd_loss(s_k[:, D:], t_lp[:, :-D], a.tau, a.blank_weight, mask[:, D:])
+        return kd_loss(s_k, t_lp, a.tau, a.blank_weight, mask)
     comp = (lambda f: torch.compile(f, dynamic=False)) if a.compile_loss else (lambda f: f)
     feat, feat_train, kd_fn = comp(spectrogram), comp(spectrogram_train), comp(_kd)
     # with fused AdamW the non-finite check runs on the GPU (no wait each step)
@@ -489,7 +506,7 @@ def main():
             if a.norm_jitter_p or a.norm_causal else x_ref
         _s.__exit__(None, None, None)
         is_long = bool(batch.get("long", False))   # long recordings: beyond the teacher's 12 s window, CTC only
-        if not is_long:
+        if not is_long or a.kd_long:
             with sec("teacher"), torch.no_grad(), torch.autocast(device.type, dtype=amp_dtype,
                                                  enabled=a.teacher_amp and amp_dtype is not None):
                 x_t = feat(batch["teacher_audio"].to(device, non_blocking=True), a.peak_floor) \
@@ -512,7 +529,7 @@ def main():
             kd_mask = kd_mask * (~on.any(1)).float()
         if a.zb_no_kd and "no_kd" in batch:
             kd_mask = kd_mask * (~batch["no_kd"].to(device)).float()[:, None]
-        if is_long:
+        if is_long and not a.kd_long:
             kd = torch.zeros((), device=device)
         else:
             with sec("kd_loss"):
@@ -540,7 +557,7 @@ def main():
                 ctc = (per * keep).sum() / keep.sum().clamp(min=1.0)
             else:
                 ctc = per.mean()
-        loss = ctc if is_long else a.alpha * ctc + (1 - a.alpha) * kd
+        loss = ctc if is_long and not a.kd_long else a.alpha * ctc + (1 - a.alpha) * kd
         _s.__exit__(None, None, None)
 
         opt.zero_grad(set_to_none=True)

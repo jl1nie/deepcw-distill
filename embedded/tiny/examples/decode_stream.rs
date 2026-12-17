@@ -131,6 +131,7 @@ fn main() {
                                           strong_cq: !a.iter().any(|x| x == "--strong-anywhere"),
                                           window_only: !a.iter().any(|x| x == "--anywhere"),
                                           hurry_s: opt("--hurry").map(|s| s.parse().expect("--hurry")).unwrap_or(1.5),
+                                          catchup_s: opt("--catchup").map(|s| s.parse().expect("--catchup")).unwrap_or(3.0),
                                           shed_s: opt("--shed").map(|s| s.parse().expect("--shed")).unwrap_or(4.0),
                                           tx_tail_s: opt("--tx-tail").map(|s| s.parse().expect("--tx-tail")).unwrap_or(1.5),
                                           reselect_s: opt("--reselect").map(|s| s.parse().expect("--reselect")).unwrap_or(3.0),

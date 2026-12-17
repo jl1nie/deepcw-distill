@@ -174,6 +174,8 @@ the whole clip.
 | `--lr`, `--warmup`, `--weight-decay` | 1.5e-3, 3000, 0.01 | Linear warm-up, then cosine decay to 5% of `--lr`. Use 3e-4 to 5e-4 when continuing from trained weights |
 | `--alpha`, `--tau` | 0.3, 2 | CTC weight and KL temperature (0.5 used for all streaming models) |
 | `--kd-delay` | 0 | Teacher frames the student may lag (4 for streaming) |
+| `--teacher` | DeepCW's `model.onnx` | The teacher: DeepCW's ONNX, or one of our checkpoints (`.pt`, e.g. `models/s3/h0/best.pt`, frozen, run over the whole clip; with 46 classes it teaches the prosign tokens as they are) |
+| `--kd-long` | off | The KL term on the long clips too (needs a `.pt` teacher: DeepCW's 12 s window cannot read them) |
 | `--blank-weight` | 1.0 | Lower the KL weight of frames the teacher is sure are blank |
 | `--kd-max-snr` | none | Above this SNR, CTC only |
 | `--ctc-gate G`, `--ctc-gate-scope` | none, `pileup` | Drop the CTC term on clips where the teacher, hearing the wanted station alone, copies the label with a character error rate above G (0.3 = 30%): the label is not readable there, and the KL term teaches "unsure" instead of a guess |
