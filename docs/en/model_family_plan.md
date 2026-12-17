@@ -318,6 +318,24 @@ metrics against the previous H0 and S1: strong 4 → 2 and 7 → 3 errors; lead 
 decodes as before (a step 288 ms at worst). Left: the garbage scene (a strong carrier 190 Hz
 off the lock with AGC mid), shared by every model.
 
+**Viewpoint 5: recovery (2026-12-17).** `scripts/recovery.py`: one station (keyer, 18-30 WPM,
+0 to +15 dB) sends about 30 s; 6-14 s in, a burst of static (0.5-2 s), an unkeyed carrier
+within 20 Hz of it and up to 3 times its level (1-5 s), or a 30 dB fade (1-4 s). Recovery is
+from the disturbance's end to the start, in the keying, of the first word read right and
+followed by another read right; float streaming ONNX, 40 scenes of each kind, paired. Median
+/ 90th percentile (s):
+
+| Disturbance | app's old `st120la` (reset) → H0 | `s3d96` → S1 |
+|---|---|---|
+| static | 1.72 / 6.71 → 1.64 / 3.93 | 1.64 / 3.93 → 1.64 / 3.87 |
+| carrier | 13.09 / 16.71 → 3.58 / 7.08 | 5.98 / 7.72 → 3.33 / 7.12 |
+| fade | 6.57 / 15.54 → 1.18 / 2.77 | 3.90 / 6.18 → 1.27 / 3.40 |
+
+No value is worse; carrier and fade are shorter outside their intervals for both. The old
+model, once the station is gone for a few seconds, does not pick it up again mid-transmission
+even after its resets (the weakness `--mid-start` was for), so it lost the rest of the
+transmission in most carrier scenes.
+
 ## 7. Not in this plan
 
 **Audio-only front end.** The CoreS3's front end uses the radio's transmit state (`front.rs`
