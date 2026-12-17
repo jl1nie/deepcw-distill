@@ -289,6 +289,22 @@ the same), H3 too (no rig, whole-clip normalisation), H4 by whole-scene inferenc
 `st96la_c` loses characters even after 0.5 s; the long clips remove that as well. The
 candidates take `--long-frac` (step 4).
 
+**Viewpoint 4: what is read when nothing is there (2026-12-17).** `make_wifi_eval.py --empty`
+makes scenes with no station: flat noise, QRN, noise steps, and flat noise with unkeyed
+carriers (2-20 s tune-ups, half within 40 Hz of the pitch, −5 to +20 dB); `count_false.py`
+counts characters an hour by kind. `data/wifi_empty` (seed 1010, 15 minutes of each kind),
+`decode_stream`, the app's `st120la` with its reset, the others without: in 45 minutes of
+noise no model read a single character, so taking the reset away let nothing through. On
+carriers every model reads something, mostly `0` (a carrier is one long dash run), and no
+callsign-like word: characters an hour `st120la` 88, `s3L2` 132, H0 164, `s3d96` 116, S1 108;
+a second corpus of carriers only (`data/wifi_empty2`, seed 1011, 30 minutes, 76 carriers)
+gave `st120la` 76, `s3L2` 40, H0 108. H0 reads more than both, on both corpora (per carrier,
+against `s3L2`: more on 10, fewer on 2); S1 does not. One scene (a +8 dB carrier 190 Hz off
+the lock, AGC mid) made all five read a long string of garbage. No training data has a
+carrier (`synth`, `pileup`, `channel`): no model was taught that a carrier is nothing, and
+how often each reads one varies from run to run. The fix is in the data (carriers labelled
+as nothing), for both sizes.
+
 ## 7. Not in this plan
 
 **Audio-only front end.** The CoreS3's front end uses the radio's transmit state (`front.rs`

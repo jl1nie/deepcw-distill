@@ -61,6 +61,9 @@ def main() -> None:
     ap.add_argument("--lead", type=int, default=0,
                     help="lead triples: one over after ~4 s of noise, after 13 s more noise, and after a "
                          "13 s carrier, from the same seed (scored by compare_models.py's 'before')")
+    ap.add_argument("--empty", type=int, default=0,
+                    help="scenes with no station, as many of each kind (flat, qrn, steps, carriers): "
+                         "what a model reads when nothing is there (scored by scripts/count_false.py)")
     ap.add_argument("--freq", type=int, default=7_023_000, help="the dial at the start of each tuning scene, Hz (dial.txt)")
     ap.add_argument("--dur", type=float, default=90.0, help="length of each scene, s")
     ap.add_argument("--pitch", type=float, default=700.0,
@@ -86,6 +89,7 @@ def main() -> None:
         c = rigsim.lead_conditions(r)
         plan += [(f"lead{i:02d}{tag}", {**c, "pair": i, "lead": kind, "lead_s": s})
                  for tag, kind, s in (("n0", "noise", 0.0), ("n13", "noise", 13.0), ("c13", "carrier", 13.0))]
+    plan += [(f"empty_{k}{i:02d}", rigsim.empty_conditions(k, r)) for k in rigsim.EMPTY_KINDS for i in range(a.empty)]
     parts, scenes, t = [], [], 0.0
     txrx: list[tuple[float, float]] = []
     dial: list[tuple[float, float]] = []
@@ -93,7 +97,8 @@ def main() -> None:
         make = (rigsim.make_cq_scene if name.startswith("cq") else
                 rigsim.make_hard_scene if name.startswith(("hard", "qso")) else
                 rigsim.make_tune_scene if name.startswith("tune") else
-                rigsim.make_lead_scene if name.startswith(("strong", "lead")) else rigsim.make_scene)
+                rigsim.make_lead_scene if name.startswith(("strong", "lead")) else
+                rigsim.make_empty_scene if name.startswith("empty") else rigsim.make_scene)
         # the scenes of a lead triple share their seed; a lead scene is cut after its last over
         seed = [a.seed, 100_000 + cond["pair"]] if "pair" in cond else [a.seed, i]
         sc = make(np.random.default_rng(seed), cond, a.dur, a.pitch)

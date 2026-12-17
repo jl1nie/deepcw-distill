@@ -561,6 +561,47 @@ def make_lead_scene(r: np.random.Generator, cond: dict, dur: float = 90.0, pitch
     return Scene(y.astype(np.float32), pitch, info, txs, clipped)
 
 
+# ---------------------------------------------------------------------------- nothing there
+
+EMPTY_KINDS = ("flat", "qrn", "steps", "carriers")
+
+
+def empty_conditions(kind: str, r: np.random.Generator) -> dict:
+    """No station: band noise of one kind (flat, QRN, steps), or flat noise with unkeyed
+    carriers (tune-ups, a birdie). For what a model reads when nothing is there (viewpoint 4)."""
+    return dict(BASELINE, family="empty", empty=kind, noise="flat" if kind == "carriers" else kind,
+                agc=str(r.choice(["fast", "mid", "slow"])), overs=0)
+
+
+def make_empty_scene(r: np.random.Generator, cond: dict, dur: float = 60.0, pitch: float = 700.0) -> Scene:
+    """Noise through the rig and nothing else; with kind 'carriers', tune-ups of 2-20 s every
+    5-30 s, half of them within 40 Hz of the pitch (where the single-station front end locks),
+    at -5 to +20 dB."""
+    n = int(dur * FS)
+    sigma = 1.0
+    rx = np.zeros(n, np.float32)
+    carriers = []
+    if cond["empty"] == "carriers":
+        ramp = np.hanning(int(0.01 * FS) * 2 + 1)[: int(0.01 * FS)].astype(np.float32)
+        t = float(r.uniform(1, 10))
+        while t < dur - 3:
+            L = float(r.uniform(2, 20))
+            a, b = int(t * FS), int(min(dur - 1, t + L) * FS)
+            env = np.zeros(n, np.float32)
+            env[a:b] = 1.0
+            env[a:a + len(ramp)] = ramp
+            env[b - len(ramp):b] = ramp[::-1]
+            off = float(r.uniform(-40, 40)) if r.random() < 0.5 else float(r.uniform(40, 300)) * float(r.choice([-1.0, 1.0]))
+            snr = float(r.uniform(-5, 20))
+            rx += _keyed(r, env, pitch + off, snr, Quirks(), sigma)
+            carriers.append(dict(f=round(pitch + off, 1), t0=round(a / FS, 2), t1=round(b / FS, 2), snr=round(snr, 1)))
+            t = b / FS + float(r.uniform(5, 30))
+    y, rig_info = _rig(r, rx, cond, pitch, sigma)
+    clipped = float(np.mean(np.abs(y) >= 1.0))
+    y = np.clip(y, -1.0, 1.0)
+    return Scene(y.astype(np.float32), pitch, dict(cond, stations=[], carrier_list=carriers, **rig_info), [], clipped)
+
+
 # ---------------------------------------------------------------------------- running CQ
 
 CQ_FADING = ["none", "good", "moderate", "poor", "deep_qsb"]
