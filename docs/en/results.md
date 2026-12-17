@@ -86,7 +86,12 @@ Every model is about the same on both, so they set the next work.
   QSO partner by its last word (`esp32.md`, stage 4) takes QSO from 20.0% to 18.3% (S1) and
   17.8% to 15.8% (H0), CQ unchanged.
 - **Weak signals are the model's.** With the true frequency H0 still reads 27.7% below −5 dB,
-  and the teacher does worse (35.5%), so distilling harder will not help. Below −5 dB the
-  errors gather where the noise floor moves: AGC fast or mid 34% against slow 20%, noise in
-  steps 35% against flat 24%, poor fading 43%. The training clips have fading and QRN but no
-  AGC and no noise steps.
+  and the teacher does worse (35.5%), so distilling harder will not help. Paired scenes
+  (one keyer, no QRM, the channel at its frequency, H0 streaming) show the cause is fading,
+  not the SNR or the AGC: with no fading H0 reads 0.6% at −8 dB, 1.1% at −10, 3.4% at −12,
+  11.7% at −14 and 32% at −16, and an AGC (slow or fast) changes nothing; at −8 dB Watterson
+  fading gives 14.6% (good), 16.4% (moderate), 24.1% (poor) and 73% (flutter), QRN 11.4%, a
+  hand key 3.7%. Reading each moment at its own SNR, with the curve above, a Rayleigh fade
+  costs 13.3% at −8 dB on average (19.7% at −10, 28.3% at −12): good and moderate fading are
+  within 1-5 points of that, poor fading 11 points above it, flutter far above. Single-station
+  training clips have slow QSB only; Watterson fading is in the pileup scenes alone.
