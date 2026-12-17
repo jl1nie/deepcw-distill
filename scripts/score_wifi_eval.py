@@ -29,6 +29,7 @@ from deepcw_distill.pileup import is_call  # noqa: E402
 
 TEXT_RE = re.compile(r'\[text\] ("(?:[^"\\]|\\.)*")')
 BEHIND_RE = re.compile(r"behind ([0-9.]+) s, at most ([0-9.]+)")
+OLD_LOGS_BEFORE = 1797260400.0  # 2026-12-15 00:00 JST: logs from then on write new lines as '|'
 
 
 def read_log(path: str) -> tuple[str, list[float]]:
@@ -42,9 +43,12 @@ def read_log(path: str) -> tuple[str, list[float]]:
         if b:
             behind.append(float(b.group(1)))
     # a new line is '|' in the log ('/' in logs before 2026-12-15, which loses the '/' of
-    # portable calls: K8ENU/M scored as K8ENU M)
+    # portable calls: K8ENU/M scored as K8ENU M). A new log of scenes without new lines (the
+    # strong corpus) has no '|' either, so the old reading is kept only for files written
+    # before that day.
     j = "".join(parts)
-    return " ".join(j.replace("|", " ").split() if "|" in j else j.replace("/", " ").split()), behind
+    old = "|" not in j and Path(path).stat().st_mtime < OLD_LOGS_BEFORE
+    return " ".join(j.replace("/", " ").split() if old else j.replace("|", " ").split()), behind
 
 
 def align(ref: str, hyp: str) -> list[tuple[str, int, int]]:

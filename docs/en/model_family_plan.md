@@ -3,7 +3,8 @@
 Status: planned 2026-12-17; revised the same day to measure only what can tell candidates
 apart and to answer from existing models what they can answer. Step 1 stopped (no speed gain,
 [rocm_speed_plan.md](rocm_speed_plan.md)); step 2 answered from the existing corpus (below):
-the reach is 2 past chunks and step 3 is skipped.
+the reach is 2 past chunks and step 3 is skipped. Step 4 done (2026-12-17): H0 and S1 pass
+every primary metric (below); step 5 next.
 
 ## 1. The problem
 
@@ -143,6 +144,36 @@ Each step says what decides the next.
    **Decision points.** H0 fails the primary metrics with the reset off: keep `st120la` with
    its reset in the app. S1 loses to S0: keep S0, then try the options above. H0 wins but not
    at low speed: decide with the user.
+
+   **Result (2026-12-17).** Both fine-tuned 10k steps on the S3 recipe (`models/s3/finetune.sh`
+   without `--compile-mode`) plus `--long-frac 0.3 --long-dur 36`: H0 from `s3L2` (seed 43,
+   `runs/h0_long`), S1 from `s3d96` (seed 44, `runs/s1_long`). Scored with `decode_stream`
+   (int8, reset off) against the parent, paired (95% interval from resampling scenes):
+
+   | Primary metric | H0 (`best.pt`, step 6k) vs `s3L2` | S1 (step 10k) vs `s3d96` |
+   |---|---|---|
+   | 1. strong (`wifi_strong`), errors | 248 → 4 (6.8 → 0.1%) | 331 → 7 (9.1 → 0.2%) |
+   | 2. QSO (`wifi_qso`) CER | 18.6 → 18.1 (−0.4, −1.0 to +0.1) | 18.6 → 18.5 (−0.1, −0.7 to +0.6) |
+   | 3. lead (`wifi_lead`): ~4 s gap / 13 s noise / 13 s carrier | 7.7 / 0 / 4.4 → 0 / 0 / 0% | 8.1 / 0 / 6.8 → 0 / 0 / 0% |
+   | 4. CQ (`wifi_cq`) CER; demo QSO/h | −0.2 (−0.8 to +0.5); 182.4 against 184.8 (`s3L2`) and 177.6 (the app), 0 busted | +0.2 (−0.3 to +0.6), calls 142 → 147 of 212 |
+
+   The gap sweep (section 6, "Why") at 3-4 s: 3 characters → 0.1 or less for both. In the QSO
+   corpus the gain is where the loss was (transmissions 6-12.3 s after the previous one: −6.0
+   and −7.1, outside the interval); elsewhere nothing moves outside ±1.0. The demo's paired
+   difference against `s3L2` is −2.4 QSO/h (about −11 to +6; one QSO in 10 minutes is 6 QSO/h).
+   The remaining strong-signal errors are single characters, one per over, none at the start.
+
+   S1 is taken at step 10k, not `best.pt` (step 2k): `best.pt` passed metrics 1-3 (15 strong
+   errors) but not 4 (CQ +0.4, −0.4 to +1.2; SNR −5..0 +2.2 outside its interval); step 10k
+   passes all of them. `--select strong` picked step 2k over a one-character difference on the
+   in-training clean set, which is too small to tell these checkpoints apart, as with `s3L2`
+   (section 6). Still worse than S0 at SNR under −5 in the CQ corpus (+1.6, +0.7 to +2.8; 6
+   characters), within the margin of metric 4 overall.
+
+   Scorer fix found on the way: `score_wifi_eval.py` read a log without any `|` (a corpus
+   without new lines, such as `wifi_strong`) as an old log and split portable calls at `/`;
+   now only logs written before 2026-12-15 are read that way. The strong-corpus figures above
+   and below are rescored (`s3L2` 7.5 → 6.8%).
 5. **Adoption**: H0 replaces `apps/distillcw/models/model_stream.onnx` (`training.md` section 8),
    S1 the CoreS3's `.dcwt`. The idle reset is removed where the reach allows it
    (`Blob::idle_reset_s`, `deepcw_gui/engine.py`, `core/src/engine.rs`, golden data
@@ -212,7 +243,8 @@ continuous evaluator through the app's front end (the winner only, step 5).
 
 **Found with them: the start of an over after a short gap is lost.** `s3L2`, reset off: 13 s
 of noise before an over, 0 errors in 40 overs; the same overs ~4 s after another over, 7.7% CER;
-the strong corpus 7.5%, nearly all of it the first ~1 s of overs that start 2-6 s after the
+the strong corpus 6.8% (7.5% before the scorer fix in step 4), nearly all of it the first ~1 s
+of overs that start 2-6 s after the
 previous one ended (`G0ZNZ DE` read as `NZ DE`), and no word space for the gap. It is the model:
 `--fixed` (no lock decisions) changes nothing, and running a whole scene at once with whole-scene
 normalisation (as in training) loses the same characters. The app's `st120la` loses about 5 s.
