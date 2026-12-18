@@ -1933,7 +1933,11 @@ impl Demo {
     /// The operator reads what the engine decoded and acts.
     /// Perfect copy: every word 0.3 s after it ends (the protocol's upper bound).
     pub fn listen_oracle(&mut self) {
-        self.op.latency = 0.3;
+        // DISTILLCW_ORACLE_LATENCY=S: a slower operator (a human's reaction), default 0.3 s
+        self.op.latency = std::env::var("DISTILLCW_ORACLE_LATENCY").ok().and_then(|v| v.parse().ok()).unwrap_or(0.3);
+        // DISTILLCW_ORACLE_DELAY=S: each word reaches the operator S after it ends (default 0.3 s;
+        // a human needs the word gap to hear that a call has ended, then reacts)
+        let delay: f64 = std::env::var("DISTILLCW_ORACLE_DELAY").ok().and_then(|v| v.parse().ok()).unwrap_or(0.3);
         let t = self.t;
         let mut toks = vec![];
         // DISTILLCW_ORACLE_MASK="HZ,DB": a word is lost when another station overlaps it in time
@@ -1947,7 +1951,7 @@ impl Demo {
             self.world.txs.iter().enumerate().filter(|(_, x)| !x.who.is_empty()).map(|(i, x)| (i, x.t0, x.t1, x.f, x.snr)).collect();
         for (i, tx) in self.world.txs.iter_mut().enumerate().filter(|(_, x)| !x.who.is_empty()) {
             let words: Vec<&str> = tx.text.split_whitespace().collect();
-            while tx.seen < tx.word_ends.len() && tx.word_ends[tx.seen] + 0.3 <= t {
+            while tx.seen < tx.word_ends.len() && tx.word_ends[tx.seen] + delay <= t {
                 let w0 = if tx.seen == 0 { tx.t0 } else { tx.word_ends[tx.seen - 1] };
                 let w1 = tx.word_ends[tx.seen];
                 let lost = mask.is_some_and(|(hz, db)| {

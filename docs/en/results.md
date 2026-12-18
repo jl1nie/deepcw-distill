@@ -211,6 +211,30 @@ picker in today's demo.
 - With or without the app's picker rule, H0b reads the same: 182.2 against 182.8 (pileup),
   123.5 against 123.4 (single).
 
+### A human operator in the demo (2026-12-18)
+
+The oracle with two limits a human has: words overlapped in time within HZ and DB of
+another caller are lost (`DISTILLCW_ORACLE_MASK=HZ,DB`), and each word reaches the operator
+S after it ends, who also waits S before taking the calls as over (`DISTILLCW_ORACLE_DELAY=S
+DISTILLCW_ORACLE_LATENCY=S`; both 0.3 s by default; with the delay alone the operator sends
+AGN? before the call arrives). App's picker, 10 callers, seeds 0-29, 0 busted:
+
+| Pileup, QSO/h | S 0.3 | 0.6 | 1.0 |
+|---|---|---|---|
+| No mask | 277.4 | 266.8 | 250.4 |
+| 10 Hz, 3 dB | 270.0 | 259.2 | 243.6 |
+| 40 Hz, 6 dB | 226.2 | 217.2 | 208.8 |
+
+- Telling overlapped callers apart matters more than reacting fast: a 40 Hz mask costs 44,
+  1.0 s of delay 17-26. Single mode (3 callers, seeds 0-59) gives 127-141 whatever the
+  limits: two new callers a minute set its rate.
+- On the air, published CW rates are lower than any of these: the best hour of a
+  DXpedition's CW operator 158-203 (an hour's average around 140, a whole DXpedition 53 over
+  2,580 operator hours); contests' best 60 minutes 330-370, but at 35-40 wpm, with callers who
+  send their call once. This human model lacks miscopies of weak or fast calls, fatigue and
+  unruly callers, so it is an upper bound. The app (182.2) is below it in the demo and within
+  a good DXpedition operator's best hours.
+
 ## CoreS3: H0b on the board, the catch-up, S1 taught by H0b (2026-12-18)
 
 - **H0b runs on the CoreS3 but falls further behind.** 20 minutes of the CQ corpus over the
