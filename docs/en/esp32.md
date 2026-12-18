@@ -1,6 +1,6 @@
 # CW decoder on the M5Stack CoreS3: design
 
-[日本語](../ja/esp32.md)
+[日本語](../ja/esp32.md) · Installing and using it: [cores3.md](cores3.md)
 
 Status (December 2026): stages 0–3 done, stage 4 under way. On the CoreS3, st120la decodes
 the built-in clips with the host's text (section 7); the demo shows the waterfall and the

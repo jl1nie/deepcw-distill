@@ -57,6 +57,8 @@ const TXRX: bool = true;
 /// `check` runs the determinism check (`CHECK_DETERMINISM`); `sleep` parks the board (screen
 /// off, deep sleep) right after boot.
 const EXP: &str = match option_env!("DCW_EXP") { Some(s) => s, None => "" };
+/// the model built in, by its blob's file name (build.rs)
+const MODEL: &str = env!("DISTILLCW_MODEL");
 fn exp(name: &str) -> bool {
     EXP.split(',').any(|e| e == name)
 }
@@ -797,7 +799,7 @@ fn main() {
         None
     };
     let mut tp = touch::Touch::new(&mut i2c).map_err(|e| log::error!("[touch] {e:?}")).ok();
-    screen.status("DistillCW  st120la  preparing clips...");
+    screen.status(concat!("DistillCW  ", env!("DISTILLCW_MODEL"), "  preparing clips..."));
     heap("screen");
 
     let sysloop = esp_idf_svc::eventloop::EspSystemEventLoop::take().expect("event loop");
@@ -899,7 +901,7 @@ fn menu(screen: &mut display::Screen, tp: &mut Option<touch::Touch>, i2c: &mut I
         let l = 5 - t0.elapsed().as_secs();
         if l != left {
             left = l;
-            screen.status(&format!("DistillCW st120la   {} in {l} s", if default == Source::Radio { "IC-705" } else { "demo" }));
+            screen.status(&format!("DistillCW {MODEL}   {} in {l} s", if default == Source::Radio { "IC-705" } else { "demo" }));
         }
         if let Some((_, y)) = tp.as_mut().and_then(|t| t.tap(i2c)) {
             // the lines are at text rows 0, 2 and 4; the bands split halfway between them
@@ -915,7 +917,7 @@ fn menu(screen: &mut display::Screen, tp: &mut Option<touch::Touch>, i2c: &mut I
             match pick {
                 Some(Source::Radio) if !configured => screen.status("IC-705: run Setup first"),
                 Some(s) => {
-                    screen.status(&format!("DistillCW st120la   {s:?}"));
+                    screen.status(&format!("DistillCW {MODEL}   {s:?}"));
                     return s;
                 }
                 None => {}
@@ -1126,7 +1128,7 @@ impl Ui<'_> {
     /// The demo clips, over and over, each in real time.
     fn demo(&mut self, speaker: &Option<audio::Speaker>) -> ! {
         let i16s = |b: &[u8]| -> std::sync::Arc<Vec<f32>> { b.chunks(2).map(|c| i16::from_le_bytes([c[0], c[1]]) as f32 / 32767.0).collect::<Vec<f32>>().into() };
-        self.screen.status("DistillCW  st120la  preparing clips...");
+        self.screen.status(concat!("DistillCW  ", env!("DISTILLCW_MODEL"), "  preparing clips..."));
         let clips: [(&str, std::sync::Arc<Vec<f32>>); 5] = [
             ("40m: +3 dB, QSB, QRM", i16s(CLIP_40M)),
             ("15m: DX -10 dB, QSB", i16s(CLIP_15M)),
@@ -1148,7 +1150,7 @@ impl Ui<'_> {
             SENT.store(0, core::sync::atomic::Ordering::Relaxed); // the decode task zeroes its count at Start
             self.tx.send(Msg::Start).ok();
             self.tx.send(Msg::Pitch(PITCH)).ok();
-            self.screen.status(&format!("DistillCW st120la  {name}"));
+            self.screen.status(&format!("DistillCW {MODEL}  {name}"));
             self.screen.clear_text();
             if let Some(sp) = speaker {
                 sp.play(audio.clone());

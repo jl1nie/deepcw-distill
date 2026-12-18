@@ -44,8 +44,9 @@ How these were measured, and what was tried on the way: [docs/en/results.md](doc
 | You want to | Read |
 |---|---|
 | Decode CW from your receiver | [The app guide](docs/en/app.md): install, connect the radio, Skimmer and Single, the picker, the demo |
+| Decode CW on an M5Stack CoreS3, with no PC | [The CoreS3 guide](docs/en/cores3.md): write the firmware, set up Wi-Fi and the IC-705, use it |
 | Decode CW in your own program | [Using the model](docs/en/model.md): the I/O contract, the spectrogram, the streaming state, the required reset, examples in Python and Rust |
-| Train the model further | [Training](docs/en/training.md): setup, the recipe for st96la_c, flags, how a model is judged |
+| Train the model further | [Training](docs/en/training.md): setup, the recipes (st96la_c; H0b and S1b, with what was tried and dropped), flags, how a model is judged |
 
 ### Quick start
 
@@ -116,8 +117,12 @@ docs/en, docs/ja  documentation (English is the original; Japanese is a translat
   In the demo it works 181 QSOs an hour against 178 (10 seeds, within noise), with no busted
   QSOs. st96la_c stays in the repository as
   `apps/distillcw/models/st96la_c_stream.onnx`. The tables above are still st96la_c's.
-- In progress: a stand-alone decoder on the M5Stack CoreS3 (ESP32-S3), see
-  [docs/en/esp32.md](docs/en/esp32.md).
+- How the current models (H0b for the app, S1b for the CoreS3) were made, step by step with
+  the measurement behind each step, and what was tried and dropped:
+  [training.md, sections 4.2 and 4.3](docs/en/training.md#42-h0b-and-s1b-how-the-current-models-were-made).
+- Preview: a stand-alone decoder on the M5Stack CoreS3 (ESP32-S3) that copies the station
+  tuned on an IC-705 over Wi-Fi ([installation and use](docs/en/cores3.md), design in
+  [docs/en/esp32.md](docs/en/esp32.md)).
 
 ## License and credits
 

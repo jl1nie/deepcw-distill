@@ -106,7 +106,9 @@ part of each clip trains the steady state, and the model no longer needs the idl
 removed the remaining loss after short gaps (model_family_plan.md, steps 2 and 4). The app and
 the CoreS3 decide the reset from this figure (`needs_idle_reset`, `Config::idle_reset_s`).
 
-## 4. The recipe for st96la_c
+## 4. The recipes
+
+### 4.1 st96la_c (DistillCW 0.1.0)
 
 Four stages, each starting from the previous weights (`--init` copies the weights and starts
 a fresh optimiser): about 225,000 steps in all.
@@ -135,6 +137,63 @@ python -m deepcw_distill.train --preset st96la --prosign-tokens --out runs/st96l
 
 Why each stage exists, and what was tried and dropped, is in [results.md](results.md) (in
 preparation; for now [docs/ja/notes.md](../ja/notes.md) and `docs/training_plan.md`).
+
+### 4.2 H0b and S1b: how the current models were made
+
+H0b is the desktop app's model (DistillCW 0.2.0, `apps/distillcw/models/model_stream.onnx`);
+S1b is the CoreS3's (`models/s3/s1b`). Both come from one recipe in two sizes
+([model_family_plan.md](model_family_plan.md)). Each folder in `models/s3/` keeps the
+checkpoints and a `cmd.sh` with the exact commands.
+
+```
+DeepCW teacher (3.6 M)
+ ├─ st120la from scratch, 150k steps, --mid-start 0.3 (ms150k)
+ │   └─ + 60k steps on the CoreS3's scene mix (--scene-mix s3, st120la_s3; 6 past chunks)
+ │       └─ 2 past chunks, 50k steps (s3L2; best.pt = step 14k)          models/s3/s3L2
+ │           └─ + long clips, 10k steps (H0, step 6k)                     models/s3/h0
+ │               └─ + carriers in the long clips, 4k steps
+ │                   └─ + fading and flutter in the long clips, 4k steps = H0b (the app)
+ └─ st96x4 from scratch, 150k steps on the scene mix (s3d96; step 110k)   models/s3/s3d96
+     └─ + long clips, 10k steps (step 10k), + carriers, 4k steps = S1        models/s3/s1
+         └─ + fading and flutter, 4k steps (S1's B)
+             └─ BatchNorm statistics re-estimated for the EMA weights = S1b (the CoreS3)
+                                                                          models/s3/s1b
+```
+
+What each step changed, and the measurement that decided it (CER on the simulated corpora of
+[wifi_eval.md](../ja/wifi_eval.md), decoded with the device's front end and int8 path; paired
+differences with 95% intervals are in the linked sections):
+
+| Step | What it fixed | Decided by |
+|---|---|---|
+| `--mid-start 0.3` (ms150k) | Copying from the middle of a transmission (after tuning across one) | dial-turning scenes 27.7 → 10.2%, sweep 13.4 → 6.0% against the app's model of the time ([wifi_eval.md](../ja/wifi_eval.md), 2026-12-15) |
+| Scene mix `s3` | One wanted station, the strongest near the pitch: the CoreS3's and Single mode's job | the same corpora with the device's front end (wifi_eval.md) |
+| 2 past chunks (7.4 s of context) | A causal model stops decoding after a few seconds of noise when its context outlives the 12 s training clips; with 2 past chunks it never does, and needs no reset after silence | QSO corpus 29.9 → 18.6% against the app's `st120la` with its reset ([model_family_plan.md](model_family_plan.md), step 2; section 3 and 9 here) |
+| Long clips (`--long-frac 0.3 --long-dur 36`) | The start of an over lost when it follows another by a few seconds | strong-signal errors 248 → 4 (H0) and 331 → 7 (S1), QSO and CQ within ±1 point (model_family_plan.md, step 4) |
+| Carriers (`--long-carrier 0.5`) | A tune-up carrier read as `0` | characters read from carriers in an hour: 32 → 0 and 20 → 2 (s3L2 → H0), 32 → 4 and 22 → 0 (s3d96 → S1), on two corpora ([results.md](results.md), decode accuracy) |
+| Fading and flutter (`--long-fading 0.5 --long-flutter 0.1`) | Weak signals were lost to fading, not to their SNR: H0 read 0.6% at −8 dB unfaded, 24% in poor fading, 64% in flutter | flutter at −8 dB 64 → 40% (H0), 63 → 37% (S1); other fading, QRN, strong signals unchanged; demo 180.6 against 178.2 QSO/h (results.md, "Flutter, A/B") |
+| BatchNorm re-estimated (`scripts/bn_recal.py`, now `train.py --bn-recal`) | S1's B dropped the first letter of a transmission (`R R` read `R`): the statistics saved with the EMA weights were the raw weights' | first letters read under 0.9 probability 9.5 → 5.3%; strong-signal character errors 85 → 40 (S1: 48); flutter at −8 dB 70.9% (S1) → 33.9% ([results.md](results.md), "S1's lost first letters") |
+
+The model for each device is chosen by speed as much as by accuracy: H0b runs on the CoreS3
+too and reads the same CQ corpus (14.1 against 14.2%), but a step takes 312 ms against S1's
+251 ms and the text fell over 0.8 s behind for 136 s in 20 minutes against 83 s (results.md,
+"H0b on the board"). On the desktop there is time to spare, so the app takes the wider model.
+
+### 4.3 Tried and dropped
+
+| Tried | Result | Where |
+|---|---|---|
+| 10 or 3 past chunks instead of 2 | Better only with the reset after silence; without it 18.0 / 7.9% on the sweep against 4.1% | section 9; wifi_eval.md |
+| Reach alone (step 3 of the plan) | Not needed: 2 past chunks already won by 11 points | model_family_plan.md, step 2 |
+| `st120c`, no attention (a second conv module) | 1.3 points worse on the QSOs, not faster on the CoreS3 | section 3 |
+| `s3d96` fine-tuned on newer scenes (50k steps) | No gain on CQ or QSO | `models/s3/README.md` |
+| Long clips with noise gaps (before 2 past chunks) | Did not stop the noise stall; hurt strong signals in pileups | section 9 |
+| Words sent twice in the long clips (`--long-repeat`) | Aimed at `R R` read as `R`; the cause was elsewhere (BatchNorm) | results.md, "S1 with fading" |
+| No CTC term on long clips with unhearable first letters (`--long-judge`) | First letters unchanged (9.4 against 9.5%); removed | results.md, "S1's lost first letters" |
+| S1's shape taught by H0b (`--teacher`, `--kd-long`) | Better on the QSO corpus but more callsigns read wrong on strong signals (15 against 8) | results.md, "H0b on the board" |
+| H0b on the CoreS3 | Same accuracy, more lag | above |
+| BatchNorm re-estimated for H0b | No change (H0b hardly loses first letters); not swapped | results.md |
+| A wider host model | Not built: widths 96 and 120 scored the same | model_family_plan.md, step 4 |
 
 ## 5. Training data
 

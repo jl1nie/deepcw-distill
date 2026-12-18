@@ -19,4 +19,6 @@ fn main() {
     let blob = blob.canonicalize().unwrap_or_else(|_| panic!("model blob {} not found (DISTILLCW_BLOB)", blob.display()));
     println!("cargo:rerun-if-changed={}", blob.display());
     println!("cargo:rustc-env=DISTILLCW_BLOB_PATH={}", blob.display());
+    // its name on the screen: the file name without .dcwt
+    println!("cargo:rustc-env=DISTILLCW_MODEL={}", blob.file_stem().unwrap().to_string_lossy());
 }
