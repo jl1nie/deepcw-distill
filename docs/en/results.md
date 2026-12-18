@@ -174,6 +174,13 @@ code of that day (e9628fd) and today's, it is 162-164 on these seeds.
   pileups (`--zerobeat-frac 0.3 --zb-no-kd`). Demo against H0b: A +1.2 and −4.0 QSO/h (10 and 3
   callers), B +4.8 and +0.6, every interval across 0. Strong-signal errors rose on all three
   corpora (A 1 → 4, 24 → 32, 247 → 250; B 1 → 3, 24 → 27, 247 → 250).
+- **Single mode with H0b (2026-12-18).** `--demo 10 --few` (3 callers at once), seeds 0-59:
+  oracle 134.1, st96la_c 119.7, H0b with quiet-channel word ends off 123.1, H0b as shipped
+  123.4 QSO/h, 0 busted each. H0b against st96la_c +3.7 (−3.6 to +10.9); quiet-channel word
+  ends against off +0.3 (−6.6 to +7.0): within noise, kept on, as in the pileup. H0b gives
+  fewer AGN? than st96la_c (360 against 436) and the same wrong picks (159 against 155); with
+  word ends on, more partial calls (272 against 156) and wrong picks (159 against 142), offset
+  by answering sooner. The 119.9 of `notes.md` (st96la_c, oracle 138.6) was an older binary.
 
 ## CoreS3: H0b on the board, the catch-up, S1 taught by H0b (2026-12-18)
 
