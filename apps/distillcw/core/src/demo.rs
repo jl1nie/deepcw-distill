@@ -769,6 +769,19 @@ impl World {
         let n = i1 - self.pos;
         let mut rx: Vec<f32> = (0..n).map(|_| self.r.normal() as f32).collect();
         let mut side = vec![0.0f32; n];
+        // our own transmission mutes the receiver (a rig, an SDR alike) until the break-in
+        // delay after it; DISTILLCW_RX_DURING_TX=1: the band is heard all along (only a remote
+        // receiver would do that)
+        let mut muted = vec![false; n];
+        if !rx_during_tx() {
+            for tx in self.txs.iter().filter(|x| x.who.is_empty()) {
+                let a = tx.i0.max(self.pos);
+                let b = (tx.i0 + tx.env.len() + (BREAK_IN_S * FS as f64) as usize).min(i1);
+                for m in muted.iter_mut().take(b.saturating_sub(self.pos)).skip(a.saturating_sub(self.pos)) {
+                    *m = true;
+                }
+            }
+        }
         for tx in &self.txs {
             let a = tx.i0.max(self.pos);
             let b = (tx.i0 + tx.env.len()).min(i1);
@@ -791,6 +804,11 @@ impl World {
                     None => ph.cos(),
                 };
                 rx[i - self.pos] += (tx.amp * e * v) as f32;
+            }
+        }
+        for (v, &m) in rx.iter_mut().zip(&muted) {
+            if m {
+                *v = 0.0;
             }
         }
         self.pos = i1;
@@ -944,6 +962,14 @@ const WORD_GAP_DEFAULT: f64 = 1.5;
 /// DISTILLCW_WORD_GAP overrides it).
 fn env_flag(name: &str) -> bool {
     std::env::var_os(name).is_some_and(|v| v != "0")
+}
+
+/// The receiver stays muted this long (s) after our transmission (semi break-in delay).
+const BREAK_IN_S: f64 = 0.2;
+
+fn rx_during_tx() -> bool {
+    static G: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *G.get_or_init(|| env_flag("DISTILLCW_RX_DURING_TX"))
 }
 
 /// Experiment: a word also ends once its channel's carrier has been off for 5 dits (0.3 s at
