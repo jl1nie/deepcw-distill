@@ -7,7 +7,10 @@
     "dev": "vite --host 127.0.0.1",
     "build": "vite build",
     "check": "svelte-check --tsconfig ./tsconfig.json",
-    "tauri": "tauri"
+    "tauri": "tauri",
+    "wasm": "wasm-pack build ../web --target web --release --out-dir ../gui/src/web/pkg",
+    "build:web": "npm run wasm && vite build --mode web",
+    "dev:web": "vite --mode web --host 127.0.0.1 --port 5175"
   },
   "dependencies": {
     "@tauri-apps/api": "~2.12.1",

@@ -12,8 +12,12 @@ fn f32s(name: &str) -> Vec<f32> {
 fn golden() -> serde_json::Value {
     serde_json::from_reader(std::fs::File::open(data("golden.json")).unwrap()).unwrap()
 }
+/// The app's model; DISTILLCW_MODEL=path (a *_stream.onnx, or a .dcwt of the same checkpoint
+/// with `--features tiny`) runs the tests on another file.
 pub fn model_path() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../models/model_stream.onnx")
+    std::env::var_os("DISTILLCW_MODEL")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../models/model_stream.onnx"))
 }
 fn max_diff(a: &[f32], b: &[f32]) -> f32 {
     assert_eq!(a.len(), b.len(), "length");
@@ -193,9 +197,7 @@ fn single_vs_skimmer() {
         let truth: Vec<String> = txs.iter().map(|(t0, t1, f, text, _)| format!("{t0}\t{t1}\t{f}\t{text}")).collect();
         std::fs::write(d.join("truth.tsv"), truth.join("\n")).unwrap();
     }
-    // DISTILLCW_MODEL=path/to/x_stream.onnx compares another model
-    let path = std::env::var_os("DISTILLCW_MODEL").map(PathBuf::from).unwrap_or_else(model_path);
-    let model = decoder::Model::load(path).unwrap();
+    let model = decoder::Model::load(model_path()).unwrap();
     for single in [false, true] {
         // skimmer: channels never close (so each transmission's channel can be found afterwards)
         let mut e = Engine::new(model.clone(), Config { lo: 300.0, hi: 1200.0, close_after: 1e9, max_channels: 200, ..Config::default() });

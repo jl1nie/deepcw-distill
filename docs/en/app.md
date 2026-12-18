@@ -21,6 +21,21 @@ Download from the
 
 The model is built into the program; there is nothing else to download.
 
+**In a web browser**: [the web version](https://jl1nie.github.io/deepcw-distill/) runs the same engine and model with nothing
+to install (Chrome, Edge or Firefox on a PC; about 4 MB is loaded once). It copies what the
+app copies: over three hours of the pileup demo it logged the same QSOs, character for
+character. What differs:
+
+- **Sound card**: the browser asks once whether the page may use the microphone; then choose
+  the receiver's input. Echo cancelling, noise suppression and automatic gain are turned off.
+- **WAV**: any sound file the browser can open (WAV, MP3, FLAC, …). Open it again after
+  reloading the page: the browser does not keep it.
+- **Audio output**: the output device can be chosen in Chrome and Edge only; elsewhere the
+  system default plays.
+- **Demo**: the callers have made-up calls (the app takes real ones from JTDX's
+  `ALLCALL7.TXT` when it is installed).
+- The settings are kept by the browser, apart from the app's.
+
 **macOS**: the app is not notarized. After copying it to Applications, clear the quarantine
 flag once in Terminal:
 
@@ -181,3 +196,15 @@ npx tauri build --no-bundle                                 # Linux: just the pr
 
 You need Rust and Node.js; on Linux also the WebKitGTK and ALSA development packages that
 Tauri asks for. The model in `apps/distillcw/models/` is built into the binary.
+
+The web version (needs `wasm-pack` and the `wasm32-unknown-unknown` Rust target):
+
+```bash
+cd apps/distillcw/gui && npm install
+npm run build:web             # WASM engine (../web) + page, into dist-web/
+npx vite preview --mode web   # serve it at http://localhost:4173/
+```
+
+It runs the model with `distillcw-tiny` (pure Rust, float32) from the same checkpoint's
+`.dcwt` (`models/s3/h0/h0.dcwt`). Pushes to `main` publish it on GitHub Pages
+(`.github/workflows/distillcw-pages.yml`).

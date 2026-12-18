@@ -1,0 +1,286 @@
+//! What a window shows, shared by the Tauri GUI and the web (WASM) build: the snapshot sent
+//! about ten times a second (new waterfall rows, each channel's new decoder-input frames and its
+//! text, closed channels, the demo's state and the picker's advice), the demo as the GUI runs it,
+//! and the picker for a receive-only source.
+
+use std::collections::HashMap;
+
+use serde::Serialize;
+
+use crate::decoder::Error;
+use crate::demo::{edit_distance, Demo, Listener, PickAdvice, PickView, Picker, Pitch, Qso, Rounds, Sent, State, Stats};
+use crate::engine::{Closed, Engine, Line, Mode, WF_FFT};
+use crate::FS;
+
+#[derive(Serialize, Clone)]
+pub struct ChannelDto {
+    pub id: u64,
+    pub f: f64,
+    pub pinned: bool,
+    pub level_db: f64,
+    pub resets: usize,
+    pub lines: Vec<Line>,
+    /// new decoder-input frames, row-major [rows × 65], 0..255 = log1p(|X|/noise) × 40
+    pub spec: Vec<u8>,
+}
+
+#[derive(Serialize, Clone)]
+pub struct Snapshot {
+    pub t: f64,
+    pub mode: Mode,
+    /// engine CPU time / audio time
+    pub load: f64,
+    /// new waterfall rows, dB, bins of FS/WF_FFT Hz from 0
+    pub wf: Vec<Vec<i16>>,
+    pub wf_df: f64,
+    pub channels: Vec<ChannelDto>,
+    pub closed: Vec<Closed>,
+    pub pos: Option<f64>,
+    pub duration: Option<f64>,
+    pub demo: Option<DemoDto>,
+    /// whom to pick up: the picker's advice and this round's calls and fragments
+    pub pick: Option<PickDto>,
+}
+
+#[derive(Serialize, Clone)]
+pub struct PickDto {
+    #[serde(flatten)]
+    pub view: PickView,
+    /// demo: the truth for each word (same order) and the callers not copied
+    pub truth: Option<PickTruth>,
+}
+
+#[derive(Serialize, Clone)]
+pub struct PickTruth {
+    /// per word: copied right (a call) or part of a real call (a fragment)
+    pub ok: Vec<bool>,
+    /// per word: the caller it was most likely (None: nobody close)
+    pub call: Vec<Option<String>>,
+    /// stations that sent their call this round and were not copied (once the burst is over)
+    pub missed: Vec<OnAir>,
+}
+
+#[derive(Serialize, Clone)]
+pub struct OnAir {
+    pub call: String,
+    pub f: f64,
+    pub snr: f64,
+    pub wpm: f64,
+    pub text: String,
+}
+
+#[derive(Serialize, Clone)]
+pub struct DemoDto {
+    /// "pileup" or "single"
+    pub kind: &'static str,
+    pub my: String,
+    pub wpm: f64,
+    pub state: String,
+    pub stats: Stats,
+    /// what we are sending now, if anything
+    pub sending: Option<Sent>,
+    pub sends: Vec<Sent>,
+    pub log: Vec<Qso>,
+    /// truth: stations transmitting now
+    pub on_air: Vec<OnAir>,
+    /// pileup: callers waiting; snp: stations on the band
+    pub waiting: usize,
+    /// where the callsigns come from
+    pub calls_from: String,
+    /// the station we are answering now: (call as we copied it, frequency)
+    pub working: Option<(String, f64)>,
+    /// the band the callers fall in, Hz
+    pub band: (f64, f64),
+    /// the engine channel of that station (it may have closed since)
+    pub working_ch: Option<u64>,
+}
+
+/// The picker as measured best (2026-12-13): the earliest of the sure, clear and unambiguous
+/// calls; a call copied twice gets no credit (calling twice is bad manners).
+pub fn picker_rule() -> crate::demo::Crowd {
+    let mut c = crate::demo::Crowd::off();
+    c.reliable_first = true;
+    c.twice_ok = false;
+    c
+}
+
+/// The demo as the GUI runs it, and whether it is the few-caller one worked in single mode.
+pub struct DemoRun {
+    pub d: Box<Demo>,
+    pub few: bool,
+    /// where the callsigns come from
+    pub calls_from: String,
+}
+
+impl DemoRun {
+    /// `calls`: real callsigns (empty: made-up ones), `calls_from` says where they came from.
+    /// few: a quiet frequency, a few callers at a time, worked with the single decoder; else a
+    /// pileup worked by the skimmer.
+    pub fn new(seed: u64, rate: f64, wpm: f64, few: bool, calls: Vec<String>, calls_from: String) -> Self {
+        let mut r = if few {
+            DemoRun { d: Box::new(Demo::new(seed, "XX9DX", wpm, rate, 4, 3, calls, Pitch::single())), few, calls_from }
+        } else {
+            DemoRun { d: Box::new(Demo::new(seed, "XX9DX", wpm, rate, 60, 10, calls, Pitch::pileup())), few, calls_from }
+        };
+        r.d.op.picker.crowd = picker_rule();
+        r.d.op.picker.theta = if few { Picker::THETA_SINGLE } else { Picker::THETA_PILEUP };
+        r
+    }
+
+    /// The band the demo's callers fall in, Hz (the engine's lo..hi).
+    pub fn band(few: bool) -> (f64, f64) {
+        if few { Pitch::single().band() } else { Pitch::pileup().band() }
+    }
+
+    /// The next block of band audio (3200 Hz) and our own sidetone.
+    pub fn audio(&mut self) -> (Vec<f32>, Vec<f32>) {
+        self.d.audio()
+    }
+
+    /// The operator reads what the engine copied and acts on it.
+    pub fn listen(&mut self, e: &mut Engine) -> Result<(), Error> {
+        self.d.listen(e)
+    }
+
+    pub fn dto(&self) -> DemoDto {
+        let d = &self.d;
+        let (t, op) = (d.t(), &d.op);
+        let tail = |n: usize, len: usize| len.saturating_sub(n);
+        DemoDto {
+            kind: if self.few { "single" } else { "pileup" },
+            my: op.my.clone(),
+            wpm: op.keying.wpm,
+            state: serde_json::to_value(op.state).ok().and_then(|v| v.as_str().map(String::from)).unwrap_or_default(),
+            stats: op.stats.clone(),
+            sending: op.sends.last().filter(|s| t < s.t1 + 0.3).cloned(),
+            sends: op.sends[tail(40, op.sends.len())..].to_vec(),
+            log: op.log[tail(200, op.log.len())..].to_vec(),
+            on_air: d.world.on_air(t).into_iter().map(|x| OnAir { call: x.who.clone(), f: x.f, snr: x.snr, wpm: x.wpm, text: x.text.clone() }).collect(),
+            waiting: d.world.pool.len(),
+            calls_from: self.calls_from.clone(),
+            working: (op.state == State::Exchange).then(|| (op.sent.clone(), op.lock_f.unwrap_or(0.0))),
+            band: d.world.pitch.band(),
+            working_ch: if op.state == State::Exchange { op.lock_ch } else { None },
+        }
+    }
+
+    /// The picker's view with the demo's truth: the station picked up is the one the operator
+    /// works, until it logs it; and who really called this round.
+    pub fn pick(&self, e: &Engine) -> PickDto {
+        let op = &self.d.op;
+        let mut v = op.picker.view(e.t());
+        v.picked = (op.state == State::Exchange)
+            .then(|| PickAdvice { text: op.sent.clone(), f: op.lock_f.unwrap_or(0.0), ch: op.lock_ch, partial: false });
+        self.pick_truth(v)
+    }
+
+    fn pick_truth(&self, v: PickView) -> PickDto {
+        let d = &self.d;
+        let t = d.t();
+        let round: Vec<_> = d.world.txs.iter().filter(|x| !x.who.is_empty() && x.t1 >= v.from - 0.5 && x.t0 <= t).collect();
+        let mut ok = vec![];
+        let mut call = vec![];
+        for w in &v.words {
+            if w.call {
+                let near = round.iter().map(|x| (edit_distance(&w.text, &x.who), &x.who)).min();
+                ok.push(near.is_some_and(|(n, _)| n == 0));
+                call.push(near.filter(|(n, _)| *n <= 3).map(|(_, c)| c.clone()));
+            } else {
+                let hit = round.iter().find(|x| x.who.contains(&w.text));
+                ok.push(hit.is_some());
+                call.push(hit.map(|x| x.who.clone()));
+            }
+        }
+        let missed = if v.over {
+            // once per caller (a caller may send twice in a round, not always back to back)
+            let mut seen = std::collections::HashSet::new();
+            round
+                .iter()
+                .filter(|x| x.text.split_whitespace().any(|k| k == x.who) && !v.words.iter().any(|w| w.text == x.who))
+                .filter(|x| seen.insert(x.who.clone()))
+                .map(|x| OnAir { call: x.who.clone(), f: x.f, snr: x.snr, wpm: x.wpm, text: x.text.clone() })
+                .collect()
+        } else {
+            vec![]
+        };
+        PickDto { view: v, truth: Some(PickTruth { ok, call, missed }) }
+    }
+}
+
+/// The picker for a receive-only source (a WAV file, a sound card): it finds rounds from gaps
+/// on the band (the demo's operator has its own picker, which knows when we sent).
+pub struct Receive {
+    ears: Listener,
+    pub picker: Picker,
+}
+
+impl Default for Receive {
+    fn default() -> Self {
+        let mut picker = Picker::new("", Rounds::Gap(1.6));
+        picker.crowd = picker_rule();
+        Self { ears: Listener::default(), picker }
+    }
+}
+
+impl Receive {
+    /// After every push to the engine.
+    pub fn listen(&mut self, e: &mut Engine) {
+        self.picker.theta = if e.mode == Mode::Single { Picker::THETA_SINGLE } else { Picker::THETA_PILEUP };
+        self.picker.listen(self.ears.take(e, ""));
+    }
+
+    pub fn pick(&self, e: &Engine) -> PickDto {
+        PickDto { view: self.picker.view(e.t()), truth: None }
+    }
+}
+
+/// Builds the snapshots: remembers what was already sent (decoder frames per channel, closed
+/// channels) and the CPU time at the last one.
+#[derive(Default)]
+pub struct Snapshots {
+    sent: HashMap<u64, u64>,
+    closed_sent: usize,
+    cpu0: (f64, f64),
+}
+
+impl Snapshots {
+    /// `pos`: (position, duration) in a file.
+    pub fn take(&mut self, e: &mut Engine, pos: Option<(f64, f64)>, demo: Option<&DemoRun>, pick: Option<PickDto>) -> Snapshot {
+        let wf = std::mem::take(&mut e.wf_rows)
+            .into_iter()
+            .map(|r| r.into_iter().map(|v| v.round().clamp(-200.0, 200.0) as i16).collect())
+            .collect();
+        let mut chans = vec![];
+        for ch in &e.channels {
+            let d = &ch.dec;
+            let done = self.sent.entry(ch.id).or_insert(0);
+            let new = ((d.spec_count - *done) as usize).min(d.spec_out.len());
+            *done = d.spec_count;
+            let spec = d.spec_out[d.spec_out.len() - new..]
+                .iter()
+                .flat_map(|r| r.iter().map(|&v| (v * 40.0).clamp(0.0, 255.0) as u8))
+                .collect();
+            let lines = ch.lines.iter().rev().take(30).rev().cloned().collect();
+            chans.push(ChannelDto { id: ch.id, f: ch.f, pinned: ch.pinned, level_db: ch.level_db, resets: d.resets, lines, spec });
+        }
+        self.sent.retain(|id, _| e.channels.iter().any(|c| c.id == *id));
+        let closed = e.closed[self.closed_sent..].to_vec();
+        self.closed_sent = e.closed.len();
+        let (t, cpu) = (e.t(), e.cpu_s);
+        let load = if t > self.cpu0.0 { (cpu - self.cpu0.1) / (t - self.cpu0.0) } else { 0.0 };
+        self.cpu0 = (t, cpu);
+        Snapshot {
+            t,
+            mode: e.mode,
+            load,
+            wf,
+            wf_df: FS as f64 / WF_FFT as f64,
+            channels: chans,
+            closed,
+            pos: pos.map(|p| p.0),
+            duration: pos.map(|p| p.1),
+            demo: demo.map(|d| d.dto()),
+            pick,
+        }
+    }
+}

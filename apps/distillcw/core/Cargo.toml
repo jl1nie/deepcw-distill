@@ -8,13 +8,20 @@ publish = false
 description = "DistillCW engine: channel detection and AFC, per-channel streaming CTC decoding (ONNX Runtime), resampling, waterfall. Shared by the CLI and the Tauri GUI."
 
 [dependencies]
-ort = "=2.0.0-rc.15"
-ndarray = "0.17"
+ort = { version = "=2.0.0-rc.15", optional = true }
+ndarray = { version = "0.17", optional = true }
 rustfft = "6.4"
 num-complex = "0.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 hound = "3.5"
+# pure-Rust model backend (WASM, or no ONNX Runtime): the .dcwt blob run by distillcw-tiny
+distillcw-tiny = { path = "../../../embedded/tiny", optional = true }
+
+[features]
+default = ["ort"]
+ort = ["dep:ort", "dep:ndarray"]
+tiny = ["dep:distillcw-tiny"]
 
 [dev-dependencies]
 serde_json = "1"

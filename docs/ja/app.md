@@ -1,6 +1,6 @@
 # DistillCW 利用ガイド
 
-[English](../en/app.md) ・ この文書は英語版（原本）の翻訳です（2026-12-17 の版）。
+[English](../en/app.md) ・ この文書は英語版（原本）の翻訳です（2026-12-19 の版）。
 
 DistillCW は、受信機の音声から CW をデコードするアプリです。**Skimmer** モードでは帯域にある信号すべてを、それぞれのチャネルで同時にデコードします。**Single** モードでは 1 局を追ってデコードします。パイルアップでは**ピッカー**がどの局を取るかを勧めます。アプリは受信するだけで、送信機をキーイングしたり無線機を制御したりはしません。
 
@@ -16,6 +16,14 @@ DistillCW は、受信機の音声から CW をデコードするアプリです
 | Linux | — | ソースからビルドします（10 節） |
 
 モデルはプログラムに組み込まれているので、ほかにダウンロードするものはありません。
+
+**Web ブラウザで使う**：[Web 版](https://jl1nie.github.io/deepcw-distill/)は、同じエンジンとモデルをインストールなしで動かします（PC の Chrome、Edge、Firefox。最初に約 4 MB を読み込みます）。デコード結果はアプリと同じで、パイルアップのデモ 3 時間ぶんで、交信も文字も 1 字残らず一致しました。違うのは次の点です。
+
+- **Sound card**：ページがマイクを使ってよいか、ブラウザが一度だけ尋ねます。そのあと受信機の入力を選んでください。エコーキャンセル、ノイズ抑制、自動ゲインは切ってあります。
+- **WAV**：ブラウザが開ける音声ファイルなら何でも使えます（WAV、MP3、FLAC など）。ページを再読み込みしたら、ファイルを開き直してください。ブラウザはファイルを覚えていません。
+- **音声出力**：出力先を選べるのは Chrome と Edge だけです。ほかのブラウザでは、システムの既定の出力で鳴ります。
+- **デモ**：呼んでくる局のコールは作りものです（アプリは、JTDX の `ALLCALL7.TXT` があれば実在のコールを使います）。
+- 設定はブラウザが保存します。アプリの設定とは別です。
 
 **macOS**：アプリは公証（notarize）していません。アプリケーションフォルダにコピーしたあと、ターミナルで一度だけ隔離属性を外してください。
 
@@ -136,3 +144,13 @@ npx tauri build --no-bundle                                 # Linux：プログ�
 ```
 
 Rust と Node.js が必要です。Linux では、Tauri が求める WebKitGTK と ALSA の開発パッケージも入れてください。`apps/distillcw/models/` のモデルは実行ファイルに組み込まれます。
+
+Web 版（`wasm-pack` と Rust の `wasm32-unknown-unknown` ターゲットが必要です）：
+
+```bash
+cd apps/distillcw/gui && npm install
+npm run build:web             # WASM のエンジン（../web）とページを dist-web/ に作る
+npx vite preview --mode web   # http://localhost:4173/ で開く
+```
+
+モデルは、同じチェックポイントの `.dcwt`（`models/s3/h0/h0.dcwt`）を `distillcw-tiny`（純 Rust、float32）で動かします。`main` に push すると GitHub Pages に公開されます（`.github/workflows/distillcw-pages.yml`）。

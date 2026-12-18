@@ -229,13 +229,18 @@ impl Engine {
     }
 
     /// Feed audio at 3200 Hz.
+    /// The CPU time is added to `cpu_s`, except on WASM (no clock there: the caller adds it).
     pub fn push(&mut self, x: &[f32]) -> Result<(), Error> {
+        #[cfg(not(target_arch = "wasm32"))]
         let t0 = std::time::Instant::now();
         for b in x.chunks(320) {
             self.step(b)?;
         }
         self.trim_spec();
-        self.cpu_s += t0.elapsed().as_secs_f64();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.cpu_s += t0.elapsed().as_secs_f64();
+        }
         Ok(())
     }
 

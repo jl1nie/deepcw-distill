@@ -5,7 +5,7 @@
 [DeepCW](https://github.com/e04/deepcw-engine) から蒸留した小さなストリーミング CW（モールス）デコーダーと、それを使った DX パイルアップ向けのデスクトップの CW スキマー **DistillCW** です。
 
 - **モデル**（st96la_c）は、音声を 0.48 秒ずつ受け取りながらデコードします。大きさは DeepCW の 4 分の 1 です。強い信号は誤りなく読み、弱い信号とパイルアップでは DeepCW より誤りが少なくなっています。
-- **アプリ** DistillCW は、受信機の帯域にある CW をすべて同時にデコードする（Skimmer）か、1 局を追ってデコードし（Single）、パイルアップではピッカーがどの局を取るかを勧めます。Windows 版と macOS 版はダウンロードしてすぐに使えます。Linux ではソースからビルドしてください。
+- **アプリ** DistillCW は、受信機の帯域にある CW をすべて同時にデコードする（Skimmer）か、1 局を追ってデコードし（Single）、パイルアップではピッカーがどの局を取るかを勧めます。Windows 版と macOS 版はダウンロードしてすぐに使えます。Linux ではソースからビルドしてください。インストール不要の [Web 版](https://jl1nie.github.io/deepcw-distill/)もあり、ブラウザで動きます。
 
 ## 成績
 
@@ -42,7 +42,7 @@
 
 ### すぐに試すには
 
-**アプリ**：[リリース](https://github.com/jl1nie/deepcw-distill/releases/tag/distillcw-v0.2.0)から `DistillCW.exe`（Windows）か `.dmg`（macOS、Apple Silicon）をダウンロードし、サウンドカードを選んで ▶ Start を押します。最初に Demo を選ぶと、仮想のパイルアップをさばく様子を見られます。
+**アプリ**：[リリース](https://github.com/jl1nie/deepcw-distill/releases/tag/distillcw-v0.2.0)から `DistillCW.exe`（Windows）か `.dmg`（macOS、Apple Silicon）をダウンロードし、サウンドカードを選んで ▶ Start を押します。最初に Demo を選ぶと、仮想のパイルアップをさばく様子を見られます。[Web 版](https://jl1nie.github.io/deepcw-distill/)なら、同じエンジンとモデルがブラウザで動きます。
 
 **モデル**（Python。numpy と onnxruntime だけで動きます）：
 

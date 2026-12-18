@@ -11,8 +11,6 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use ort::session::Session;
-use ort::value::Tensor;
 use rustfft::{num_complex::Complex, Fft, FftPlanner};
 use serde::Deserialize;
 
@@ -46,6 +44,9 @@ pub struct Meta {
     pub spectrogram_min_freq_hz: f64,
     #[serde(default = "default_hi")]
     pub spectrogram_max_freq_hz: f64,
+    /// stacked context (s) given by the model itself (a .dcwt blob has no state tensors)
+    #[serde(skip)]
+    pub stacked_s: Option<f64>,
 }
 
 fn default_lo() -> f64 {
@@ -58,13 +59,16 @@ fn default_hi() -> f64 {
 impl Meta {
     /// A full-window model, decoded with DeepCW's own stitcher (`stitch.rs`).
     pub fn full_window(&self) -> bool {
-        self.state_names.is_empty()
+        self.chunk_input_frames == 0
     }
 
     /// How far back (s) an output can depend on, as `distillcw-tiny`'s
     /// `Config::stacked_context_s`: every layer adds its attention's past (the cached keys plus
     /// its own chunk) and its depthwise conv's history (the `cv` states).
     pub fn stacked_context_s(&self) -> f64 {
+        if let Some(s) = self.stacked_s {
+            return s;
+        }
         let frames: usize = self.state_names.iter().filter(|n| n.starts_with("cv"))
             .map(|n| self.state_shapes[n][2] + self.left_context_frames + self.chunk_encoder_frames)
             .sum();
@@ -80,24 +84,54 @@ impl Meta {
 
 /// A loaded model, shared by every channel (each channel keeps its own state).
 pub struct Model {
-    session: std::sync::Mutex<Session>,
+    backend: Backend,
     pub meta: Meta,
-    out_names: Vec<String>,
+}
+
+enum Backend {
+    #[cfg(feature = "ort")]
+    Ort { session: std::sync::Mutex<ort::session::Session>, out_names: Vec<String> },
+    /// distillcw-tiny in float32 (no int8): the same network as the ONNX, in pure Rust
+    #[cfg(feature = "tiny")]
+    Tiny(distillcw_tiny::model::Model<'static>),
+}
+
+/// One channel's model state.
+pub enum State {
+    /// the ONNX's state tensors, in `Meta::state_names` order
+    Tensors(Vec<Vec<f32>>),
+    #[cfg(feature = "tiny")]
+    Tiny(Box<distillcw_tiny::model::State>),
+}
+
+impl State {
+    fn clear(&mut self) {
+        match self {
+            State::Tensors(t) => t.iter_mut().for_each(|s| s.fill(0.0)),
+            #[cfg(feature = "tiny")]
+            State::Tiny(s) => s.clear(),
+        }
+    }
 }
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
 
 impl Model {
-    /// `path` is the `*_stream.onnx`; its metadata is `path` + ".json".
+    /// `path` is the `*_stream.onnx` (its metadata is `path` + ".json") or a `.dcwt` blob.
     pub fn load(path: impl AsRef<Path>) -> Result<Arc<Self>, Error> {
         let path = path.as_ref();
-        let onnx = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        if path.extension().is_some_and(|x| x == "dcwt") {
+            return Self::from_dcwt(&bytes);
+        }
         let meta = std::fs::read(format!("{}.json", path.display()))?;
-        Self::from_memory(&onnx, &meta)
+        Self::from_memory(&bytes, &meta)
     }
 
     /// A model held in memory (e.g. built into the program with include_bytes!).
+    #[cfg(feature = "ort")]
     pub fn from_memory(onnx: &[u8], meta_json: &[u8]) -> Result<Arc<Self>, Error> {
+        use ort::session::Session;
         let meta: Meta = serde_json::from_slice(meta_json)?;
         // one ONNX Runtime environment per process, shared by every model loaded
         static ENV: std::sync::OnceLock<ort::environment::Environment> = std::sync::OnceLock::new();
@@ -114,39 +148,121 @@ impl Model {
             .map_err(|e| -> Error { e.to_string().into() })?
             .commit_from_memory(onnx)?;
         let out_names = session.outputs().iter().map(|o| o.name().to_string()).collect();
-        Ok(Arc::new(Self { session: std::sync::Mutex::new(session), meta, out_names }))
+        Ok(Arc::new(Self { backend: Backend::Ort { session: std::sync::Mutex::new(session), out_names }, meta }))
+    }
+
+    #[cfg(not(feature = "ort"))]
+    pub fn from_memory(_onnx: &[u8], _meta_json: &[u8]) -> Result<Arc<Self>, Error> {
+        Err("this build has no ONNX Runtime: give a .dcwt model".into())
+    }
+
+    /// A `.dcwt` blob (`scripts/export_tiny.py`), run by distillcw-tiny in float32. The model
+    /// lives as long as the program (its weights are read in place from a copy kept for good).
+    #[cfg(feature = "tiny")]
+    pub fn from_dcwt(blob: &[u8]) -> Result<Arc<Self>, Error> {
+        use distillcw_tiny::{blob::Blob, CHARS, BLANK, N42};
+        // a 16-aligned copy that is never freed
+        let words: &'static mut [u128] = Box::leak(vec![0u128; blob.len().div_ceil(16)].into_boxed_slice());
+        // SAFETY: words holds at least blob.len() bytes, and u8 has no alignment
+        let bytes: &'static [u8] = unsafe {
+            std::ptr::copy_nonoverlapping(blob.as_ptr(), words.as_mut_ptr() as *mut u8, blob.len());
+            std::slice::from_raw_parts(words.as_ptr() as *const u8, blob.len())
+        };
+        let b = Blob::parse(bytes).map_err(|e| format!("dcwt: {e:?}"))?;
+        let m = distillcw_tiny::model::Model::new(&b).map_err(|e| format!("dcwt: {e:?}"))?;
+        let c = m.cfg;
+        if c.freq_bins != BINS {
+            return Err(format!("dcwt: {} frequency bins, not {BINS}", c.freq_bins).into());
+        }
+        let meta = Meta {
+            chars: CHARS.iter().map(|&b| (b as char).to_string()).collect(),
+            blank_index: BLANK,
+            chunk_input_frames: m.input_frames(),
+            chunk_encoder_frames: c.chunk,
+            state_names: vec![],
+            state_shapes: Default::default(),
+            lookahead_chunks: c.lookahead_chunks,
+            left_context_frames: c.left_chunks * c.chunk,
+            num_classes: N42,
+            spectrogram_min_freq_hz: default_lo(),
+            spectrogram_max_freq_hz: default_hi(),
+            stacked_s: Some(c.stacked_context_s()),
+        };
+        Ok(Arc::new(Self { backend: Backend::Tiny(m), meta }))
+    }
+
+    #[cfg(not(feature = "tiny"))]
+    pub fn from_dcwt(_blob: &[u8]) -> Result<Arc<Self>, Error> {
+        Err("this build has no distillcw-tiny backend: give a *_stream.onnx model".into())
+    }
+
+    /// A fresh (zero) state for one channel.
+    pub fn new_state(&self) -> State {
+        match &self.backend {
+            #[cfg(feature = "ort")]
+            Backend::Ort { .. } => {
+                let m = &self.meta;
+                State::Tensors(m.state_names.iter().map(|n| vec![0.0f32; m.state_shapes[n].iter().product()]).collect())
+            }
+            #[cfg(feature = "tiny")]
+            Backend::Tiny(t) => State::Tiny(Box::new(t.new_state())),
+        }
     }
 
     /// A full-window model on one window: spectrogram [frames × bins]; returns log-probs.
     pub fn run_full(&self, spec: &[f32], frames: usize, bins: usize) -> Result<(Vec<f32>, usize), Error> {
-        let inputs = ort::inputs!["spectrogram" => Tensor::from_array(([1usize, 1, frames, bins], spec.to_vec()))?];
-        let mut sess = self.session.lock().unwrap();
-        let out = sess.run(inputs)?;
-        let (shape, lp) = out["log_probs"].try_extract_tensor::<f32>()?;
-        Ok((lp.to_vec(), shape[2] as usize))
+        match &self.backend {
+            #[cfg(feature = "ort")]
+            Backend::Ort { session, .. } => {
+                use ort::value::Tensor;
+                let inputs = ort::inputs!["spectrogram" => Tensor::from_array(([1usize, 1, frames, bins], spec.to_vec()))?];
+                let mut sess = session.lock().unwrap();
+                let out = sess.run(inputs)?;
+                let (shape, lp) = out["log_probs"].try_extract_tensor::<f32>()?;
+                Ok((lp.to_vec(), shape[2] as usize))
+            }
+            #[cfg(feature = "tiny")]
+            Backend::Tiny(_) => {
+                let _ = (spec, frames, bins);
+                Err("a .dcwt model is a streaming one".into())
+            }
+        }
     }
 
-    /// One step: spectrogram [chunk_input_frames × 65] and the state; returns log-probs
-    /// [frames × classes] (row-major) and the new state.
-    fn run(&self, spec: &[f32], state: &[Vec<f32>]) -> Result<(Vec<f32>, usize, Vec<Vec<f32>>), Error> {
-        let m = &self.meta;
-        let mut inputs = ort::inputs!["spectrogram" => Tensor::from_array(([1usize, 1, m.chunk_input_frames, BINS], spec.to_vec()))?];
-        for (name, s) in m.state_names.iter().zip(state) {
-            let shape = m.state_shapes[name].clone();
-            inputs.push((format!("in_{name}").into(), Tensor::from_array((shape, s.clone()))?.into()));
+    /// One step: spectrogram [chunk_input_frames × 65] and the state (updated in place);
+    /// returns log-probs [frames × classes] (row-major).
+    fn run(&self, spec: &[f32], state: &mut State) -> Result<(Vec<f32>, usize), Error> {
+        match (&self.backend, state) {
+            #[cfg(feature = "ort")]
+            (Backend::Ort { session, out_names }, State::Tensors(state)) => {
+                use ort::value::Tensor;
+                let m = &self.meta;
+                let mut inputs = ort::inputs!["spectrogram" => Tensor::from_array(([1usize, 1, m.chunk_input_frames, BINS], spec.to_vec()))?];
+                for (name, s) in m.state_names.iter().zip(state.iter()) {
+                    let shape = m.state_shapes[name].clone();
+                    inputs.push((format!("in_{name}").into(), Tensor::from_array((shape, s.clone()))?.into()));
+                }
+                let mut sess = session.lock().unwrap();
+                let out = sess.run(inputs)?;
+                let (shape, lp) = out["log_probs"].try_extract_tensor::<f32>()?;
+                let classes = shape[2] as usize;
+                let lp = lp.to_vec();
+                for (name, s) in m.state_names.iter().zip(state.iter_mut()) {
+                    let key = format!("out_{name}");
+                    debug_assert!(out_names.contains(&key));
+                    s.copy_from_slice(out[key.as_str()].try_extract_tensor::<f32>()?.1);
+                }
+                Ok((lp, classes))
+            }
+            #[cfg(feature = "tiny")]
+            (Backend::Tiny(t), State::Tiny(st)) => {
+                let mut out = vec![0.0f32; t.cfg.chunk * distillcw_tiny::N42];
+                t.step(spec, st, &mut out);
+                Ok((out, distillcw_tiny::N42))
+            }
+            #[allow(unreachable_patterns)]
+            _ => Err("model state of another backend".into()),
         }
-        let mut sess = self.session.lock().unwrap();
-        let out = sess.run(inputs)?;
-        let (shape, lp) = out["log_probs"].try_extract_tensor::<f32>()?;
-        let classes = shape[2] as usize;
-        let lp = lp.to_vec();
-        let mut new = Vec::with_capacity(m.state_names.len());
-        for name in &m.state_names {
-            let key = format!("out_{name}");
-            debug_assert!(self.out_names.contains(&key));
-            new.push(out[key.as_str()].try_extract_tensor::<f32>()?.1.to_vec());
-        }
-        Ok((lp, classes, new))
     }
 }
 
@@ -154,7 +270,7 @@ pub struct StreamingDecoder {
     model: Arc<Model>,
     fft: Arc<dyn Fft<f32>>,
     window: Vec<f32>,
-    state: Vec<Vec<f32>>,
+    state: State,
     buf: Vec<f32>,
     off: i64,
     next_frame: i64,
@@ -198,7 +314,7 @@ const RAYLEIGH: f32 = 2.145_966; // sqrt(-2 ln 0.1)
 impl StreamingDecoder {
     pub fn new(model: Arc<Model>, reset_after_s: Option<f64>) -> Self {
         let m = &model.meta;
-        let state = m.state_names.iter().map(|n| vec![0.0f32; m.state_shapes[n].iter().product()]).collect();
+        let state = model.new_state();
         let skip = m.lookahead_chunks;
         // np.hanning(FFT + 1)[:-1]
         let window = (0..FFT)
@@ -317,8 +433,7 @@ impl StreamingDecoder {
             self.spec_count += spec.len() as u64;
         }
         let flat: Vec<f32> = spec.iter().flat_map(|r| r.iter().copied()).collect();
-        let (lp, classes, state) = self.model.run(&flat, &self.state)?;
-        self.state = state;
+        let (lp, classes) = self.model.run(&flat, &mut self.state)?;
         if self.skip > 0 {
             self.skip -= 1;
             return Ok(String::new());
@@ -366,9 +481,7 @@ impl StreamingDecoder {
         }
         self.resets += 1;
         let m = &self.model.meta;
-        for s in self.state.iter_mut() {
-            s.iter_mut().for_each(|v| *v = 0.0);
-        }
+        self.state.clear();
         self.skip = m.lookahead_chunks;
         self.prev = -1;
         self.idle_frames = 0;

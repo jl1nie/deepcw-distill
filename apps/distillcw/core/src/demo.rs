@@ -950,7 +950,15 @@ fn env_flag(name: &str) -> bool {
 /// least), so the last word of an over need not wait `word_gap()` (DISTILLCW_QUIET=1).
 fn quiet_end() -> bool {
     static G: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *G.get_or_init(|| env_flag("DISTILLCW_QUIET"))
+    *G.get_or_init(|| QUIET_SET.get().copied().unwrap_or_else(|| env_flag("DISTILLCW_QUIET")))
+}
+
+static QUIET_SET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+/// Sets what DISTILLCW_QUIET would (where there is no environment, as on WASM); before the
+/// first word is read, and once.
+pub fn set_quiet_end(on: bool) {
+    let _ = QUIET_SET.set(on);
 }
 
 /// Dit length from a word's characters, each dated at its end.

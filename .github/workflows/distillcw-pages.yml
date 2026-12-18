@@ -1,0 +1,77 @@
+# DistillCW in the browser (apps/distillcw/web + gui --mode web) on GitHub Pages:
+# https://jl1nie.github.io/deepcw-distill/
+#
+# Built and deployed on every push to main that touches the app, the tiny model code or the
+# app's model blob; or by hand (Actions > DistillCW web > Run workflow). The repository's Pages
+# source must be "GitHub Actions".
+name: DistillCW web
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "apps/distillcw/**"
+      - "embedded/tiny/**"
+      - "models/s3/h0/h0.dcwt"
+      - ".github/workflows/distillcw-pages.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: distillcw-pages
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: apps/distillcw
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: apps/distillcw/gui/package-lock.json
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/distillcw
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-pack
+
+      # the web build's model (H0 as a .dcwt run by distillcw-tiny) against the Python reference
+      - name: Test the engine on the pure-Rust model
+        run: DISTILLCW_MODEL=$GITHUB_WORKSPACE/models/s3/h0/h0.dcwt cargo test --release -p distillcw-core --features tiny --test golden
+
+      - name: Build the page
+        working-directory: apps/distillcw/gui
+        run: |
+          npm ci
+          npm run build:web
+
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: apps/distillcw/gui/dist-web
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4

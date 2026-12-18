@@ -9,3 +9,7 @@ description = "DistillCW on the command line: decode a WAV file and print each c
 
 [dependencies]
 distillcw-core = { path = "../core" }
+
+[features]
+# pure-Rust model backend: --model x.dcwt
+tiny = ["distillcw-core/tiny"]

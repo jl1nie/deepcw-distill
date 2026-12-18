@@ -9,6 +9,7 @@ pub mod engine;
 pub mod resample;
 pub mod steer;
 pub mod stitch;
+pub mod ui;
 pub mod wav;
 
 /// The model's sample rate.

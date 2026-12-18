@@ -7,7 +7,6 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -17,13 +16,14 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 mod player;
 use distillcw_core::{
     decoder::Model,
-    demo::{Pitch, edit_distance, find_allcall7, load_callsigns, Demo, Listener, PickAdvice, PickView, Picker, Qso, Rounds, Sent, Stats},
-    engine::{Closed, Config, Engine, Line, Mode, WF_FFT},
+    demo::{find_allcall7, load_callsigns},
+    engine::{Config, Engine},
     resample::Resampler,
+    ui::{DemoRun, Receive, Snapshots},
     wav::WavReader,
     FS,
 };
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use tauri::{AppHandle, Emitter, State};
 
 #[derive(Debug, Clone, Deserialize)]
@@ -55,158 +55,6 @@ enum Cmd {
     Close(u64),
     Speed(f64),
     Stop,
-}
-
-#[derive(Serialize, Clone)]
-struct ChannelDto {
-    id: u64,
-    f: f64,
-    pinned: bool,
-    level_db: f64,
-    resets: usize,
-    lines: Vec<Line>,
-    /// new decoder-input frames, row-major [rows × 65], 0..255 = log1p(|X|/noise) × 40
-    spec: Vec<u8>,
-}
-
-#[derive(Serialize, Clone)]
-struct Snapshot {
-    t: f64,
-    mode: Mode,
-    /// engine CPU time / audio time
-    load: f64,
-    /// new waterfall rows, dB, bins of FS/WF_FFT Hz from 0
-    wf: Vec<Vec<i16>>,
-    wf_df: f64,
-    channels: Vec<ChannelDto>,
-    closed: Vec<Closed>,
-    pos: Option<f64>,
-    duration: Option<f64>,
-    demo: Option<DemoDto>,
-    /// whom to pick up: the picker's advice and this round's calls and fragments
-    pick: Option<PickDto>,
-}
-
-#[derive(Serialize, Clone)]
-struct PickDto {
-    #[serde(flatten)]
-    view: PickView,
-    /// demo: the truth for each word (same order) and the callers not copied
-    truth: Option<PickTruth>,
-}
-
-#[derive(Serialize, Clone)]
-struct PickTruth {
-    /// per word: copied right (a call) or part of a real call (a fragment)
-    ok: Vec<bool>,
-    /// per word: the caller it was most likely (None: nobody close)
-    call: Vec<Option<String>>,
-    /// stations that sent their call this round and were not copied (once the burst is over)
-    missed: Vec<OnAir>,
-}
-
-#[derive(Serialize, Clone)]
-struct OnAir {
-    call: String,
-    f: f64,
-    snr: f64,
-    wpm: f64,
-    text: String,
-}
-
-#[derive(Serialize, Clone)]
-struct DemoDto {
-    /// "pileup" or "single"
-    kind: &'static str,
-    my: String,
-    wpm: f64,
-    state: String,
-    stats: Stats,
-    /// what we are sending now, if anything
-    sending: Option<Sent>,
-    sends: Vec<Sent>,
-    log: Vec<Qso>,
-    /// truth: stations transmitting now
-    on_air: Vec<OnAir>,
-    /// pileup: callers waiting; snp: stations on the band
-    waiting: usize,
-    /// where the callsigns come from
-    calls_from: String,
-    /// the station we are answering now: (call as we copied it, frequency)
-    working: Option<(String, f64)>,
-    /// the band the callers fall in, Hz
-    band: (f64, f64),
-    /// the engine channel of that station (it may have closed since)
-    working_ch: Option<u64>,
-}
-
-/// The demo and whether it is the few-caller one worked in single mode.
-struct DemoRun {
-    d: Box<Demo>,
-    few: bool,
-}
-
-impl DemoRun {
-    fn audio(&mut self) -> (Vec<f32>, Vec<f32>) {
-        self.d.audio()
-    }
-    fn listen(&mut self, e: &mut Engine) -> Result<(), distillcw_core::decoder::Error> {
-        self.d.listen(e)
-    }
-}
-
-fn demo_dto(run: &DemoRun, calls_from: &str) -> DemoDto {
-    let d = &run.d;
-    let (t, op) = (d.t(), &d.op);
-    let tail = |n: usize, len: usize| len.saturating_sub(n);
-    DemoDto {
-        kind: if run.few { "single" } else { "pileup" },
-        my: op.my.clone(),
-        wpm: op.keying.wpm,
-        state: serde_json::to_value(op.state).ok().and_then(|v| v.as_str().map(String::from)).unwrap_or_default(),
-        stats: op.stats.clone(),
-        sending: op.sends.last().filter(|s| t < s.t1 + 0.3).cloned(),
-        sends: op.sends[tail(40, op.sends.len())..].to_vec(),
-        log: op.log[tail(200, op.log.len())..].to_vec(),
-        on_air: d.world.on_air(t).into_iter().map(|x| OnAir { call: x.who.clone(), f: x.f, snr: x.snr, wpm: x.wpm, text: x.text.clone() }).collect(),
-        waiting: d.world.pool.len(),
-        calls_from: calls_from.into(),
-        working: (op.state == distillcw_core::demo::State::Exchange).then(|| (op.sent.clone(), op.lock_f.unwrap_or(0.0))),
-        band: d.world.pitch.band(),
-        working_ch: if op.state == distillcw_core::demo::State::Exchange { op.lock_ch } else { None },
-    }
-}
-
-/// The picker's view with the demo's truth: who really called this round.
-fn pick_truth(run: &DemoRun, v: PickView) -> PickDto {
-    let d = &run.d;
-    let t = d.t();
-    let round: Vec<_> = d.world.txs.iter().filter(|x| !x.who.is_empty() && x.t1 >= v.from - 0.5 && x.t0 <= t).collect();
-    let mut ok = vec![];
-    let mut call = vec![];
-    for w in &v.words {
-        if w.call {
-            let near = round.iter().map(|x| (edit_distance(&w.text, &x.who), &x.who)).min();
-            ok.push(near.is_some_and(|(n, _)| n == 0));
-            call.push(near.filter(|(n, _)| *n <= 3).map(|(_, c)| c.clone()));
-        } else {
-            let hit = round.iter().find(|x| x.who.contains(&w.text));
-            ok.push(hit.is_some());
-            call.push(hit.map(|x| x.who.clone()));
-        }
-    }
-    let missed = if v.over {
-        let mut m: Vec<OnAir> = round
-            .iter()
-            .filter(|x| x.text.split_whitespace().any(|k| k == x.who) && !v.words.iter().any(|w| w.text == x.who))
-            .map(|x| OnAir { call: x.who.clone(), f: x.f, snr: x.snr, wpm: x.wpm, text: x.text.clone() })
-            .collect();
-        m.dedup_by(|a, b| a.call == b.call);
-        m
-    } else {
-        vec![]
-    };
-    PickDto { view: v, truth: Some(PickTruth { ok, call, missed }) }
 }
 
 #[derive(Default)]
@@ -259,8 +107,7 @@ fn start(app: AppHandle, state: State<'_, AppState>, source: Source, settings: S
     let model = model(&app, &state)?;
     // the demo's callers fall in its pitch model's band
     let demo_band = match &source {
-        Source::Demo { few: true, .. } => Some(Pitch::single().band()),
-        Source::Demo { .. } => Some(Pitch::pileup().band()),
+        Source::Demo { few, .. } => Some(DemoRun::band(*few)),
         _ => None,
     };
     let cfg = Config {
@@ -339,7 +186,7 @@ enum Input {
     Wav { r: WavReader, speed: f64 },
     // the cpal stream is not Send on every platform: it is built in the worker
     Device { name: Option<String> },
-    Demo { d: DemoRun, speed: f64, calls_from: String },
+    Demo { d: DemoRun, speed: f64 },
 }
 
 impl Input {
@@ -357,16 +204,7 @@ impl Input {
                     Some(p) if !calls.is_empty() => format!("{} calls from {}", calls.len(), p.display()),
                     _ => "made-up calls (ALLCALL7.TXT not found)".into(),
                 };
-                // few: a quiet frequency, a few callers at a time, worked with the single decoder
-                let d = if *few {
-                    DemoRun { d: Box::new(Demo::new(*seed, "XX9DX", *wpm, *rate, 4, 3, calls, Pitch::single())), few: true }
-                } else {
-                    DemoRun { d: Box::new(Demo::new(*seed, "XX9DX", *wpm, *rate, 60, 10, calls, Pitch::pileup())), few: false }
-                };
-                let mut d = d;
-                d.d.op.picker.crowd = picker_rule();
-                d.d.op.picker.theta = if *few { Picker::THETA_SINGLE } else { Picker::THETA_PILEUP };
-                Input::Demo { d, speed: *speed, calls_from }
+                Input::Demo { d: DemoRun::new(*seed, *rate, *wpm, *few, calls, calls_from), speed: *speed }
             }
         })
     }
@@ -418,7 +256,6 @@ fn open_device(name: &Option<String>, tx: mpsc::Sender<Vec<f32>>) -> Result<(cpa
 // ---------------------------------------------------------------- worker
 fn worker(app: &AppHandle, mut e: Engine, input: Input, rx: mpsc::Receiver<Cmd>, output: Option<&str>) -> Result<(), String> {
     let (atx, arx) = mpsc::channel::<Vec<f32>>();
-    let mut calls_from = String::new();
     let (mut wav, mut demo, mut speed, _stream, rate) = match input {
         Input::Wav { r, speed } => {
             let rate = r.sample_rate;
@@ -428,25 +265,16 @@ fn worker(app: &AppHandle, mut e: Engine, input: Input, rx: mpsc::Receiver<Cmd>,
             let (s, rate) = open_device(&name, atx)?;
             (None, None, 1.0, Some(s), rate)
         }
-        Input::Demo { d, speed, calls_from: c } => {
-            calls_from = c;
-            (None, Some(d), speed, None, FS as u32)
-        }
+        Input::Demo { d, speed } => (None, Some(d), speed, None, FS as u32),
     };
     let mut rs = Resampler::new(rate as f64);
-    // a receive-only source: the picker finds rounds from gaps on the band (the demo's
-    // operator has its own picker, which knows when we sent)
-    let mut ears = Listener::default();
-    let mut picker = Picker::new("", Rounds::Gap(1.6));
-    picker.crowd = picker_rule();
+    let mut recv = Receive::default();
     // monitor: a WAV file is heard at 1x (a sound card is already heard by its owner)
     // the demo is heard too: the band plus our own sidetone
     let mut out = if wav.is_some() || demo.is_some() { player::Player::open(output) } else { None };
-    let mut sent: HashMap<u64, u64> = HashMap::new(); // channel id -> spec frames sent
-    let mut closed_sent = 0;
+    let mut snaps = Snapshots::default();
     let (mut t_wall, mut t_audio) = (Instant::now(), 0.0f64);
     let mut last_emit = Instant::now() - Duration::from_secs(1);
-    let mut cpu0 = (0.0, 0.0);
     loop {
         for c in rx.try_iter() {
             let r = match c {
@@ -499,8 +327,8 @@ fn worker(app: &AppHandle, mut e: Engine, input: Input, rx: mpsc::Receiver<Cmd>,
                 let x = r.read(0.1).map_err(|x| x.to_string())?;
                 if x.is_empty() {
                     e.flush().map_err(|x| x.to_string())?;
-                    let pick = Some(PickDto { view: picker.view(e.t()), truth: None });
-                    emit(app, &mut e, &mut sent, &mut closed_sent, cpu0, Some((r.position(), r.duration)), None, pick);
+                    let pick = Some(recv.pick(&e));
+                    let _ = app.emit("snapshot", snaps.take(&mut e, Some((r.position(), r.duration)), None, pick));
                     return Ok(());
                 }
                 t_audio += x.len() as f64 / rate as f64;
@@ -532,94 +360,18 @@ fn worker(app: &AppHandle, mut e: Engine, input: Input, rx: mpsc::Receiver<Cmd>,
         if let Some(d) = demo.as_mut() {
             d.listen(&mut e).map_err(|x| x.to_string())?;
         } else {
-            picker.theta = if e.mode == distillcw_core::engine::Mode::Single { Picker::THETA_SINGLE } else { Picker::THETA_PILEUP };
-            picker.listen(ears.take(&mut e, ""));
+            recv.listen(&mut e);
         }
         if last_emit.elapsed() >= Duration::from_millis(100) {
             last_emit = Instant::now();
             let pos = wav.as_ref().map(|r| (r.position(), r.duration));
             let pick = Some(match demo.as_ref() {
-                Some(d) => {
-                    // demo: the station picked up is the one the operator works, until it logs it
-                    let op = &d.d.op;
-                    let mut v = op.picker.view(e.t());
-                    v.picked = (op.state == distillcw_core::demo::State::Exchange)
-                        .then(|| PickAdvice { text: op.sent.clone(), f: op.lock_f.unwrap_or(0.0), ch: op.lock_ch, partial: false });
-                    pick_truth(d, v)
-                }
-                None => PickDto { view: picker.view(e.t()), truth: None },
+                Some(d) => d.pick(&e),
+                None => recv.pick(&e),
             });
-            cpu0 = emit(app, &mut e, &mut sent, &mut closed_sent, cpu0, pos, demo.as_ref().map(|d| (d, calls_from.as_str())), pick);
+            let _ = app.emit("snapshot", snaps.take(&mut e, pos, demo.as_ref(), pick));
         }
     }
-}
-
-fn emit(
-    app: &AppHandle,
-    e: &mut Engine,
-    sent: &mut HashMap<u64, u64>,
-    closed_sent: &mut usize,
-    cpu0: (f64, f64),
-    pos: Option<(f64, f64)>,
-    demo: Option<(&DemoRun, &str)>,
-    pick: Option<PickDto>,
-) -> (f64, f64) {
-    let wf = std::mem::take(&mut e.wf_rows)
-        .into_iter()
-        .map(|r| r.into_iter().map(|v| v.round().clamp(-200.0, 200.0) as i16).collect())
-        .collect();
-    let mut chans = vec![];
-    for ch in &e.channels {
-        let d = &ch.dec;
-        let done = sent.entry(ch.id).or_insert(0);
-        let new = ((d.spec_count - *done) as usize).min(d.spec_out.len());
-        *done = d.spec_count;
-        let spec = d.spec_out[d.spec_out.len() - new..]
-            .iter()
-            .flat_map(|r| r.iter().map(|&v| (v * 40.0).clamp(0.0, 255.0) as u8))
-            .collect();
-        let lines = ch.lines.iter().rev().take(30).rev().cloned().collect();
-        chans.push(ChannelDto {
-            id: ch.id,
-            f: ch.f,
-            pinned: ch.pinned,
-            level_db: ch.level_db,
-            resets: d.resets,
-            lines,
-            spec,
-        });
-    }
-    sent.retain(|id, _| e.channels.iter().any(|c| c.id == *id));
-    let closed = e.closed[*closed_sent..].to_vec();
-    *closed_sent = e.closed.len();
-    let (t, cpu) = (e.t(), e.cpu_s);
-    let load = if t > cpu0.0 { (cpu - cpu0.1) / (t - cpu0.0) } else { 0.0 };
-    let _ = app.emit(
-        "snapshot",
-        Snapshot {
-            t,
-            mode: e.mode,
-            load,
-            wf,
-            wf_df: FS as f64 / WF_FFT as f64,
-            channels: chans,
-            closed,
-            pos: pos.map(|p| p.0),
-            duration: pos.map(|p| p.1),
-            demo: demo.map(|(d, c)| demo_dto(d, c)),
-            pick,
-        },
-    );
-    (t, cpu)
-}
-
-/// The picker as measured best (2026-12-13): the earliest of the sure, clear and unambiguous
-/// calls; a call copied twice gets no credit (calling twice is bad manners).
-fn picker_rule() -> distillcw_core::demo::Crowd {
-    let mut c = distillcw_core::demo::Crowd::off();
-    c.reliable_first = true;
-    c.twice_ok = false;
-    c
 }
 
 fn main() {

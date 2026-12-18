@@ -12,6 +12,7 @@ built on it for DX pileups.
 - **The app**, DistillCW, decodes every CW signal in the receiver's passband at once
   (Skimmer) or follows one station (Single), and its picker suggests whom to work in a
   pileup. Windows and macOS builds are ready to download; on Linux, build it from source.
+  It also runs in a web browser, with nothing to install: [the web version](https://jl1nie.github.io/deepcw-distill/).
 
 ## Results
 
@@ -53,6 +54,7 @@ How these were measured, and what was tried on the way: [docs/en/results.md](doc
 **App**: download `DistillCW.exe` (Windows) or the `.dmg` (macOS, Apple Silicon) from the
 [release](https://github.com/jl1nie/deepcw-distill/releases/tag/distillcw-v0.2.0), choose
 your sound card and press ▶ Start. Try Demo first to watch it work a simulated pileup.
+Or open [the web version](https://jl1nie.github.io/deepcw-distill/) (the same engine and model, in the browser).
 
 **Model** (Python, needs only numpy and onnxruntime):
 

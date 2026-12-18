@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["core", "cli", "gui/src-tauri"]
+members = ["core", "cli", "gui/src-tauri", "web"]
 default-members = ["core", "cli", "gui/src-tauri"]
 
 [workspace.package]
