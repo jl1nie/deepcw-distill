@@ -50,7 +50,7 @@ How these were measured, and what was tried on the way: [docs/en/results.md](doc
 ### Quick start
 
 **App**: download `DistillCW.exe` (Windows) or the `.dmg` (macOS, Apple Silicon) from the
-[release](https://github.com/jl1nie/deepcw-distill/releases/tag/distillcw-v0.1.0), choose
+[release](https://github.com/jl1nie/deepcw-distill/releases/tag/distillcw-v0.2.0), choose
 your sound card and press ▶ Start. Try Demo first to watch it work a simulated pileup.
 
 **Model** (Python, needs only numpy and onnxruntime):
@@ -74,17 +74,22 @@ python -m deepcw_distill.train --preset st96la --prosign-tokens --alpha 0.5 --kd
 
 ## Downloads
 
-The [DistillCW release](https://github.com/jl1nie/deepcw-distill/releases/tag/distillcw-v0.1.0):
+The [DistillCW 0.2.0 release](https://github.com/jl1nie/deepcw-distill/releases/tag/distillcw-v0.2.0):
 
 | File | What it is |
 |---|---|
 | `DistillCW.exe` | The app for Windows, runs without installing |
 | `DistillCW_<version>_x64-setup.exe` | The app for Windows, installer |
 | `DistillCW_<version>_aarch64.dmg` | The app for macOS on Apple Silicon (not notarized: see the app guide) |
-| `st96la_c_stream.onnx` + `.json` | The model, streaming version (what the app uses) |
+
+The model files are on the [0.1.0 release](https://github.com/jl1nie/deepcw-distill/releases/tag/distillcw-v0.1.0):
+
+| File | What it is |
+|---|---|
+| `st96la_c_stream.onnx` + `.json` | The model, streaming version (what DistillCW 0.1.0 uses) |
 | `st96la_c.onnx` + `.json` | The model, whole-window version: same inputs and outputs as DeepCW's `model.onnx` |
 
-The streaming model is also in this repository, at `apps/distillcw/models/model_stream.onnx`.
+The streaming model of 0.2.0 (H0) is in this repository, at `apps/distillcw/models/model_stream.onnx`.
 
 ## Repository layout
 
@@ -97,8 +102,11 @@ docs/en, docs/ja  documentation (English is the original; Japanese is a translat
 
 ## Status
 
-- DistillCW 0.1.0 with model st96la_c (December 2026, the release downloads).
-- The app in this repository now embeds H0 (`st120la` with 2 past chunks, trained with
+- DistillCW 0.2.0 with model H0 (2026-12-18). In the demo, against 0.1.0 on the same seeds,
+  it works 20.6 more QSOs an hour in the pileup and 19.8 more in Single mode, about half from
+  the picker and half from the model in the pileup ([results.md](docs/en/results.md)).
+  DistillCW 0.1.0 (model st96la_c, 2026-12-12) stays on its release page.
+- Since 0.2.0 the app embeds H0 (`st120la` with 2 past chunks, trained with
   long clips of several transmissions; [model_family_plan.md](docs/en/model_family_plan.md),
   step 4). It reads continuous audio without the reset after silence; on the simulated QSO
   corpus its CER is 17.8% against 29.9% for the `st120la` it replaces (10 past chunks, with

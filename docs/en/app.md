@@ -10,7 +10,7 @@ transmitter or control the radio.
 ## 1. Install
 
 Download from the
-[release page](https://github.com/jl1nie/deepcw-distill/releases/tag/distillcw-v0.1.0).
+[release page](https://github.com/jl1nie/deepcw-distill/releases/tag/distillcw-v0.2.0).
 
 | System | File | Notes |
 |---|---|---|

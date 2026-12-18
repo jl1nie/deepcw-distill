@@ -41,7 +41,7 @@
 
 ### すぐに試すには
 
-**アプリ**：[リリース](https://github.com/jl1nie/deepcw-distill/releases/tag/distillcw-v0.1.0)から `DistillCW.exe`（Windows）か `.dmg`（macOS、Apple Silicon）をダウンロードし、サウンドカードを選んで ▶ Start を押します。最初に Demo を選ぶと、仮想のパイルアップをさばく様子を見られます。
+**アプリ**：[リリース](https://github.com/jl1nie/deepcw-distill/releases/tag/distillcw-v0.2.0)から `DistillCW.exe`（Windows）か `.dmg`（macOS、Apple Silicon）をダウンロードし、サウンドカードを選んで ▶ Start を押します。最初に Demo を選ぶと、仮想のパイルアップをさばく様子を見られます。
 
 **モデル**（Python。numpy と onnxruntime だけで動きます）：
 
@@ -64,17 +64,22 @@ python -m deepcw_distill.train --preset st96la --prosign-tokens --alpha 0.5 --kd
 
 ## ダウンロード
 
-[DistillCW のリリース](https://github.com/jl1nie/deepcw-distill/releases/tag/distillcw-v0.1.0)にあるもの：
+[DistillCW 0.2.0 のリリース](https://github.com/jl1nie/deepcw-distill/releases/tag/distillcw-v0.2.0)にあるもの：
 
 | ファイル | 中身 |
 |---|---|
 | `DistillCW.exe` | Windows 用のアプリ。インストールせずに動きます |
 | `DistillCW_<版>_x64-setup.exe` | Windows 用のアプリのインストーラー |
 | `DistillCW_<版>_aarch64.dmg` | macOS（Apple Silicon）用のアプリ（公証していないので、アプリのガイドを参照） |
-| `st96la_c_stream.onnx` ＋ `.json` | モデルのストリーミング版（アプリが使うもの） |
+
+モデルのファイルは [0.1.0 のリリース](https://github.com/jl1nie/deepcw-distill/releases/tag/distillcw-v0.1.0)にあります：
+
+| ファイル | 中身 |
+|---|---|
+| `st96la_c_stream.onnx` ＋ `.json` | モデルのストリーミング版（DistillCW 0.1.0 が使うもの） |
 | `st96la_c.onnx` ＋ `.json` | モデルの全区間版。入出力は DeepCW の `model.onnx` と同じです |
 
-ストリーミング版のモデルは、このリポジトリの `apps/distillcw/models/model_stream.onnx` にもあります。
+0.2.0 のストリーミング版のモデル（H0）は、このリポジトリの `apps/distillcw/models/model_stream.onnx` にあります。
 
 ## リポジトリの構成
 
@@ -87,8 +92,8 @@ docs/en, docs/ja  ドキュメント（英語が原本、日本語は翻訳）
 
 ## 現状
 
-- DistillCW 0.1.0、モデルは st96la_c（2026 年 12 月、リリースのダウンロード）。
-- このリポジトリのアプリは H0（過去 2 チャンクの `st120la` を、複数の送信を含む長いクリップで学習したもの。[model_family_plan.md](docs/ja/model_family_plan.md) の手順 4）を埋め込むように変えました。無音のあとの初期化なしで連続した音声を読めます。模擬交信のコーパスでの文字誤り率は、置き換えた `st120la`（過去 10 チャンク、初期化あり）の 29.9% に対して 17.8% です。数秒前に別の送信があったときに送信の頭が落ちることもなくなり、チューニングのキャリアを `0` と読むこともほとんどなくなりました。2026-12-17 からは flutter を含むフェージングでも学習していて、弱いフェージングの信号をよく読みます（[results.md](docs/ja/results.md)）。デモでは 1 時間あたり 181 交信（前のモデルは 178。10 シードで、差は誤差の範囲）で、BUST はありません。st96la_c は `apps/distillcw/models/st96la_c_stream.onnx` としてリポジトリに残しています。上の表はまだ st96la_c の値です。
+- DistillCW 0.2.0、モデルは H0（2026-12-18）。デモで同じシードの 0.1.0 と比べると、1 時間あたりの交信数はパイルアップで 20.6、シングルモードで 19.8 多くなりました。パイルアップではおよそ半分がピッカー、半分がモデルによるものです（[results.md](docs/ja/results.md)）。DistillCW 0.1.0（モデル st96la_c、2026-12-12）はそのリリースページに残しています。
+- 0.2.0 からアプリは H0（過去 2 チャンクの `st120la` を、複数の送信を含む長いクリップで学習したもの。[model_family_plan.md](docs/ja/model_family_plan.md) の手順 4）を埋め込んでいます。無音のあとの初期化なしで連続した音声を読めます。模擬交信のコーパスでの文字誤り率は、置き換えた `st120la`（過去 10 チャンク、初期化あり）の 29.9% に対して 17.8% です。数秒前に別の送信があったときに送信の頭が落ちることもなくなり、チューニングのキャリアを `0` と読むこともほとんどなくなりました。2026-12-17 からは flutter を含むフェージングでも学習していて、弱いフェージングの信号をよく読みます（[results.md](docs/ja/results.md)）。デモでは 1 時間あたり 181 交信（前のモデルは 178。10 シードで、差は誤差の範囲）で、BUST はありません。st96la_c は `apps/distillcw/models/st96la_c_stream.onnx` としてリポジトリに残しています。上の表はまだ st96la_c の値です。
 - 作業中：M5Stack CoreS3（ESP32-S3）単体で動くデコーダー。[docs/ja/esp32.md](docs/ja/esp32.md) を参照。
 
 ## ライセンスと謝辞
