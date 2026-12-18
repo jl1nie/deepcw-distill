@@ -294,4 +294,8 @@ code of that day (e9628fd) and today's, it is 162-164 on these seeds.
   transmissions missed against 13, calls 444 against 420; CQ 36.2% against 14.2% (callers
   beyond 40 Hz need a tap), calls 88 against 144. On the board, 20 minutes of the QSO corpus:
   11.5% (host 14.2%), at most 1.0 s behind.
+- **H0b (the app's model) re-estimated the same way: no change, not swapped.** The app's path
+  (float ONNX at the station's frequency): strong corpora 1-3 24 → 25 character errors, 4-7
+  30 → 28, callsigns 7 → 6; −8 dB fading within 0.2 points, flutter 37.5 → 35.5 (16 scenes).
+  H0b hardly loses first letters to begin with (0.4% under 0.9).
 
