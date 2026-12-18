@@ -182,6 +182,35 @@ code of that day (e9628fd) and today's, it is 162-164 on these seeds.
   word ends on, more partial calls (272 against 156) and wrong picks (159 against 142), offset
   by answering sooner. The 119.9 of `notes.md` (st96la_c, oracle 138.6) was an older binary.
 
+### From the release to now, with the app's own settings (2026-12-18)
+
+The app (the GUI, demo and live) picks with `reliable_first` and no credit for a call copied
+twice (`gui/src-tauri/src/main.rs: picker_rule`); `distillcw-cli` does not unless given
+`--reliable-first --no-twice`, and the rows above were run without them. Everything else the
+CLI demo does is the app's (engine settings, θ by mode, single-mode lock, callers' rate, our
+speed, callsigns, audio path); the GUI's `DISTILLCW_QUIET=1` changes nothing in the demo while
+quiet-channel word ends are on (same output, seeds 0-1, both modes). The release
+(distillcw-v0.1.0) picked with θ 0.9 in both modes, a call copied twice accepted, the earliest
+call (or one 15 dB stronger), which is the CLI's default picker today; its exchange is not
+the same (later commits made corrections safer) and neither are the callers (they resend
+their call until we send it right; most at zero beat), so "release" below is its model and
+picker in today's demo.
+
+| `--demo 10`, paired by seed | Single (3 callers, seeds 0-59) | Pileup (10 callers, 0-29) |
+|---|---|---|
+| a. Release: st96la_c, `--theta 0.9`, `DISTILLCW_TU_AFTER_CORR=0 DISTILLCW_QUIET_CALLS=0` | 103.7 (1 busted) | 161.6 |
+| b. st96la_c, the app's picker (`--reliable-first --no-twice`) | 120.2 | 172.4 |
+| **c. H0b, the app's picker (the app now)** | **123.5** | **182.2** |
+| Picker, b − a | +16.5 (+9.3 to +23.8) | +10.8 (+2.4 to +19.0) |
+| Model, c − b | +3.3 (−4.1 to +10.6) | +9.8 (+2.0 to +17.6) |
+| Total, c − a | **+19.8 (+11.9 to +27.4)** | **+20.6 (+12.6 to +28.6)** |
+
+- In Single mode the picker did it: θ 0.5 answers calls the release's 0.9 dropped (AGN? 1,168
+  → 432, wrong picks 42 → 156, partial calls 80 → 230). In the pileup the picker and the
+  model share it; H0b cuts wrong picks (119 → 97) and AGN? (114 → 83).
+- With or without the app's picker rule, H0b reads the same: 182.2 against 182.8 (pileup),
+  123.5 against 123.4 (single).
+
 ## CoreS3: H0b on the board, the catch-up, S1 taught by H0b (2026-12-18)
 
 - **H0b runs on the CoreS3 but falls further behind.** 20 minutes of the CQ corpus over the
