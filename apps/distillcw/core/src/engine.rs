@@ -18,6 +18,40 @@ use rustfft::{num_complex::Complex, Fft, FftPlanner};
 use serde::Serialize;
 
 use crate::decoder::{Error, Model, StreamingDecoder, BINS};
+
+/// `single_switch`: a carrier this far over the channel's floor counts as a station.
+const SWITCH_SNR_DB: f64 = 6.0;
+/// Our own transmission, seen in the receiver's audio (muted, or our sidetone alone): the
+/// band's floor this far under the receive floor ...
+const TX_DROP_DB: f64 = 20.0;
+/// ... at every 0.1 s step for this long.
+const TX_MIN_S: f64 = 0.5;
+/// After our transmission, whom to take is decided once the detector's 1.5 s look holds only
+/// what came on after it; nobody by this long after it: keep the station.
+const TX_REARM_S: (f64, f64) = (1.5, 5.0);
+/// Once we have sent to the station, the end of its over waits this long (s) for our answer
+/// before Single moves on (instead of `single_switch`).
+const TX_ENGAGED_GAP_S: f64 = 3.0;
+/// We answer the station whose over just ended: a move to another this shortly (s) before our
+/// transmission began is undone.
+const TX_UNDO_S: f64 = 3.0;
+
+/// Our own transmissions, from the band's floor (single mode, listening only).
+#[derive(Default)]
+struct Tx {
+    /// band floor (dB) of each receive step in the last 10 s
+    rx_floor: std::collections::VecDeque<(f64, f64)>,
+    /// start of the current run of steps far under the receive floor
+    low_since: Option<f64>,
+    /// sending now
+    on: bool,
+    /// the end of our last transmission, while whom to take after it is still to be decided
+    rearm: Option<f64>,
+    /// we have sent to the station locked now
+    engaged: bool,
+    /// the last move at the end of an over: (the station left, when)
+    moved: Option<(f64, f64)>,
+}
 use crate::steer::Steer;
 use crate::FS;
 
@@ -97,6 +131,24 @@ impl Channel {
         self.nb_hist.iter().filter(|(t, _)| t - 0.1 >= t_from).any(|x| db(x.1) >= floor + db_over)
     }
 
+    /// How long (s) the carrier has been off: since the last 0.1 s step above the midpoint (in
+    /// dB) between the noise floor and the peak of the last 10 s. None when the channel holds
+    /// nothing `min_snr_db` over the floor.
+    pub fn off_for(&self, min_snr_db: f64) -> Option<f64> {
+        let &(t_last, _) = self.nb_hist.back()?;
+        let db = |p: f64| 10.0 * (p + 1e-12).log10();
+        let mut recent: Vec<f64> = self.nb_hist.iter().filter(|(t, _)| *t >= t_last - 10.0).map(|x| x.1).collect();
+        recent.sort_by(f64::total_cmp);
+        let floor = db(recent[recent.len() / 5]);
+        let peak = db(recent[recent.len() - 1]);
+        if peak - floor < min_snr_db {
+            return None;
+        }
+        let thr = floor + 0.5 * (peak - floor);
+        let on = self.nb_hist.iter().rev().find(|x| db(x.1) >= thr)?.0;
+        Some(t_last - on)
+    }
+
     /// Strongest carrier level between t0 and t1, dB.
     pub fn level_between(&self, t0: f64, t1: f64) -> f64 {
         let m = self.nb_hist.iter().filter(|(t, _)| *t >= t0 - 0.1 && *t <= t1 + 0.1).map(|x| x.1).fold(0.0, f64::max);
@@ -127,6 +179,11 @@ pub struct Config {
     pub close_after: f64,
     /// single mode: let go of a station not heard for this long, s
     pub single_release: f64,
+    /// single mode, listening only: once the station's carrier has been off this long (s; the
+    /// end of its over), move to whoever is sending elsewhere (the strongest), so the decoder
+    /// follows a QSO or a pileup from over to over. None: keep the station until
+    /// `single_release` (the demo's operator, which holds the station it works).
+    pub single_switch: Option<f64>,
     /// the idle reset (s with no character), used only if the model needs it
     /// (`Meta::needs_idle_reset`)
     pub reset_after: Option<f64>,
@@ -144,6 +201,7 @@ impl Default for Config {
             max_channels: 12,
             close_after: 20.0,
             single_release: 5.0,
+            single_switch: None,
             reset_after: Some(4.0),
             afc: 0.3,
             spec_seconds: 6.0,
@@ -176,6 +234,7 @@ pub struct Engine {
     /// channels opened from now on record character events (for the demo operator)
     pub record_events: bool,
     pub cpu_s: f64,
+    tx: Tx,
 }
 
 impl Engine {
@@ -203,6 +262,7 @@ impl Engine {
             single_wait: 0.0,
             record_events: false,
             cpu_s: 0.0,
+            tx: Tx::default(),
         }
     }
 
@@ -256,6 +316,9 @@ impl Engine {
         self.n += x.len();
         self.cur = x.len();
         self.waterfall(x.len());
+        if self.cfg.single_switch.is_some() {
+            self.watch_tx(x)?;
+        }
         if self.t() >= self.next_det {
             self.next_det = self.t() + 0.5;
             match self.mode {
@@ -266,6 +329,10 @@ impl Engine {
         let t = self.t();
         for ch in self.channels.iter_mut() {
             feed(ch, x, t)?;
+            if self.tx.on {
+                // our own transmission is no level of the station's
+                ch.nb_hist.pop_back();
+            }
         }
         self.cur = 0;
         {
@@ -273,7 +340,7 @@ impl Engine {
             let stale: Vec<u64> = self
                 .channels
                 .iter()
-                .filter(|c| !c.pinned && t - c.seen > after)
+                .filter(|c| !c.pinned && !self.tx.on && t - c.seen > after)
                 .map(|c| c.id)
                 .collect();
             for id in stale {
@@ -381,10 +448,98 @@ impl Engine {
         Ok(())
     }
 
-    /// Single mode: follow the station we have, or lock onto the first one to appear.
+    /// Our own transmission, from the band's floor (the median of 10 Hz bins over lo..hi in each
+    /// 0.1 s step): while we send, the receiver is muted or plays our sidetone alone, so the
+    /// floor falls far under the receive floor and stays there, also between the elements (a
+    /// strong station pulling the AGC down lets it rise in every gap). When it ends, the
+    /// decoders start afresh.
+    fn watch_tx(&mut self, x: &[f32]) -> Result<(), Error> {
+        let seg = 320;
+        if x.len() < seg {
+            return Ok(());
+        }
+        let t = self.t();
+        let win = hanning(seg);
+        let mut z: Vec<Complex<f64>> = x[x.len() - seg..].iter().zip(&win).map(|(&a, w)| Complex::new(a as f64 * w, 0.0)).collect();
+        self.det_fft.process(&mut z);
+        let df = FS as f64 / seg as f64;
+        let band: Vec<f64> = (1..seg / 2)
+            .filter(|&k| k as f64 * df >= self.cfg.lo && k as f64 * df <= self.cfg.hi)
+            .map(|k| z[k].norm_sqr())
+            .collect();
+        if band.is_empty() {
+            return Ok(());
+        }
+        let floor = 10.0 * (median(band) + 1e-30).log10();
+        let tx = &mut self.tx;
+        tx.rx_floor.retain(|&(t0, _)| t0 >= t - 10.0);
+        let rx = (tx.rx_floor.len() >= 10).then(|| median(tx.rx_floor.iter().map(|x| x.1).collect()));
+        let low = rx.is_some_and(|r| floor < r - TX_DROP_DB);
+        if low {
+            let since = *tx.low_since.get_or_insert(t);
+            if !tx.on && t - since >= TX_MIN_S {
+                tx.on = true;
+                tx.rearm = None;
+                tx.engaged = true;
+                // we answer the station whose over just ended, not one taken since
+                let undo = tx.moved.take().filter(|&(_, at)| since - at <= TX_UNDO_S).map(|m| m.0);
+                if let (Some(f), Some(ch)) = (undo, self.channels.first())
+                    && !ch.pinned
+                {
+                    let id = ch.id;
+                    self.close(id);
+                    self.open(f, false)?;
+                    self.tx.engaged = true;
+                }
+            }
+        } else {
+            tx.low_since = None;
+            tx.rx_floor.push_back((t, floor));
+            if tx.on {
+                tx.on = false;
+                tx.rearm = Some(t);
+            }
+        }
+        Ok(())
+    }
+
+    /// Our own transmission is going on (seen in the audio; single mode, listening only).
+    pub fn sending(&self) -> bool {
+        self.tx.on
+    }
+
+    /// Single mode: follow the station we have, or lock onto the first one to appear (and, with
+    /// `single_switch`, move on to the next station to send once its over ends).
     fn track_single(&mut self) -> Result<(), Error> {
         let t = self.t();
         let peaks = self.detect();
+        if self.tx.on {
+            // our own transmission: keep the station (it is listening to us); the sidetone is
+            // no one to lock onto
+            self.single_hold();
+            return Ok(());
+        }
+        if let Some(end) = self.tx.rearm
+            && t - end >= TX_REARM_S.0
+        {
+            // after our transmission: the station answers (keep it), else whoever calls now
+            let cur = self.channels.first().map(|c| (c.id, c.f, c.pinned));
+            let near = |f: f64| cur.is_some_and(|c| (f - c.1).abs() <= 20.0);
+            if cur.is_some_and(|c| c.2) || peaks.iter().any(|p| near(p.0)) {
+                self.tx.rearm = None;
+            } else if let Some(&(f, _)) = peaks.iter().max_by(|a, b| a.1.total_cmp(&b.1)) {
+                if let Some((id, _, _)) = cur {
+                    self.close(id);
+                }
+                self.open(f, false)?;
+                self.tx.rearm = None;
+                self.tx.engaged = true; // it answered us
+                return Ok(());
+            } else if t - end >= TX_REARM_S.1 {
+                self.tx.rearm = None;
+            }
+        }
+        let gap = self.cfg.single_switch.map(|g| if self.tx.engaged { TX_ENGAGED_GAP_S } else { g });
         if let Some(ch) = self.channels.first_mut() {
             let near = peaks.iter().map(|p| p.0).min_by(|a, b| (a - ch.f).abs().total_cmp(&(b - ch.f).abs()));
             if let Some(f) = near.filter(|f| (f - ch.f).abs() <= 20.0) {
@@ -392,6 +547,17 @@ impl Engine {
                 if !ch.pinned {
                     ch.f += self.cfg.afc * (f - ch.f);
                     ch.st.f = ch.f;
+                }
+            }
+            // its over has ended and someone else is sending: follow them
+            let over = !ch.pinned && self.tx.rearm.is_none() && gap.is_some_and(|gap| ch.off_for(SWITCH_SNR_DB).is_some_and(|q| q >= gap));
+            if over {
+                let (id, cf) = (ch.id, ch.f);
+                if let Some(&(f, _)) = peaks.iter().filter(|p| (p.0 - cf).abs() > 30.0).max_by(|a, b| a.1.total_cmp(&b.1)) {
+                    self.close(id);
+                    self.open(f, false)?;
+                    self.tx.engaged = false;
+                    self.tx.moved = Some((cf, t));
                 }
             }
             return Ok(());
@@ -403,6 +569,7 @@ impl Engine {
         let ok = |f: f64| !self.single_avoid.iter().any(|a| (a.0 - f).abs() <= 30.0);
         if let Some(&(f, _)) = peaks.iter().filter(|p| ok(p.0)).max_by(|a, b| a.1.total_cmp(&b.1)) {
             self.open(f, false)?;
+            self.tx.engaged = false;
         }
         Ok(())
     }

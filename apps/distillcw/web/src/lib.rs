@@ -20,6 +20,9 @@ use wasm_bindgen::prelude::*;
 /// this is the same checkpoint's blob).
 const MODEL: &[u8] = include_bytes!("../../../../models/s3/h0/h0.dcwt");
 
+/// Single mode, listening only: an over has ended after this long without its carrier.
+const SINGLE_SWITCH_S: f64 = 1.2;
+
 #[wasm_bindgen]
 extern "C" {
     #[wasm_bindgen(js_namespace = console, js_name = error)]
@@ -95,6 +98,8 @@ impl Session {
             thresh_db: s.thresh_db,
             max_channels: s.max_channels,
             reset_after: s.reset.then_some(4.0),
+            // listening only (not the demo's operator): Single follows the station sending now
+            single_switch: demo.is_none().then_some(SINGLE_SWITCH_S),
             ..Config::default()
         };
         let mut e = Engine::new(model()?, cfg);

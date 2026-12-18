@@ -117,6 +117,9 @@ fn start(app: AppHandle, state: State<'_, AppState>, source: Source, settings: S
         thresh_db: settings.thresh_db,
         max_channels: settings.max_channels,
         reset_after: settings.reset.then_some(4.0),
+        // listening only (not the demo's operator): Single follows the station sending now,
+        // over by over (an over has ended after 1.2 s without its carrier)
+        single_switch: demo_band.is_none().then_some(1.2),
         ..Config::default()
     };
     let (tx, rx) = mpsc::channel();

@@ -81,8 +81,20 @@ it to watch a pileup or a busy band.
 
 The app listens to the whole band, locks onto the first station to appear (the strongest,
 if several start together), follows it, and decodes only that one through a 50 Hz filter.
-After 5 s of silence it lets go and waits for the next station. **Click the waterfall** to
+When that station's over ends (its carrier off for 1.2 s) and someone else is sending, it
+moves to them (the strongest), so it follows a QSO or a pileup from over to over; with no one
+else on, it keeps the station, and lets go after 5 s of silence. **Click the waterfall** to
 pin one frequency instead.
+
+When you transmit, the app sees it in the receiver's audio, with nothing to press: the
+receiver is muted or plays your sidetone alone, so the band's noise floor falls 20 dB or
+more. While you send it keeps the station; if it had just moved on (within 3 s before you
+began), it goes back to the one whose over had ended, the station you are answering. After
+your transmission it keeps the station if it answers, else takes whoever calls (as after a
+CQ). Once you have sent, it waits 3 s instead of 1.2 s at the end of the station's over for
+your reply. A very strong station pulling the AGC down can look like your transmission for a
+moment; that only delays a move, the copy is the same. In the demo, which works its own
+QSOs, none of this applies.
 
 ## 5. The screen
 

@@ -282,6 +282,9 @@ pub struct StreamingDecoder {
     prev: i64,
     skip: usize,
     pub reset_after_s: Option<f64>,
+    /// frames of a muted receiver (`MUTED`) replaced by noise: how many, and the generator
+    pub muted_frames: u64,
+    rng: u64,
     idle_frames: usize,
     replaying: bool,
     pub text: String,
@@ -310,6 +313,8 @@ pub struct CharEvent {
 }
 
 const RAYLEIGH: f32 = 2.145_966; // sqrt(-2 ln 0.1)
+/// A frame with every bin under this fraction of the noise level is a muted receiver.
+const MUTED: f32 = 0.1;
 
 impl StreamingDecoder {
     pub fn new(model: Arc<Model>, reset_after_s: Option<f64>) -> Self {
@@ -335,6 +340,8 @@ impl StreamingDecoder {
             prev: -1,
             skip,
             reset_after_s,
+            muted_frames: 0,
+            rng: 0x9e37_79b9_7f4a_7c15,
             idle_frames: 0,
             replaying: false,
             text: String::new(),
@@ -407,8 +414,23 @@ impl StreamingDecoder {
     }
 
     fn step(&mut self) -> Result<String, Error> {
-        let raw = std::mem::take(&mut self.raw);
-        self.hist.extend(raw.iter().copied());
+        let mut raw = std::mem::take(&mut self.raw);
+        // a muted receiver (our own transmission, or digital silence in a file): every bin far
+        // under the noise floor, which never happens on receive. The model never heard such
+        // silence in training (it then loses the next station's first character): it hears
+        // noise at the floor instead, and the noise estimate does not take these frames in.
+        let sigma = (!self.hist.is_empty()).then(|| self.noise());
+        for r in raw.iter_mut() {
+            match sigma {
+                Some(sg) if r.iter().all(|&v| v < MUTED * sg) => {
+                    for v in r.iter_mut() {
+                        *v = sg * self.rayleigh();
+                    }
+                    self.muted_frames += 1;
+                }
+                _ => self.hist.push_back(*r),
+            }
+        }
         while self.hist.len() > self.hist_len {
             self.hist.pop_front();
         }
@@ -423,6 +445,14 @@ impl StreamingDecoder {
             }
         }
         Ok(out)
+    }
+
+    /// A Rayleigh deviate of unit scale (the magnitude of complex noise), from a fixed
+    /// generator: the same audio gives the same text.
+    fn rayleigh(&mut self) -> f32 {
+        self.rng = self.rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        let u = ((self.rng >> 11) as f64 + 0.5) / (1u64 << 53) as f64;
+        (-2.0 * u.ln()).sqrt() as f32
     }
 
     fn run(&mut self, raw: &[[f32; BINS]]) -> Result<String, Error> {
