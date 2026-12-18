@@ -619,6 +619,18 @@ impl Engine {
         // catch up on the last 3 s, up to the block being processed (step() feeds that)
         let mut hist = self.recent((3.0 * FS as f64) as usize + self.cur);
         hist.truncate(hist.len().saturating_sub(self.cur));
+        // not back into a muted receiver (our own transmission): the decoder would start on
+        // digital silence, nothing it was trained on, and lose the next station's first
+        // character; it starts where the receiver came back
+        let mut run = 0;
+        let mut from = 0;
+        for (i, v) in hist.iter().enumerate() {
+            run = if v.abs() < 1e-7 { run + 1 } else { 0 };
+            if run >= FS / 10 {
+                from = i + 1;
+            }
+        }
+        hist.drain(..from);
         ch.t0 = t - hist.len() as f64 / FS as f64;
         if self.record_events {
             ch.dec.events = Some(vec![]);

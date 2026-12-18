@@ -53,7 +53,8 @@ impl Count {
     }
 }
 
-pub fn report(copied: &[Token], truth: &[Sent], my: &str) {
+/// `sends`: our transmissions, (start, end).
+pub fn report(copied: &[Token], truth: &[Sent], my: &str, sends: &[(f64, f64)]) {
     let on = |x: &Sent, t: f64| t >= x.t0 - 0.3 && t <= x.t1 + 1.2;
     let (mut all, mut calls, mut sure, mut crowd) = (Count::default(), Count::default(), Count::default(), [Count::default(); 3]);
     let mut wrong_sure = vec![];
@@ -215,6 +216,35 @@ pub fn report(copied: &[Token], truth: &[Sent], my: &str) {
     for l in &ex {
         println!("{l}");
     }
+    // calls of 0 dB and up, by when the transmission began after our last one ended (a muted
+    // receiver comes back just before), and how the missed ones were missed
+    let mut by_gap = [(0usize, 0usize); 3];
+    let (mut first_wrong, mut other_wrong, mut not_copied) = (0, 0, 0);
+    for x in truth.iter().filter(|x| x.snr >= 0.0) {
+        let Some(end) = sends.iter().map(|s| s.1).filter(|&e| e <= x.t0).reduce(f64::max) else { continue };
+        let b = match x.t0 - end {
+            g if g < 0.6 => 0,
+            g if g < 1.5 => 1,
+            _ => 2,
+        };
+        for (w, e) in x.words.iter().filter(|(w, _)| *w == x.who).take(1) {
+            by_gap[b].0 += 1;
+            let got: Vec<&Token> = copied.iter().filter(|k| (k.f - x.f).abs() <= 30.0 && (k.t_end - e).abs() <= 1.5).collect();
+            if got.iter().any(|k| k.text == *w) {
+                by_gap[b].1 += 1;
+            } else if let Some(k) = got.iter().min_by_key(|k| edit_distance(&k.text, w)).filter(|k| edit_distance(&k.text, w) <= 2) {
+                // the first character wrong or missing, the rest right
+                let rest: String = w.chars().skip(1).collect();
+                if k.text.ends_with(&rest) { first_wrong += 1 } else { other_wrong += 1 }
+            } else {
+                not_copied += 1;
+            }
+        }
+    }
+    println!(
+        "calls >= 0 dB (their first), copied right, by start after our send: < 0.6 s {}/{}  0.6-1.5 s {}/{}  >= 1.5 s {}/{}; missed: first character wrong or missing {first_wrong}, other 1-2 characters {other_wrong}, not copied {not_copied}",
+        by_gap[0].1, by_gap[0].0, by_gap[1].1, by_gap[1].0, by_gap[2].1, by_gap[2].0
+    );
     let names = ["< -5 dB", "-5..0 dB", "0..5 dB", "5..10 dB", ">= 10 dB"];
     print!("calls sent, copied right:");
     for (n, (a, b)) in names.iter().zip(bins) {

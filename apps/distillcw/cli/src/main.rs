@@ -200,7 +200,8 @@ fn run_demo(model: &str, minutes: f64, reset: Option<f64>, oracle: bool, wpm: f6
         shown = d.op.sends.len();
     }
     if let Some(c) = &d.copied {
-        score::report(c, &truth, "XX9DX");
+        let sends: Vec<(f64, f64)> = d.op.sends.iter().map(|s| (s.t, s.t1)).collect();
+        score::report(c, &truth, "XX9DX", &sends);
     }
     if std::env::var_os("DISTILLCW_TIME").is_some() {
         for (k, (n, secs)) in &d.op.time_by {

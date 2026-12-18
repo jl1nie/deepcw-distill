@@ -315,6 +315,8 @@ pub struct CharEvent {
 const RAYLEIGH: f32 = 2.145_966; // sqrt(-2 ln 0.1)
 /// A frame with every bin under this fraction of the noise level is a muted receiver.
 const MUTED: f32 = 0.1;
+/// A frame with every bin under this (|X|; full-scale tone ~64) is digital silence.
+const SILENT: f32 = 1e-6;
 
 impl StreamingDecoder {
     pub fn new(model: Arc<Model>, reset_after_s: Option<f64>) -> Self {
@@ -362,6 +364,9 @@ impl StreamingDecoder {
     }
 
     fn noise(&self) -> f32 {
+        if self.hist.is_empty() {
+            return 1e-5; // nothing but digital silence yet
+        }
         let mut flat: Vec<f32> = self.hist.iter().flat_map(|r| r.iter().copied()).collect();
         flat.sort_by(|a, b| a.partial_cmp(b).unwrap());
         let i = (0.9 * (flat.len() - 1) as f64).floor() as usize;
@@ -419,9 +424,13 @@ impl StreamingDecoder {
         // under the noise floor, which never happens on receive. The model never heard such
         // silence in training (it then loses the next station's first character): it hears
         // noise at the floor instead, and the noise estimate does not take these frames in.
+        // Digital silence (a muted receiver at the start of a channel's history: a channel
+        // opened just after our transmission catches up through it) never enters the estimate.
         let sigma = (!self.hist.is_empty()).then(|| self.noise());
         for r in raw.iter_mut() {
+            let silent = r.iter().all(|&v| v < SILENT);
             match sigma {
+                None if silent => {}
                 Some(sg) if r.iter().all(|&v| v < MUTED * sg) => {
                     for v in r.iter_mut() {
                         *v = sg * self.rayleigh();
