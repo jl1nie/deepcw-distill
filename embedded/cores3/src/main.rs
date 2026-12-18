@@ -448,6 +448,8 @@ enum Msg {
     /// a tap anywhere: hold the next station heard lately, up in frequency (round to the
     /// lowest after the highest)
     Cycle,
+    /// a long press: back to the pitch (FrontConfig::manual)
+    Home,
     /// the receiver's CW pitch changed (read from the radio), Hz
     Pitch(f64),
     /// our transmitter went on or off (read from the radio)
@@ -499,10 +501,12 @@ fn decode_task(model: &Model, rx: Receiver<Msg>, shared: &Mutex<Shared>) {
     let new = || {
         set_internal_limit(0);
         // the receiver's CW pitch: the demo clips put the wanted station at 700 Hz
-        // on the air a station pauses while the other side of the contact sends: let go only
-        // after 15 s without it (a held station never), and keep stations as candidates as long
+        // the operator decides (FrontConfig::manual): the channel takes the station nearest the
+        // pitch (or the one tapped) and never moves to another by itself; back on receive it
+        // takes whoever answers within reach (the next chaser). A station heard last 15 s ago
+        // (our own transmissions not counted) is let go.
         log::info!("[model] stacked context {:.1} s: idle reset {:?}", model.cfg.stacked_context_s(), model.cfg.idle_reset_s());
-        let s = Single::new(Decoder::new(model, model.cfg.idle_reset_s()), FrontConfig { pitch: Some(PITCH), release: 15.0, keep: 15.0, rx_at_pitch: true, lead_relock: true, strongest: true, accumulate: true, keep_partner: true, partner_hold_s: 1.5, partner_turnover: true, ..FrontConfig::default() });
+        let s = Single::new(Decoder::new(model, model.cfg.idle_reset_s()), FrontConfig { pitch: Some(PITCH), release: 15.0, keep: 15.0, manual: true, manual_rearm: true, ..FrontConfig::default() });
         set_internal_limit(64 * 1024);
         s
     };
@@ -583,6 +587,11 @@ fn decode_task(model: &Model, rx: Receiver<Msg>, shared: &Mutex<Shared>) {
                 Some(g) => log::info!("[touch] holding the station at {g:.0} Hz"),
                 None => log::info!("[touch] no other station heard"),
             },
+            Msg::Home => {
+                if let Some(p) = s.home() {
+                    log::info!("[touch] back to the pitch, {p:.0} Hz");
+                }
+            }
             Msg::Audio(blk) => {
                 between += reader.is_some() as usize;
                 let t = Instant::now();
@@ -956,10 +965,12 @@ impl View {
 }
 
 impl Ui<'_> {
-    /// A tap moves to the next station.
+    /// A tap moves to the next station; a long press goes back to the pitch.
     fn touch(&mut self) {
-        if self.tp.as_mut().and_then(|tp| tp.tap(&mut self.i2c)).is_some() {
-            self.tx.send(Msg::Cycle).ok();
+        match self.tp.as_mut().and_then(|tp| tp.gesture(&mut self.i2c)) {
+            Some(touch::Gesture::Tap) => drop(self.tx.send(Msg::Cycle)),
+            Some(touch::Gesture::Long) => drop(self.tx.send(Msg::Home)),
+            None => {}
         }
     }
 

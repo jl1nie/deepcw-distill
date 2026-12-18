@@ -81,7 +81,8 @@ The front end and the decoding logic are those of DistillCW's Rust core (`distil
 the same resampler, channel filter, spectrogram, noise estimate, greedy CTC, confidence and
 reset, so the CoreS3 copies what the desktop app copies. Single mode on the desktop is the
 model for the lock: lock onto the strongest keyed signal, follow it, let go after 5 s
-without it; a tap moves to the next station heard and holds it.
+without it; a tap moves to the next station heard and holds it. Since 2026-12-18 the CoreS3 lets the
+operator decide instead (`Config::manual`, stage 4 below).
 
 ### Crates (all MIT)
 
@@ -383,7 +384,8 @@ over Wi-Fi, stored in NVS), never compiled in.
   `--no-lead` had changed `fresh()` to `restart()` as well. The 4 s idle reset is now kept
   only for a model whose stacked context is over 12 s (`Config::idle_reset_s`): st120la with
   2 left chunks (7.4 s) needs none. `scripts/decode_parallel.py` decodes a corpus one scene
-  per process (2 minutes instead of 20; within 0.1 point of a whole-stream run).
+  per process (2 minutes instead of 20; within 0.1 point of a whole-stream run then; not for
+  comparing locks, results.md 2026-12-18).
 - Stage 4, a narrower model (2026-12-16). st96x4 (width 96, 4 layers, 2 past chunks, 0.63 M
   parameters against st120la's 0.96 M) trained from scratch for 150k steps reads as well as
   st120la with 2 past chunks on the regenerated corpora: CQ 15.0% CER against 15.2%, QSO 18.2%
@@ -460,5 +462,21 @@ over Wi-Fi, stored in NVS), never compiled in.
   is one scene both read as garbage (+34 of the difference; per scene −0.6 to +9.8 points,
   within noise). S1f the same way: board 15.1%, host 13.2%. The board runs S1 with these
   settings.
+- Stage 4, the operator decides (2026-12-18, host; built for the CoreS3, not yet run on it).
+  The rules above still changed station within a contact and replayed 3 s on every lock,
+  and in portable operation the worst failures are the station changing mid-QSO and the
+  decoder falling behind. `Config::manual`: the channel takes the station nearest where the
+  operator put it (the pitch, or the station tapped), follows it within `manual_hz` (40 Hz),
+  never moves to another by itself and never replays; neither the device's lag nor the text
+  read changes what is decoded. `manual_rearm`: back on receive it takes whoever answers
+  within reach. Whole QSO corpus, S1: 14.4% against 18.3% with the rules above, left the
+  station mid-transmission 9 times against 19; the CQ corpus's callers up to 98 Hz off need
+  a tap (38.1% against 14.2% without one). Numbers in results.md (2026-12-18). The CoreS3
+  now runs S1b (`models/s3/s1b`) with `manual` and `manual_rearm`. A tap moves to the next
+  station heard (up in frequency) and holds it there; a long press (0.8 s) takes the channel
+  back to the pitch (`Single::home`), for after a contact with a station tapped far off. On
+  the board (20 minutes of the QSO corpus via `fake_radio`, 14 scenes, 58 transmissions):
+  11.5%, host with the same settings 14.2%, host with S1 and the rules above 15.7%; at most
+  1.0 s behind (2.4 s before), one login.
 - Stage 4, first plan: the IC-705 client is tested on the host against a simulated radio, then against
   the IC-705.

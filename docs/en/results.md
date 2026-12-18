@@ -124,7 +124,9 @@ Every model is about the same on both, so they set the next work.
   doubled `R` or `E` (`R R`, `E E E E`) read once. H0 does not. Words sent twice in the long
   clips (`--long-repeat 0.3`, half of them `R R`, `E E`, `TU TU`, `5NN 5NN` or `599 599`; no
   training word is a lone R or E) cut those to 8 but left the +0.1 (3 → 6, 19 → 25, 248 → 255),
-  with QSO −2.3 and fading as B. Strong signals come first, so the CoreS3 keeps S1.
+  with QSO −2.3 and fading as B. Strong signals come first, so the CoreS3 keeps S1. (The
+  reading was wrong: the first `R` of a transmission is the one lost, and the cause is the
+  BatchNorm statistics saved with the EMA weights; see the next CoreS3 section.)
 - **Adopted:** H0's B is the app's model (`models/s3/h0`, `apps/distillcw/models`); demo 180.6
   QSO/h against 178.2 (paired +2.4, −9.6 to +15.0), 0 busted.
 
@@ -219,3 +221,77 @@ code of that day (e9628fd) and today's, it is 162-164 on these seeds.
   or last letter (`JG3OX` → `JG3X`, `JP2X` → `JP2`). On the first three strong corpora S1 25,
   K4r 27 (21 and 22 of them in the first seven transmissions of `data/wifi_strong3`, which
   both lose whole). Callsign errors come first, so the CoreS3 keeps S1.
+
+## CoreS3: S1's lost first letters, and a lock the operator decides (2026-12-18)
+
+- **What is lost.** S1's errors on strong signals that looked like `R R` read as one `R` are
+  the first letter of a transmission dropped: the second `R` is read sharp 11-18 frames
+  later. It happens only after a pause of 2.2-5 s (none of 81 after under 1 s) and only to
+  short letters that start with a dit (`R`, `E`, `H`); `T` (50) and longer letters (486)
+  never. The float model at the station's exact frequency does it too, so neither int8 nor
+  the lock is the cause, and with a constant gain in place of the AGC S1f still drops 4.
+  Share of transmissions' first letters read with a top probability under 0.9 on the first
+  four strong corpora: S1 4.6%, S1f 7.1%, S1's B 9.5%, H0 0.8%, H0b 0.4%; every other letter
+  0.3-0.6% for all of them.
+- **Not the labels.** In the long clips a transmission's first letter is often not there to
+  hear (faded or under −6 dB: H0b reads 14-35% of them wrong against 7-30% of the other
+  letters). Training S1's B again with no CTC term on a long clip whose first letters H0b
+  does not all read (`--long-judge`, 21% of the long clips) left the first letters as they
+  were (9.4% against 9.5%); the option is gone again.
+- **The cause: BatchNorm statistics that are not the weights'.** `best.pt` holds the EMA of
+  the weights with the running BatchNorm statistics averaged beside them; those statistics
+  belong to the raw weights of the last thousand steps, not to their average. A fine-tune
+  (high learning rate, 4k steps) widens the gap. Re-estimated for the EMA weights on 100
+  training batches (`scripts/bn_recal.py`, or the training mix with or without fading):
+  first letters under 0.9 S1 4.6 → 1.8-2.4%, S1's B 9.5 → 5.3%; first letters dropped on
+  the first four strong corpora S1 6 → 1-2, S1's B 21 → 6. `train.py` now does this before
+  every evaluation (`--bn-recal 100`): what is evaluated and saved is the re-estimated copy.
+- **S1's B re-estimated keeps its fading gains and reads strong signals as S1 does.** The
+  board's path on the host (int8, the board's front end, whole streams):
+
+  | | S1 | S1's B | S1's B re-estimated | S1 re-estimated |
+  |---|---|---|---|---|
+  | Strong corpora 1-3, character errors | 270 | 290 | 271 | 262 |
+  | Strong corpora 4-7, character errors | 48 | 85 | 40 | 29 |
+  | Strong corpora 4-7, callsigns wrong (of 3,073) | 8 | 19 | 7 | 4 |
+  | −8 dB, poor fading / flutter | 24.2 / 70.9 | 18.6 / 35.4 | 18.5 / 33.9 | 23.5 / 68.0 |
+  | QSO corpus (one scene a process): CER, calls of 621 | 17.3, 434 | 15.3, 449 | 15.0, 449 | 17.3, 432 |
+  | CQ corpus (likewise): CER, calls of 212 | 14.3, 142 | 14.0, 144 | 13.6, 147 | 13.6, 146 |
+
+  Of the strong-signal differences, doubled letters lost are S1 12, S1's B re-estimated 5,
+  S1 re-estimated 2; the rest are the same errors in all three.
+- **The lock: the operator decides (`Config::manual`).** The board's lock could change
+  station within a contact (the reselect window takes any peak when the station is missed
+  once, the turnover reads the decoded text, the AFC drifts onto a neighbour, the partner
+  hold runs out) and replayed 3 s on every lock, which puts the decoder behind. In the new
+  mode the channel takes the station nearest where the operator put it (the pitch, or the
+  station tapped), follows it within `manual_hz` (40 Hz) of that place, never moves to
+  another by itself and never replays; only the dial and a tap move it. With
+  `manual_rearm`, back on receive it takes whoever answers within reach (an activation's
+  next chaser). Whole streams on the host, S1:
+
+  | | Board's lock | Manual | Manual + re-arm |
+  |---|---|---|---|
+  | QSO: CER, transmissions missed of 386, calls of 621 | 18.3, 13, 420 | 18.0, 17, 403 | 14.4, 10, 421 |
+  | QSO: off the station 0.5 s into a transmission | 48 | 39 | 28 |
+  | QSO: left the station mid-transmission | 19 | 10 | 9 |
+  | QSO: time off the station | 8.3% | 6.1% | 2.0% |
+  | CQ: CER, transmissions missed of 325, calls of 212 | 14.2, 1, 144 | 47.2, 81, 70 | 38.1, 53, 77 |
+
+  Model steps per chunk fall 3% (QSO) and 8% (CQ). The CQ corpus's callers sit up to 98 Hz
+  from the pitch (102 of 325 transmissions beyond 40 Hz) and the corpus has no taps: in the
+  manual mode those need the operator. Of the 12 QSO transmissions the channel was mostly off,
+  10 follow the previous scene's chaser with none of our transmissions between (a seam of the
+  corpus); in the other 2 a noise peak near the old station was taken at the first detection
+  after our transmission. Taking a station only once heard in two detections in a row cut that but
+  lost more weak chasers (CER 15.4%, 12 missed): not kept.
+- **One scene a process is not a whole stream for the lock.** `decode_parallel.py` starts
+  every scene at the pitch: for the manual mode that is an operator who tunes each new
+  station in (QSO 13.2%, 1 missed, against 18.0% and 17 over the whole stream); the board's
+  lock 17.3% against 18.3%. Compare locks on whole streams.
+- **Adopted for the CoreS3: S1b (S1's B re-estimated, `models/s3/s1b`) with manual + re-arm.**
+  Whole streams on the host against S1 with the board's lock: QSO 11.8% against 18.3%, 5
+  transmissions missed against 13, calls 444 against 420; CQ 36.2% against 14.2% (callers
+  beyond 40 Hz need a tap), calls 88 against 144. On the board, 20 minutes of the QSO corpus:
+  11.5% (host 14.2%), at most 1.0 s behind.
+

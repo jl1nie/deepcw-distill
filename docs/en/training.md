@@ -59,7 +59,11 @@ the spectrogram is computed on the GPU, bit-identical to DeepCW's preprocessing.
 64 clips of one length, 4, 8 or 12 s.
 
 **Evaluation and checkpoints.** Every `--eval-every` steps the EMA weights are evaluated
-(section 7.1) and written to `runs/<out>/log.jsonl`. `best.pt` holds the EMA weights that
+(section 7.1) and written to `runs/<out>/log.jsonl`. Before that, a copy of them gets
+BatchNorm statistics of its own, re-estimated on the next `--bn-recal` training batches: the
+running statistics averaged beside the weights do not match the averaged weights, and the
+fine-tunes of S1 that kept them lost the first short letter of a transmission after a gap
+(results.md). The copy is what is evaluated and saved. `best.pt` holds the EMA weights that
 did best on the strong-signal sets (`--select strong`); `last.pt` holds the full training
 state for `--resume`; `--keep-every N` keeps `stepN.pt` snapshots.
 
@@ -195,6 +199,7 @@ the whole clip.
 | Flag | Default | Meaning |
 |---|---|---|
 | `--eval-every`, `--eval-clips`, `--eval-snrs` | 2000, 64, `99,30,10,-10,-12,-14,-15,-16` | Synthetic evaluation (99 = noise-free) |
+| `--bn-recal N` | 100 | Before each evaluation, re-estimate the BatchNorm statistics of a copy of the EMA weights on N training batches; that copy is evaluated and goes into `best.pt` and `stepN.pt` (`last.pt` keeps the running average). 0 = off |
 | `--eval-strong-clips` | 300 | Size of the strong-signal sets |
 | `--eval-w1aw`, `--eval-w1aw-snrs`, `--eval-w1aw-clips`, `--eval-w1aw-min-wpm` | none, `99,-10,-13`, 256, 12 | W1AW real-code set (section 7.2) |
 | `--eval-pileup N` | 0 | N pileup scenes per kind, scored by the wanted station's call |

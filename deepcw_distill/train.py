@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import copy
+import itertools
 import json
 import math
 import time
@@ -142,6 +143,11 @@ def parse_args():
                          "write <out>/profile.txt and a trace, and stop")
     ap.add_argument("--ema", type=float, default=0.999)
     ap.add_argument("--eval-every", type=int, default=2000)
+    ap.add_argument("--bn-recal", type=int, default=100,
+                    help="before each eval, re-estimate the BatchNorm statistics of a copy of the EMA weights "
+                         "on this many training batches; the copy is evaluated and saved (best.pt, stepN.pt). "
+                         "The averaged running stats do not match the averaged weights: S1's fine-tunes lost "
+                         "the first short letter of a transmission after a gap. 0 = off")
     ap.add_argument("--eval-clips", type=int, default=64)
     ap.add_argument("--eval-snrs", default="99,30,10,-10,-12,-14,-15,-16")
     ap.add_argument("--eval-w1aw", help="W1AW eval set (.npz from `deepcw_distill.w1aw build`); logged as w1aw_cer")
@@ -488,7 +494,8 @@ def main():
         prof.start()
         sec = record_function
         prof_end = step + 55 + a.profile
-    for batch in loader:
+    loader_it = iter(loader)    # also feeds the BN re-estimate at each eval
+    for batch in loader_it:
         if step >= a.steps or (prof is not None and step >= prof_end):
             break
         if timer is not None:
@@ -638,16 +645,22 @@ def main():
                   + (f" nonfinite {nonfinite}" if nonfinite else ""), flush=True)
             t0 = time.time()
         if step % a.eval_every == 0 or step == a.steps:
-            res = evaluate(ema, eval_set, device, amp_dtype, teacher_cer, teacher, a.peak_floor)
+            # the model to evaluate and ship: the EMA weights with BN statistics of their own
+            # (last.pt keeps the running average, which the next steps continue)
+            ev = ema
+            if a.bn_recal:
+                ev = copy.deepcopy(ema)
+                recalibrate_bn(ev, itertools.islice(loader_it, a.bn_recal), device, a.peak_floor, n=a.bn_recal)
+            res = evaluate(ev, eval_set, device, amp_dtype, teacher_cer, teacher, a.peak_floor)
             mean = float(np.mean(list(res.values())))
             row = {"step": step, "student_cer": res, "teacher_cer": teacher_cer, "mean": mean}
             clean = [v for k, v in res.items() if float(k) >= 10]
             for k, es in extra_sets.items():
-                row[f"{k}_cer"] = evaluate(ema, es, device, amp_dtype, teacher_extra[k], teacher, a.peak_floor)
+                row[f"{k}_cer"] = evaluate(ev, es, device, amp_dtype, teacher_extra[k], teacher, a.peak_floor)
                 row[f"{k}_teacher_cer"] = teacher_extra[k]
             clean += list(row["strong_cer"].values())
             if w1aw_set is not None:
-                row["w1aw_cer"] = evaluate(ema, w1aw_set, device, amp_dtype, teacher_w1aw, teacher, a.peak_floor)
+                row["w1aw_cer"] = evaluate(ev, w1aw_set, device, amp_dtype, teacher_w1aw, teacher, a.peak_floor)
                 row["w1aw_teacher_cer"] = teacher_w1aw
                 clean += [v for k, v in row["w1aw_cer"].items() if float(k) >= 90]
             # Selection score: the mean CER is dominated by the weakest SNRs, so it happily trades
@@ -662,7 +675,7 @@ def main():
                 score = mean + (100.0 if row["clean_cer"] > a.clean_max else 0.0)
             row["score"] = score
             if pileup_set is not None:
-                row["pileup"] = evaluate_pileup(ema, pileup_set, device, amp_dtype, teacher_pileup, teacher, a.peak_floor)
+                row["pileup"] = evaluate_pileup(ev, pileup_set, device, amp_dtype, teacher_pileup, teacher, a.peak_floor)
                 row["pileup_teacher"] = teacher_pileup
             print("eval", json.dumps(row), flush=True)
             log.write(json.dumps(row) + "\n"); log.flush()
@@ -672,11 +685,11 @@ def main():
             torch.save(ck, out / "last.pt")
             # at the first eval at or past each multiple of keep_every (evals need not divide it)
             if a.keep_every and step // a.keep_every > (step - a.eval_every) // a.keep_every:
-                torch.save({"ema": ema.state_dict(), "config": cfg.to_dict(), "step": step, "cer": res},
+                torch.save({"ema": ev.state_dict(), "config": cfg.to_dict(), "step": step, "cer": res},
                            out / f"step{step}.pt")
             if score < best:
                 best = score
-                torch.save({"ema": ema.state_dict(), "config": cfg.to_dict(), "step": step, "cer": res}, out / "best.pt")
+                torch.save({"ema": ev.state_dict(), "config": cfg.to_dict(), "step": step, "cer": res}, out / "best.pt")
                 print(f"  new best: mean CER {mean:.2f}%, strong-signal CER {row['clean_cer']:.2f}%", flush=True)
 
 

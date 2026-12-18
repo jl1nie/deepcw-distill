@@ -148,6 +148,10 @@ fn main() {
                                           partner_hold_s: opt("--partner-hold").map(|s| s.parse().expect("--partner-hold")).unwrap_or(0.0),
                                           bw: opt("--bw").map(|s| s.parse().expect("--bw")).unwrap_or(50.0),
                                           switch_db: opt("--switch").map(|s| s.parse().expect("--switch")).unwrap_or(Config::default().switch_db),
+                                          manual: a.iter().any(|x| x == "--manual"),
+                                          manual_hz: opt("--manual-hz").map(|s| s.parse().expect("--manual-hz")).unwrap_or(Config::default().manual_hz),
+                                          manual_fresh: a.iter().any(|x| x == "--manual-fresh"),
+                                          manual_rearm: a.iter().any(|x| x == "--manual-rearm"),
                                           ..Config::default() });
     s.set_pitch(pitch); // a pitch away from 700 Hz widens the band searched, as on the device
     let mut rs = Resampler::new(8000.0);
@@ -158,6 +162,8 @@ fn main() {
     let tail = [0i16; 160 * 250]; // 5 s of silence: the last words come out
     let mut k_tx = 0;
     let trace = a.iter().any(|x| x == "--trace");
+    let ftrace = a.iter().any(|x| x == "--ftrace");
+    let mut t_f = -1.0;
     // --side N: at the start of each of our transmissions, read up to N other callers of the
     // stretch of receive before it (Single::side_decode); a [round] line at its end
     let side: usize = opt("--side").map(|s| s.parse().expect("--side")).unwrap_or(0);
@@ -244,6 +250,14 @@ fn main() {
                 round_text.push(if c == b'\n' { '|' } else { c as char });
             }
         }
+        // --ftrace: the channel's frequency every 0.5 s (is the wanted station the one decoded?)
+        if ftrace && ts >= t_f + 0.5 {
+            t_f = ts;
+            match s.f {
+                Some(f) => println!("{:9.2} [f] {:.1}", ts, f),
+                None => println!("{:9.2} [f] -", ts),
+            }
+        }
         // a line every 10 s of stream, as the device logs
         if ts >= t_line + 10.0 {
             if !line.is_empty() {
@@ -255,7 +269,11 @@ fn main() {
     if !line.is_empty() {
         println!("{:9.2} [text] {:?}", pcm.len() as f64 / 8000.0, line);
     }
-    eprintln!("{} model steps", distillcw_tiny::prof::take_counts()[distillcw_tiny::prof::Part::Step as usize]);
+    let steps = distillcw_tiny::prof::take_counts()[distillcw_tiny::prof::Part::Step as usize];
+    if ftrace {
+        println!("{:9.2} [stats] steps {} locks {}", pcm.len() as f64 / 8000.0, steps, s.locks);
+    }
+    eprintln!("{} model steps", steps);
     eprintln!(
         "{:.1} min of audio in {:.1} s; {} locks; {} resets, {} onsets, {} ends of our transmissions, {} dial moves",
         pcm.len() as f64 / 8000.0 / 60.0,

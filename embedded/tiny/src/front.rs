@@ -218,11 +218,28 @@ pub struct Config {
     /// the dial moved this far (Hz) in all since the lock: the operator went to another station
     /// (the channel's width; less, the lock follows the station)
     pub nudge: f64,
+    /// the operator decides (portable operation): the channel sits where the operator put it
+    /// (the pitch, or the station tapped) and follows its station only within `manual_hz` of
+    /// that; it never moves to another station by itself, never catches up on past audio, and
+    /// neither the device's lag nor the text read changes what is decoded. Only the dial and a
+    /// tap move it. The settings above for choosing and switching stations are not used.
+    pub manual: bool,
+    /// with `manual`: how far (Hz) the channel may follow its station from where the operator
+    /// put it (the QSO corpus's partners sit within 31 Hz of the pitch; on it 40 Hz left 1 of
+    /// 386 transmissions unread, 25 Hz 19)
+    pub manual_hz: f64,
+    /// with `manual`: back on receive, start the decoder afresh (noise estimate kept, with the
+    /// quiet lead if `lead`) instead of going on from the muted receiver's audio
+    pub manual_fresh: bool,
+    /// with `manual`: back on receive, let the station go and take the one nearest to where the
+    /// operator put the channel at the first detection that hears one within reach: whoever
+    /// answers our transmission (the next chaser of an activation), not the last one held
+    pub manual_rearm: bool,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Self { bw: 50.0, lo: 400.0, hi: 1200.0, thresh_db: 6.0, release: 5.0, afc: 0.3, pitch: None, pitch_hz: 100.0, keep: 4.0, nudge: 50.0, strong_db: 0.0, strong_cq: true, window_only: true, tx_tail_s: 1.5, hurry_s: 1.5, shed_s: 4.0, reselect_s: 3.0, keep_partner: false, partner_hold_s: 0.0, partner_turnover: false, strongest: false, decide_after_s: 0.0, switch_db: 1.0, accumulate: false, lead: true, rx_at_pitch: false, early_keep_hz: 20.0, lead_relock: false, fixed: false, catchup_s: 3.0 }
+        Self { bw: 50.0, lo: 400.0, hi: 1200.0, thresh_db: 6.0, release: 5.0, afc: 0.3, pitch: None, pitch_hz: 100.0, keep: 4.0, nudge: 50.0, strong_db: 0.0, strong_cq: true, window_only: true, manual: false, manual_hz: 40.0, manual_fresh: false, manual_rearm: false, tx_tail_s: 1.5, hurry_s: 1.5, shed_s: 4.0, reselect_s: 3.0, keep_partner: false, partner_hold_s: 0.0, partner_turnover: false, strongest: false, decide_after_s: 0.0, switch_db: 1.0, accumulate: false, lead: true, rx_at_pitch: false, early_keep_hz: 20.0, lead_relock: false, fixed: false, catchup_s: 3.0 }
     }
 }
 
@@ -480,6 +497,10 @@ pub struct Single<'a> {
     /// skip, besides the station decoded, every one locked onto this stretch of receive (the
     /// early start at the pitch included)
     pub side_skip_locks: bool,
+    /// with `manual`: where the operator put the channel (Hz), and whether the station there
+    /// has been found (then only the AFC follows it, until it is gone for `release` s)
+    anchor: Option<f64>,
+    captured: bool,
     /// characters as they come, (ASCII, confidence), across locks: b'\n' starts each new
     /// station (the caller drains it; the decoder's own `chars` are moved here)
     pub out: Vec<(u8, f32)>,
@@ -544,6 +565,8 @@ impl<'a> Single<'a> {
             round_locks: Vec::new(),
             side_min: 2,
             side_skip_locks: false,
+            anchor: None,
+            captured: false,
             out: Vec::new(),
         }
     }
@@ -589,6 +612,9 @@ impl<'a> Single<'a> {
             self.segment();
         }
         let t = self.t();
+        if let (true, None, Some(p)) = (self.cfg.manual, self.f, self.cfg.pitch) {
+            self.tune(p, false);
+        }
         if let (true, None, false, Some(p)) = (self.cfg.fixed, self.f, self.tx, self.cfg.pitch) {
             self.lock(p, false, 0);
         }
@@ -611,7 +637,7 @@ impl<'a> Single<'a> {
         }
         if self.f.is_some() && !resting && !self.shed {
             self.feed(x);
-            if !self.pinned && t - self.seen > self.cfg.release {
+            if !self.cfg.manual && !self.pinned && t - self.seen > self.cfg.release {
                 self.f = None;
             }
         }
@@ -810,6 +836,37 @@ impl<'a> Single<'a> {
         }
         let keep = self.cfg.keep;
         self.cands.retain(|c| t - c.1 <= keep);
+        if self.cfg.manual {
+            // the station near where the operator put the channel: found once (the channel
+            // moves onto it, nothing replayed), then followed by the AFC within reach of that
+            // place; found again only once it has been gone for `release` s of receive
+            if let (Some(f), Some(a)) = (self.f, self.anchor) {
+                let reach = self.cfg.manual_hz;
+                if self.captured && t - self.seen > self.cfg.release {
+                    self.captured = false;
+                }
+                if self.captured {
+                    let near = peaks.iter().map(|p| p.0).min_by(|x, y| (x - f).abs().total_cmp(&(y - f).abs()));
+                    if let Some(g) = near.filter(|g| (g - f).abs() <= 20.0) {
+                        self.seen = t;
+                        let nf = (f + self.cfg.afc * (g - f)).clamp(a - reach, a + reach);
+                        self.f = Some(nf);
+                        self.steer.f = nf;
+                    }
+                } else if let Some(g) = peaks
+                    .iter()
+                    .map(|p| p.0)
+                    .filter(|g| (g - a).abs() <= reach)
+                    .min_by(|x, y| (x - a).abs().total_cmp(&(y - a).abs()))
+                {
+                    self.captured = true;
+                    self.seen = t;
+                    self.f = Some(g);
+                    self.steer.f = g;
+                }
+            }
+            return;
+        }
         if self.cfg.fixed {
             if self.f.is_some() {
                 self.seen = t;
@@ -962,6 +1019,16 @@ impl<'a> Single<'a> {
     /// shrink; over `shed_s` the decoder is not fed until the device is back under `hurry_s`.
     /// Latency matters more on the air than every character.
     pub fn set_behind(&mut self, behind: f64) {
+        if self.cfg.manual {
+            // nothing hurries: there are no catch-ups. Only an overload sheds (the decoder is
+            // not fed until the device is back under `hurry_s`), then it goes on where it is
+            if behind > self.cfg.shed_s {
+                self.shed = true;
+            } else if behind <= self.cfg.hurry_s {
+                self.shed = false;
+            }
+            return;
+        }
         let hurry = behind > self.cfg.hurry_s;
         if hurry != self.hurry {
             self.hurry = hurry;
@@ -1004,6 +1071,13 @@ impl<'a> Single<'a> {
             self.cands.clear();
             self.acc.clear();
         }
+        if self.cfg.manual {
+            // the operator's place is the pitch, unless they tapped a station
+            if !self.pinned && self.anchor.is_some_and(|a| a != p) {
+                self.tune(p, false);
+            }
+            return;
+        }
         if self.f.is_some_and(|f| (f - p).abs() > self.cfg.pitch_hz) && !self.pinned {
             self.f = None;
         }
@@ -1020,6 +1094,30 @@ impl<'a> Single<'a> {
         let w = if self.word.is_empty() { &self.last_word } else { &self.word };
         let w = core::str::from_utf8(w).unwrap_or("");
         matches!(w, "K" | "BK" | "KN") || is_call(w)
+    }
+
+    /// `manual`: put the channel at f (Hz) from now on, the operator's choice (pinned: a tapped
+    /// station, whose place moves with the dial). Nothing is caught up on and the decoder goes
+    /// on: the channel just moves (phase-continuously).
+    fn tune(&mut self, f: f64, pinned: bool) {
+        if self.f.is_none() {
+            self.steer = Steer::new(f, self.cfg.bw / 2.0);
+        } else {
+            self.steer.f = f;
+        }
+        if self.locks > 0 {
+            self.out.push((b'\n', 1.0));
+            self.last_out = b'\n';
+        }
+        self.locks += 1;
+        self.last_char = None;
+        self.f = Some(f);
+        self.anchor = Some(f);
+        // a tapped station is the one meant; at the pitch, the station there is still to find
+        self.captured = pinned;
+        self.pinned = pinned;
+        self.seen = self.t();
+        self.round_locks.push(f);
     }
 
     /// Lock onto f (Hz), from now on (pinned: it stays until replaced); catches up on the
@@ -1108,6 +1206,32 @@ impl<'a> Single<'a> {
         if on {
             self.partner = self.f.filter(|_| self.cfg.partner_hold_s <= 0.0 || self.chars > 0);
             self.tx_at = self.t();
+        }
+        if !on && self.cfg.manual {
+            // the operator's station stays; the decoder goes on (the muted receiver's tail
+            // leads it in) unless `manual_fresh`. Our own transmission does not count as the
+            // station being gone.
+            self.seen += self.t() - self.tx_at;
+            self.tx_ends += 1;
+            self.rx_at = Some(self.t());
+            self.rx_from = self.n;
+            self.prev_peaks.clear();
+            self.segs.clear();
+            self.next_det = self.t() + 0.5;
+            self.round.clear();
+            self.round_peaks.clear();
+            self.round_locks.clear();
+            if self.cfg.manual_rearm {
+                self.captured = false;
+            }
+            if self.cfg.manual_fresh && self.dec.noise_ready() {
+                self.dec.fresh();
+                if self.cfg.lead {
+                    self.dec.quiet_lead(1);
+                }
+                self.drain();
+            }
+            return;
         }
         if !on {
             if self.cfg.partner_turnover && !self.turnover() {
@@ -1257,6 +1381,22 @@ impl<'a> Single<'a> {
         self.rx_from = self.n;
         self.next_det = self.t() + 0.5;
         self.dial_off += shift;
+        if self.cfg.manual {
+            // every station moved by `shift`: the channel goes with its station, within reach
+            // of where the operator put it; a tapped station's place moves with it too
+            if self.pinned {
+                self.anchor = self.anchor.map(|a| a + shift);
+            }
+            if let (Some(f), Some(a)) = (self.f, self.anchor) {
+                let nf = (f + shift).clamp(a - self.cfg.manual_hz, a + self.cfg.manual_hz);
+                self.f = Some(nf);
+                self.steer.f = nf;
+            }
+            for c in self.cands.iter_mut() {
+                c.0 += shift;
+            }
+            return;
+        }
         let near = |f: f64| self.cfg.pitch.map_or(true, |p| (f - p).abs() <= self.cfg.pitch_hz);
         match self.f {
             Some(f) if self.dial_off.abs() < self.cfg.nudge && near(f + shift) => {
@@ -1308,8 +1448,21 @@ impl<'a> Single<'a> {
             }
             None => *c.first()?,
         };
-        self.lock(g, true, 0);
+        if self.cfg.manual {
+            self.tune(g, true);
+        } else {
+            self.lock(g, true, 0);
+        }
         Some(g)
+    }
+
+    /// Back to the pitch (a long press, after a tapped station's contact): the channel goes to
+    /// the pitch and takes the station nearest it, as at the start. Only with `manual`;
+    /// returns the pitch.
+    pub fn home(&mut self) -> Option<f64> {
+        let p = self.cfg.pitch.filter(|_| self.cfg.manual)?;
+        self.tune(p, false);
+        Some(p)
     }
 
     /// Hold the station heard lately nearest `f` (a touch on the waterfall), if one is within
@@ -1318,6 +1471,7 @@ impl<'a> Single<'a> {
         let g = self.cands.iter().map(|c| c.0).filter(|g| (g - f).abs() <= tol).min_by(|a, b| (a - f).abs().total_cmp(&(b - f).abs()))?;
         match self.f {
             Some(cur) if (cur - g).abs() <= 20.0 => self.pinned = true,
+            _ if self.cfg.manual => self.tune(g, true),
             _ => self.lock(g, true, 0),
         }
         Some(g)
