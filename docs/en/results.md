@@ -234,6 +234,30 @@ AGN? before the call arrives). App's picker, 10 callers, seeds 0-29, 0 busted:
   send their call once. This human model lacks miscopies of weak or fast calls, fatigue and
   unruly callers, so it is an upper bound. The app (182.2) is below it in the demo and within
   a good DXpedition operator's best hours.
+- **Character by character (`DISTILLCW_HUMAN="T,SEP,CAP,MISS"`).** Each character is copied
+  with probability 1/(1+exp(−(L−T′)/1.5)), L its SNR (2500 Hz) with the fading over it, T′ = T
+  + 10·log10(wpm/20); lost when another caller keys over a quarter of it or more within SEP Hz
+  and no more than CAP dB under it; read as a letter one element off with probability
+  MISS·(1−p). A word keeps what came before a lost character as a partial call (`JA1?`). With
+  every limit off it gives the oracle's output exactly; `DISTILLCW_HUMAN_TRACE` prints each
+  character. Base: T −15 dB, 40 Hz and 6 dB, MISS 0.3, delay and latency 0.6 s; one
+  assumption moved at a time (busted QSOs over both modes in brackets):
+
+  | | Pileup (10, seeds 0-29) | Single (3, seeds 0-59) |
+  |---|---|---|
+  | **Base** | **196.8** | **130.9** (1) |
+  | T −18 / −12 dB | 205.2 / 189.0 | 131.7 / 118.4 (3 / 0) |
+  | Overlap 20 Hz, 3 dB / 80 Hz, 10 dB | 229.8 / 166.8 | 136.5 / 101.9 (6 / 1) |
+  | MISS 0 / 0.6 | 199.4 / 194.0 | 133.7 / 127.3 (0 / 6) |
+  | Delay 0.3 / 1.0 s | 206.0 / 192.4 | 130.3 / 125.3 (0 / 1) |
+  | All optimistic / all pessimistic | 246.4 / 150.6 | 135.9 / 85.4 (0 / 5) |
+  | The app (H0b) | 182.2 | 123.5 (0) |
+
+  The base lands at the top of the DXpeditions' best hours (158-203). Telling overlapped
+  callers apart sets the range (167-230): 70% of the demo's callers are within ±30 Hz of
+  zero beat. The app reaches 93% of the base human in the pileup and 94% in single mode, with
+  no busted QSO. How close two calls can be and still be told apart is an assumption, not a
+  measurement.
 
 ## CoreS3: H0b on the board, the catch-up, S1 taught by H0b (2026-12-18)
 

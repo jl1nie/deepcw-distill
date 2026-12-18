@@ -309,6 +309,160 @@ impl Fading {
     }
 }
 
+// ------------------------------------------------------------------ a human's ear
+/// A human operator's copy, character by character (the oracle with a human's limits;
+/// DISTILLCW_HUMAN="T,SEP,CAP,MISS"):
+/// - weak: a character is copied with probability 1/(1+exp(-(L-T')/1.5)), L its SNR in dB
+///   (2500 Hz) with the fading over it, T' = T + 10·log10(wpm/20) (a faster character has
+///   less energy);
+/// - overlap: lost when another caller keys over it (a quarter of its length or more) within
+///   SEP Hz and no more than CAP dB under it (no beat note to tell them apart);
+/// - misread: a copied character is read as its neighbour (one element changed or dropped)
+///   with probability MISS·(1-p).
+/// A word with a character lost keeps what came before it, marked '~' (a partial call:
+/// "JA1~" is sent as "JA1?"); with fewer than two characters before the loss it is lost.
+/// The draws are seeded by the transmission and the word, so the world's own draws (and so
+/// the callers) are those of the plain oracle.
+#[derive(Clone, Copy, Debug)]
+pub struct Human {
+    pub t: f64,
+    pub sep: f64,
+    pub cap: f64,
+    pub miss: f64,
+}
+
+impl Human {
+    fn parse(v: &str) -> Option<Self> {
+        let x: Vec<f64> = v.split(',').map(|s| s.trim().parse().ok()).collect::<Option<_>>()?;
+        (x.len() == 4).then(|| Self { t: x[0], sep: x[1], cap: x[2], miss: x[3] })
+    }
+}
+
+/// One element changed (dit <-> dah) or dropped: the letters a misread gives.
+fn neighbours(c: char) -> Vec<char> {
+    let Some((_, code)) = MORSE.iter().find(|(m, _)| *m == c) else { return vec![] };
+    let mut out = vec![];
+    for i in 0..code.len() {
+        let flip: String = code.chars().enumerate().map(|(j, e)| if j == i { if e == '.' { '-' } else { '.' } } else { e }).collect();
+        let drop: String = code.chars().enumerate().filter(|&(j, _)| j != i).map(|(_, e)| e).collect();
+        for s in [flip, drop] {
+            if let Some((m, _)) = MORSE.iter().find(|(_, k)| *k == s) {
+                if m.is_ascii_alphanumeric() && !out.contains(m) {
+                    out.push(*m);
+                }
+            }
+        }
+    }
+    out
+}
+
+impl Tx {
+    /// Mean keying envelope over [a, b] s.
+    fn on_frac(&self, a: f64, b: f64) -> f64 {
+        let i = |t: f64| ((t * FS as f64) as i64 - self.i0 as i64).clamp(0, self.env.len() as i64) as usize;
+        let (ia, ib) = (i(a), i(b));
+        if ib <= ia {
+            return 0.0;
+        }
+        self.env[ia..ib].iter().step_by(8).map(|&e| e as f64).sum::<f64>() / ((ib - ia).div_ceil(8)) as f64
+    }
+
+    /// SNR over [a, b] s with the fading: dB.
+    fn level(&self, a: f64, b: f64) -> f64 {
+        let g = match &self.fade {
+            Some(fd) => {
+                let p: f64 = (0..5).map(|k| a + (b - a) * (k as f64 + 0.5) / 5.0).map(|t| {
+                    let (r, i) = fd.gain(t);
+                    r * r + i * i
+                }).sum::<f64>() / 5.0;
+                10.0 * p.max(1e-6).log10()
+            }
+            None => 0.0,
+        };
+        self.snr + g
+    }
+
+    /// The characters of the word ending at `w1` as (start, end) times: on-runs of the keying
+    /// envelope, a gap of two dits or more between characters.
+    fn char_spans(&self, w0: f64, w1: f64) -> Vec<(f64, f64)> {
+        let dit = 1.2 / self.wpm;
+        let i = |t: f64| ((t * FS as f64) as i64 - self.i0 as i64).clamp(0, self.env.len() as i64) as usize;
+        let (ia, ib) = (i(w0), i(w1 + 0.01));
+        let mut runs: Vec<(usize, usize)> = vec![];
+        let mut on: Option<usize> = None;
+        for k in ia..ib {
+            match (self.env[k] >= 0.5, on) {
+                (true, None) => on = Some(k),
+                (false, Some(s)) => {
+                    runs.push((s, k));
+                    on = None;
+                }
+                _ => {}
+            }
+        }
+        if let Some(s) = on {
+            runs.push((s, ib));
+        }
+        let gap = (2.0 * dit * FS as f64) as usize;
+        let mut chars: Vec<(usize, usize)> = vec![];
+        for r in runs {
+            match chars.last_mut() {
+                Some(c) if r.0 - c.1 < gap => c.1 = r.1,
+                _ => chars.push(r),
+            }
+        }
+        let t = |k: usize| (self.i0 + k) as f64 / FS as f64;
+        chars.into_iter().map(|(a, b)| (t(a), t(b))).collect()
+    }
+}
+
+impl World {
+    /// What a human copies of the oracle's word `k` (see `Human`).
+    fn hear(&self, h: &Human, k: Token) -> Option<Token> {
+        let tx = self.txs.iter().find(|x| !x.who.is_empty() && x.t0 == k.t_first && (x.f - k.f).abs() < 1e-9 && x.word_ends.contains(&k.t_end))?;
+        let wi = tx.word_ends.iter().position(|&e| e == k.t_end)?;
+        let w0 = if wi == 0 { tx.t0 } else { tx.word_ends[wi - 1] };
+        // after a previous word, from a dit on: its last element's smoothed tail is still on
+        let spans = tx.char_spans(if wi == 0 { w0 } else { w0 + 1.2 / tx.wpm }, k.t_end);
+        let letters: Vec<char> = k.text.chars().collect();
+        let trace = std::env::var_os("DISTILLCW_HUMAN_TRACE").is_some();
+        if spans.len() != letters.len() {
+            if trace {
+                eprintln!("HUMAN span mismatch {:?}: {} spans", k.text, spans.len());
+            }
+            return Some(k);
+        }
+        let mut r = Rng::new(tx.t0.to_bits() ^ (tx.f.to_bits() << 1) ^ (wi as u64).wrapping_mul(0x2545_f491_4f6c_dd1d));
+        let thr = h.t + 10.0 * (tx.wpm / 20.0).log10();
+        let mut out = String::new();
+        for (&c, &(a, b)) in letters.iter().zip(&spans) {
+            let l = tx.level(a, b);
+            let p = 1.0 / (1.0 + (-(l - thr) / 1.5).exp());
+            let u = r.random();
+            let masked = self.txs.iter().any(|o| {
+                !o.who.is_empty() && !std::ptr::eq(o, tx) && o.t0 < b && o.t1 > a && (o.f - tx.f).abs() < h.sep && o.level(a, b) > l - h.cap && o.on_frac(a, b) >= 0.25
+            });
+            if trace {
+                eprintln!("HUMAN {:?} {c} {:.1} dB thr {:.1} p {:.2} masked {masked}", k.text, l, thr, p);
+            }
+            if masked || u >= p {
+                if out.chars().count() < 2 {
+                    return None;
+                }
+                out.push('~');
+                return Some(Token { text: out, ..k });
+            }
+            let n = neighbours(c);
+            if !n.is_empty() && r.random() < h.miss * (1.0 - p) {
+                out.push(n[r.below(n.len())]);
+            } else {
+                out.push(c);
+            }
+        }
+        Some(Token { text: out, ..k })
+    }
+}
+
 // ------------------------------------------------------------------ world
 pub struct Caller {
     pub call: String,
@@ -1337,7 +1491,8 @@ impl Picker {
     fn fragment(&self, all: bool) -> Option<Token> {
         let mut f: Vec<&Token> = self.heard(all).into_iter().filter(|k| is_fragment(&k.text, &self.my) && k.conf >= self.theta).collect();
         f.sort_by(|a, b| b.text.len().cmp(&a.text.len()).then(a.t_first.total_cmp(&b.t_first)));
-        f.first().map(|k| Token { text: k.text.chars().take(4).collect(), ..(*k).clone() })
+        // '~': the human model's mark for a word whose later characters were lost
+        f.first().map(|k| Token { text: k.text.trim_end_matches('~').chars().take(4).collect(), ..(*k).clone() })
     }
 
     /// The station to pick up now. With `all` (the burst is over), also unfinished words, and
@@ -1938,6 +2093,8 @@ impl Demo {
         // DISTILLCW_ORACLE_DELAY=S: each word reaches the operator S after it ends (default 0.3 s;
         // a human needs the word gap to hear that a call has ended, then reacts)
         let delay: f64 = std::env::var("DISTILLCW_ORACLE_DELAY").ok().and_then(|v| v.parse().ok()).unwrap_or(0.3);
+        // DISTILLCW_HUMAN=T,SEP,CAP,MISS: copy each character as a human would (`Human`)
+        let human = std::env::var("DISTILLCW_HUMAN").ok().and_then(|v| Human::parse(&v));
         let t = self.t;
         let mut toks = vec![];
         // DISTILLCW_ORACLE_MASK="HZ,DB": a word is lost when another station overlaps it in time
@@ -1962,6 +2119,9 @@ impl Demo {
                 }
                 tx.seen += 1;
             }
+        }
+        if let Some(h) = human {
+            toks = toks.into_iter().filter_map(|k| self.world.hear(&h, k)).collect();
         }
         let chars: Vec<f64> = toks.iter().flat_map(|k| [k.t_first, k.t_end]).collect();
         self.op.step(&mut self.world, t, toks, &chars);
