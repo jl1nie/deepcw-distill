@@ -77,9 +77,6 @@ function tick() {
     }
     if (s && kind === 'demo') {
       const m = s.take_monitor();
-      // the demo's band noise is about -28 dBFS (room for its strongest stations): 12 dB more
-      // for a phone's speaker; audio.ts limits the peaks
-      for (let i = 0; i < m.length; i++) m[i] *= 4;
       if (speed === 1 && m.length) post({ type: 'monitor', samples: m, rate: 3200 }, [m.buffer]);
     }
     snapshot();

@@ -3,8 +3,8 @@
 let ctx: AudioContext | null = null;
 let gain: GainNode | null = null;
 let volume = 0.5;
-// a limiter on the monitor: the demo is played 12 dB louder (worker.ts) for a phone's speaker,
-// and its strongest stations must not clip
+// a limiter on the monitor: the demo is played 12 dB louder than in the desktop app
+// (web/src/lib.rs) for a phone's speaker, and its strongest stations must not clip
 
 /** The audio context; made (or resumed) from a click, as browsers require. */
 export async function audioContext(): Promise<AudioContext> {

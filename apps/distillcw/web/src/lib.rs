@@ -116,8 +116,10 @@ impl Session {
         let Some(d) = self.demo.as_mut() else { return Err(err("not a demo")) };
         let (x, side) = d.audio();
         if monitor {
-            // receiver noise has unit power: bring it down to a listening level
-            self.mon.extend(x.iter().zip(&side).map(|(a, b)| 0.04 * a + 0.12 * b));
+            // receiver noise has unit power: bring it down to a listening level, 12 dB above the
+            // desktop app's for a phone's speaker (the page limits the strong stations); our
+            // sidetone (the band is muted meanwhile) about 10 dB under the strongest stations
+            self.mon.extend(x.iter().zip(&side).map(|(a, b)| 0.16 * a + 0.15 * b));
         }
         self.e.push(&self.rs.process(&x)).map_err(err)?;
         d.listen(&mut self.e).map_err(err)?;
