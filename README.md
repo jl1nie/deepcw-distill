@@ -20,24 +20,23 @@ built on it for DX pileups.
 
 Simulated 10-minute DX pileups, worked automatically from nothing but what the decoder
 copied. As on a real rig, our receiver is muted while we send, until the break-in delay after
-our last element (QSOs an hour; mean of 30 runs, 60 for Single; QSOs logged with a wrong call
-in brackets; 2026-12-19):
+our last element (0.3 s here); callers start 0.4-1.5 s after we stop, as on recordings of real
+pileups (QSOs an hour; mean of 30 runs, 60 for Single; 2026-12-19):
 
-| Decoder | Pileup (10 callers at once), break-in 0.2 s | 0.5 s | Single (a few callers), 0.2 s | 0.5 s |
-|---|---|---|---|---|
-| Ideal (copies every call perfectly, at once) | 277 | 255 | 134 | 132 |
-| A modelled human operator (hears by SNR, cannot separate calls within 40 Hz and 6 dB, misreads now and then) | 197 (1) | 180 (1) | 131 | 124 (3) |
-| **DistillCW 0.3.0** (H0b) | **175** (63% of the ideal, 89% of the human) | **149** (7) | **121** (90%, 93%) | **109** (6) |
-| DistillCW 0.1.0 (st96la_c and its picker) | 165 | 138 (2) | 101 (2) | 89 (11) |
-| DeepCW's own decoder in the same app (0.1.0's demo, the band heard while we sent) | 55 | | 38 | |
+| Decoder | Pileup, 10 callers at once | Single, a few callers |
+|---|---|---|
+| Ideal (copies every call perfectly, at once) | 274 | 137 |
+| A modelled human operator (hears by SNR, cannot separate calls within 40 Hz and 6 dB, misreads now and then) | 197 | 129 |
+| **DistillCW 0.3.0** (H0b) | **176** (64% of the ideal, 89% of the human) | **123** (89%, 95%) |
+| DistillCW 0.1.0 (st96la_c and its picker) | 158 | 97 |
+| DeepCW's own decoder in the same app (0.1.0's demo, the band heard while we sent) | 55 | 38 |
 
-With a break-in delay of 0.5 s, a caller who answers within half a second loses his first
-dot or two to our muted receiver, and the letter left is another (JJ5WB copied as OJ5WB);
-his correction starts as early and is clipped the same way, so the QSO is logged with the
-wrong call. No decoder can hear what the receiver did not pass: for pileups, shorten the
-break-in delay. (0.2.0's 182 and 124 were measured with the band heard while we sent.) The
-human model's assumptions, and how far its result moves with them (151–246 in the pileup),
-are in [results.md](docs/en/results.md). The model itself, against DeepCW:
+DistillCW 0.3.0 logged one QSO with a wrong call in 60 Single runs, none in the pileup. Keep
+the break-in delay short: a caller who starts before our receiver is back loses his first
+dot or two, the letter left is another (JJ5WB copied as OJ5WB), and the QSO is logged with the
+wrong call, by the app or by ear. (0.2.0's 182 and 124 were measured with the band heard
+while we sent.) The human model's assumptions, and how far its result moves with them
+(151–246 in the pileup), are in [results.md](docs/en/results.md). The model itself, against DeepCW:
 
 | | H0b (0.2.0) | st96la_c (0.1.0) | DeepCW |
 |---|---|---|---|

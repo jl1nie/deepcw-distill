@@ -317,6 +317,13 @@ and the human model lose a word that overlaps the mute too. Same seeds and setti
   answer that starts early sends us round again. Taking "?" plus the rest of our call as our
   call sent back let a wrong call through (AA2QU logged for UA2QU). Dropped: shorten the
   break-in delay instead (the app's guide says so).
+- **The defaults since: callers from 0.4 s, break-in 0.3 s.** The demo's earliest callers
+  were too early: on the IC-705 recordings (a POTA pileup and a QSO, 42 overs) none started
+  sooner than 0.42 s after the other stopped (median about 0.9 and 1.2 s), where the demo had
+  15% of calls start within 0.4 s. Callers and replies now start from 0.4 s, and the demo's
+  break-in is the user's new setting, 0.3 s. Same seeds: ideal 274.0 / 137.2, human 197.0 /
+  129.0, H0b 176.2 / 122.6 (1 busted in Single), release 158.2 / 97.3 (pileup / Single). These
+  are README's table.
 
 ## CoreS3: both sides of a QSO, and the caller after our CQ, without a tap (2026-12-19)
 

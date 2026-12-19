@@ -99,11 +99,11 @@ moment; that only delays a move, the copy is the same. In the demo, which works 
 QSOs, none of this applies.
 
 The demo's receiver is muted while it sends too, as on the IC-705 with semi break-in: from
-the first element to 0.5 s after the last. A caller who starts inside that half second
-loses his first characters, as he would on the air: his first letter can then read as
-another (JJ5WB as OJ5WB) and the QSO be logged with the wrong call, by the app or by ear. For
-pileups, set the radio's break-in delay short (about 0.2 s): in the demo that gives 175 QSOs
-an hour with no wrong call, against 149 with 7 at 0.5 s.
+the first element to 0.3 s after the last (the user's setting; `DISTILLCW_BREAK_IN` for
+another). A caller who starts before the receiver is back loses his first characters, as he
+would on the air: his first letter can then read as another (JJ5WB as OJ5WB) and the QSO be
+logged with the wrong call, by the app or by ear. For pileups, keep the radio's break-in delay
+short: callers start 0.4 s or more after we stop.
 
 ## 5. The screen
 

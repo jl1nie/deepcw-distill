@@ -705,7 +705,9 @@ impl World {
         }
         self.last_cycle.clear();
         for &ci in cand.iter().take(self.max_callers) {
-            let delay = if self.r.random() < 0.03 { self.r.uniform(2.0, 3.5) } else { self.r.uniform(0.2, 1.5) };
+            // from 0.4 s: on the IC-705 recordings of 2026-12-19 (a POTA pileup and a QSO, 42
+            // overs) no one started sooner (0.2 s before; user, 2026-12-19)
+            let delay = if self.r.random() < 0.03 { self.r.uniform(2.0, 3.5) } else { self.r.uniform(CALL_MIN_S, 1.5) };
             let call = self.pool[ci].call.clone();
             let text = self.call_text(&call);
             self.transmit(ci, &text, t_end + delay);
@@ -720,7 +722,7 @@ impl World {
     /// report, as often as it takes (user, 2026-12-13).
     fn answer(&mut self, sent: &str, t_end: f64) -> (Answer, Option<String>) {
         self.update_pool(t_end);
-        let delay = self.r.uniform(0.3, 1.0);
+        let delay = self.r.uniform(CALL_MIN_S, 1.0);
         if let Some(ci) = self.pool.iter().position(|c| c.call == sent) {
             let call = self.pool[ci].call.clone();
             let reply = if std::mem::take(&mut self.pool[ci].correcting) {
@@ -775,7 +777,7 @@ impl World {
             }
             let i = self.r.below(self.pool.len());
             let call = self.pool[i].call.clone();
-            let d = self.r.uniform(0.3, 1.5);
+            let d = self.r.uniform(CALL_MIN_S, 1.5);
             self.transmit(i, &call, t_end + d);
         }
         (Answer::None, None)
@@ -1023,11 +1025,15 @@ fn env_flag(name: &str) -> bool {
     std::env::var_os(name).is_some_and(|v| v != "0")
 }
 
+/// The soonest a station starts after our transmission ends, s (calls, replies, calls again).
+const CALL_MIN_S: f64 = 0.4;
+
 /// The receiver stays muted this long (s) after our transmission (semi break-in delay; the
-/// user's rig: 500 ms). DISTILLCW_BREAK_IN=S another.
+/// user's rig, set from 0.5 to 0.3 s on 2026-12-19: at 0.5 s callers lose their first dots).
+/// DISTILLCW_BREAK_IN=S another.
 fn break_in_s() -> f64 {
     static G: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
-    *G.get_or_init(|| std::env::var("DISTILLCW_BREAK_IN").ok().and_then(|v| v.parse().ok()).unwrap_or(0.5))
+    *G.get_or_init(|| std::env::var("DISTILLCW_BREAK_IN").ok().and_then(|v| v.parse().ok()).unwrap_or(0.3))
 }
 
 /// The muted receiver: (hiss, sidetone amplitude), band noise = 1.
