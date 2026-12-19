@@ -324,6 +324,11 @@ and the human model lose a word that overlaps the mute too. Same seeds and setti
   break-in is the user's new setting, 0.3 s. Same seeds: ideal 274.0 / 137.2, human 197.0 /
   129.0, H0b 176.2 / 122.6 (1 busted in Single), release 158.2 / 97.3 (pileup / Single). These
   are README's table.
+- **0.2.0's engine under the same conditions**: the demo of this version with 0.2.0's
+  `engine.rs` and `decoder.rs` (no TX detection, no noise fill, the decoder hears the muted
+  receiver's silence as it is) works 132.6 ± 3.5 QSOs an hour in the pileup (4 busted) and
+  86.3 ± 2.6 in Single (2 busted), against 0.3.0's 176.2 and 122.6: on a muted receiver
+  0.3.0 works 33% and 42% more.
 
 ## CoreS3: both sides of a QSO, and the caller after our CQ, without a tap (2026-12-19)
 
