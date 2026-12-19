@@ -412,7 +412,8 @@
     header { gap: 6px; padding: 6px; }
     .src { flex-wrap: wrap; gap: 6px; }
     .seg button { padding: 4px 9px; white-space: nowrap; }
-    .speed, .vol input, .prog, .stat .muted, .spacer { display: none; }
+    .speed, .prog, .stat .muted, .spacer { display: none; }
+    .vol input { width: 80px; }
     .right { padding: 6px; gap: 6px; overflow-y: auto; }
     .right > :global(*) { flex-shrink: 0; }
     .lower, .lower.demo { display: flex; flex-direction: column; flex: 1 0 auto; }

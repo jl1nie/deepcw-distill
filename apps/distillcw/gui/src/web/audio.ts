@@ -3,6 +3,8 @@
 let ctx: AudioContext | null = null;
 let gain: GainNode | null = null;
 let volume = 0.5;
+// a limiter on the monitor: the demo is played 12 dB louder (worker.ts) for a phone's speaker,
+// and its strongest stations must not clip
 
 /** The audio context; made (or resumed) from a click, as browsers require. */
 export async function audioContext(): Promise<AudioContext> {
@@ -10,7 +12,14 @@ export async function audioContext(): Promise<AudioContext> {
     ctx = new AudioContext();
     gain = ctx.createGain();
     gain.gain.value = volume;
-    gain.connect(ctx.destination);
+    const lim = ctx.createDynamicsCompressor();
+    lim.threshold.value = -6;
+    lim.knee.value = 3;
+    lim.ratio.value = 20;
+    lim.attack.value = 0.002;
+    lim.release.value = 0.15;
+    gain.connect(lim);
+    lim.connect(ctx.destination);
   }
   if (ctx.state === 'suspended') await ctx.resume();
   return ctx;
