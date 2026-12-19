@@ -113,4 +113,12 @@
   .air .wpm { width: 2.6em; text-align: right; color: var(--muted); }
   .air.miss { opacity: 0.45; }
   .small { font-size: 12px; }
+  @media (max-width: 700px) {
+    .bar .small { display: none; }
+    .tx { font-size: 17px; letter-spacing: 0.04em; padding: 6px 8px; min-height: 40px; overflow-x: auto; white-space: nowrap; }
+    .stats b { font-size: 14px; }
+    .cols { display: block; }
+    .col + .col { display: none; }
+    .list { max-height: 6.5em; }
+  }
 </style>

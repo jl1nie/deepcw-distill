@@ -46,24 +46,24 @@
   <div class="toolbar">
     <h2>Log</h2>
     <label class="check"><input type="checkbox" bind:checked={only} disabled={focus === null} /> This channel</label>
-    <label class="check" title="Transmissions of 1-2 characters are mostly noise copied on an idle channel"><input type="checkbox" bind:checked={short} /> Short</label>
-    <label class="check" title="Also frequencies not heard for a minute"><input type="checkbox" bind:checked={old} /> Old</label>
+    <label class="check opt" title="Transmissions of 1-2 characters are mostly noise copied on an idle channel"><input type="checkbox" bind:checked={short} /> Short</label>
+    <label class="check opt" title="Also frequencies not heard for a minute"><input type="checkbox" bind:checked={old} /> Old</label>
     <input class="search" bind:value={search} placeholder="Search" spellcheck="false" />
-    <span class="muted small">{shown.length} frequencies</span>
-    <span class="muted small" title="Characters the decoder was less than {LOW_CONF}% sure of"><span class="low">X</span> unsure</span>
+    <span class="muted small opt">{shown.length} frequencies</span>
+    <span class="muted small opt" title="Characters the decoder was less than {LOW_CONF}% sure of"><span class="low">X</span> unsure</span>
     <span class="spacer"></span>
     <button class="link" onclick={onclear}>Clear</button>
   </div>
   <div class="table">
     <table>
-      <thead><tr><th class="num">Hz</th><th class="num">dB</th><th>Last</th><th class="msg">Copied, oldest → newest</th></tr></thead>
+      <thead><tr><th class="num">Hz</th><th class="num opt">dB</th><th class="opt">Last</th><th class="msg">Copied, oldest → newest</th></tr></thead>
       <tbody>
         {#each shown as r (r.id)}
           <tr class:on={r.ch === focus} class:latest={r.t === latest} class:stale={now - r.t > 60}
             class:work={isWork(r)} class:top={rank(r) < 2} onclick={() => onpick(r.ch)}>
             <td class="num mono">{r.f.toFixed(0)}</td>
-            <td class="num mono muted">{r.db.toFixed(0)}</td>
-            <td class="mono muted">{mmss(r.t)}</td>
+            <td class="num mono muted opt">{r.db.toFixed(0)}</td>
+            <td class="mono muted opt">{mmss(r.t)}</td>
             <td class="msg"><div class="line mono" use:tail={r.segs}>
               {#each r.segs as g (g.key)}<span class="seg" class:live={g.live} title={mmss(g.t)}>{#each confWords(g.text, g.conf) as w, i (i)}<span class="w" class:call={CALL.test(w.word)} class:worked={!!working && w.word === working[0]}>{#each w.chars as [c, p], j (j)}{#if p < LOW_CONF}<span class="low" title="{p}% sure">{c}</span>{:else}{c}{/if}{/each}</span>{/each}</span>{/each}
             </div></td>
@@ -106,4 +106,10 @@
   @keyframes blink { 50% { opacity: 0; } }
   .msg { font-size: 14px; width: 100%; max-width: 0; }
   .call { font-weight: 700; color: var(--accent); }
+  @media (max-width: 700px) {
+    .opt { display: none; }
+    .toolbar { gap: 8px; padding: 4px 8px; }
+    .search { width: 110px; }
+    td { padding: 3px 5px; }
+  }
 </style>

@@ -187,4 +187,10 @@
   .idle { position: absolute; right: 10px; bottom: 6px; font-size: 12px; }
   .grip { height: 6px; cursor: ns-resize; background: var(--alt); }
   .grip:hover { background: var(--line); }
+  @media (max-width: 700px) {
+    .bar label { display: none; }
+    .frame, canvas { max-height: 150px; }
+    .grip { display: none; }
+    .ruler { font-size: 10px; }
+  }
 </style>

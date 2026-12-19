@@ -281,7 +281,7 @@
       {#if source === 'wav'}
         <button onclick={pickWav} disabled={running} title={wavPath}>{wavPath.split(/[\\/]/).pop() || 'Open…'}</button>
       {/if}
-      <div class="seg" title="Playback speed">
+      <div class="seg speed" title="Playback speed">
         {#each [1, 2, 4, 0] as s (s)}
           <button class:on={speed === s} onclick={() => setSpeed(s)}>{s ? `${s}×` : 'max'}</button>
         {/each}
@@ -357,12 +357,12 @@
     <div class="lower" class:demo={!!demo}>
       {#if demo}
         <div class="pair three">
-          <FocusPanel ch={focused} {store} {tick} {bw} {mode} call={pickedCall} onclose={closeCh} />
-          <PickPanel p={pick} now={t} working={demo.working} onfocus={(id) => (focus = id)} />
+          <div class="wide"><FocusPanel ch={focused} {store} {tick} {bw} {mode} call={pickedCall} onclose={closeCh} /></div>
+          <div class="wide"><PickPanel p={pick} now={t} working={demo.working} onfocus={(id) => (focus = id)} /></div>
           <OperatorPanel d={demo} {t} {channels} />
         </div>
       {:else}
-        <div class="pair">
+        <div class="pair wide">
           <FocusPanel ch={focused} {store} {tick} {bw} {mode} call={pickedCall} onclose={closeCh} />
           <PickPanel p={pick} now={t} onfocus={(id) => (focus = id)} />
         </div>
@@ -399,10 +399,26 @@
   .popover .dev { max-width: 170px; }
   .small { font-size: 12px; margin: 0; }
   .error { display: flex; justify-content: space-between; align-items: center; background: var(--err-bg); border-bottom: 1px solid var(--err-line); padding: 6px 12px; }
-  main { flex: 1; display: grid; grid-template-columns: 1fr; min-height: 0; }
+  main { flex: 1; display: grid; grid-template-columns: minmax(0, 1fr); min-height: 0; }
   .right { display: flex; flex-direction: column; gap: 8px; padding: 8px; min-height: 0; min-width: 0; }
   .lower { flex: 1; display: grid; grid-template-rows: minmax(170px, 1fr) minmax(150px, 1.2fr); gap: 8px; min-height: 0; }
   .lower.demo { grid-template-rows: minmax(230px, 1fr) minmax(200px, 1.3fr); }
   .pair { display: grid; grid-template-columns: 1.4fr 1fr; gap: 8px; min-height: 0; }
   .pair.three { grid-template-columns: 1.3fr 1fr 1.2fr; }
+  .pair.three > .wide { display: contents; }
+  /* a phone: the waterfall, what was copied and, in the demo, the operator; the channel's
+     detail, the candidates, speed, volume slider and CPU only on a wider screen */
+  @media (max-width: 700px) {
+    header { gap: 6px; padding: 6px; }
+    .src { flex-wrap: wrap; gap: 6px; }
+    .seg button { padding: 4px 9px; white-space: nowrap; }
+    .speed, .vol input, .prog, .stat .muted, .spacer { display: none; }
+    .right { padding: 6px; gap: 6px; overflow-y: auto; }
+    .right > :global(*) { flex-shrink: 0; }
+    .lower, .lower.demo { display: flex; flex-direction: column; flex: 1 0 auto; }
+    .wide, .pair.three > .wide { display: none; }
+    .pair.three { display: block; }
+    .lower > :global(.log) { flex: 1 0 auto; min-height: 45vh; }
+    .popover { position: fixed; left: 6px; right: 6px; top: 50px; width: auto; max-height: 80vh; overflow-y: auto; }
+  }
 </style>
