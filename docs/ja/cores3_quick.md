@@ -6,7 +6,7 @@ DistillCW を入れると、M5Stack CoreS3 が IC-705 用の CW デコーダー�
 
 ## 1. インストール（最初に 1 回）
 
-1. [リリース](https://github.com/jl1nie/deepcw-distill/releases/tag/cores3-v0.1.0)から `distillcw-cores3-<版>-full.bin` をダウンロードします。
+1. [リリース](https://github.com/jl1nie/deepcw-distill/releases/tag/cores3-v0.2.0)から `distillcw-cores3-<版>-full.bin` をダウンロードします。
 2. CoreS3 を USB-C で PC につなぎ、Chrome か Edge で <https://espressif.github.io/esptool-js/> を開きます。
 3. **Connect** を押して CoreS3 のポートを選び、Flash Address に `0x0` を入れてファイルを選び、**Program** を押します。
 4. 終わったら CoreS3 のリセットボタンを押します。

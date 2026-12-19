@@ -1,8 +1,8 @@
 # 自分のプログラムでモデルを使う
 
-[English](../en/model.md) ・ この文書は英語版（原本）の翻訳です（2026-12-17 の版）。
+[English](../en/model.md) ・ この文書は英語版（原本）の翻訳です（2026-12-18 の版）。
 
-蒸留したモデル（st96la_c）を使って、自分のソフトウェアで CW をデコードしたい開発者向けの説明です。モデルは普通の ONNX ファイルなので、ONNX Runtime が動く環境（Python、C/C++、C#、Rust、Java、JavaScript）ならどこでも使えます。モデルの外でしなければならない処理、つまりスペクトログラムの計算、雑音レベルの推定、ストリーミングの状態の受け渡し、CTC のデコードについて、作り直せるだけの詳しさで説明します。参照実装が 2 つあります。
+蒸留したモデル（DistillCW 0.2.0 が使う H0b。または 0.1.0 の st96la_c）を使って、自分のソフトウェアで CW をデコードしたい開発者向けの説明です。モデルは普通の ONNX ファイルなので、ONNX Runtime が動く環境（Python、C/C++、C#、Rust、Java、JavaScript）ならどこでも使えます。モデルの外でしなければならない処理、つまりスペクトログラムの計算、雑音レベルの推定、ストリーミングの状態の受け渡し、CTC のデコードについて、作り直せるだけの詳しさで説明します。参照実装が 2 つあります。
 
 | 参照実装 | 言語 | 範囲 |
 |---|---|---|
@@ -13,23 +13,25 @@
 
 ## 1. どのファイルを使うか
 
-どちらも[リリースページ](https://github.com/jl1nie/deepcw-distill/releases/tag/distillcw-v0.1.0)にあります。それぞれに `.json` のメタデータが付いていて、ONNX と同じ場所に置く必要があります。
+ファイルは [DistillCW 0.2.0 のリリースページ](https://github.com/jl1nie/deepcw-distill/releases/tag/distillcw-v0.2.0)にあります。それぞれに `.json` のメタデータが付いていて、ONNX と同じ場所に置く必要があります。0.1.0 のモデル st96la_c は、同じ名前の付け方で [0.1.0 のリリースページ](https://github.com/jl1nie/deepcw-distill/releases/tag/distillcw-v0.1.0)にあり、この文書の説明はそちらにも当てはまります。
 
 | ファイル | 用途 |
 |---|---|
-| `st96la_c_stream.onnx` | **リアルタイムのデコード。** スペクトログラムを 0.48 秒ずつ受け取り、呼び出しの間で状態を引き継ぎます。DistillCW 0.1.0 が使っているのはこれです（このリポジトリの `apps/distillcw/models/st96la_c_stream.onnx` と同じもの）。 |
-| `st96la_c.onnx` | 録音全体（約 12 秒まで）を 1 回の呼び出しでデコードします。入出力は DeepCW の `model.onnx` と同じです。DeepCW の代わりに使う前に 8 節を読んでください。 |
+| `h0b_stream.onnx` | **リアルタイムのデコード。** スペクトログラムを 0.48 秒ずつ受け取り、呼び出しの間で状態を引き継ぎます。DistillCW 0.2.0 が使っているのはこれです（このリポジトリの `apps/distillcw/models/model_stream.onnx` と同じもの）。 |
+| `h0b.onnx` | 録音全体（約 12 秒まで）を 1 回の呼び出しでデコードします。入出力は DeepCW の `model.onnx` と同じです。DeepCW の代わりに使う前に 8 節を読んでください。 |
 
-| | st96la_c | DeepCW（参考） |
-|---|---|---|
-| パラメータ数 | 92 万 | 360 万 |
-| 遅れ | 最大約 1 秒（チャンク 0.48 秒 ＋ 先読み 0.48 秒） | 12 秒の窓。実際には約 2〜3 秒 |
-| CPU | 1 スレッドで、音声 1 秒あたり約 1.6 ms | — |
-| 強い信号（+20 dB、300 クリップ） | 誤り 0 | 誤り 0 |
-| 弱い信号、−15 / −16 dB での文字誤り率 | 14.1% / 27.9% | 18.5% / 45.8% |
-| 10 局のパイルアップで 50 Hz のチャネルを通したときの、目的局のコールの正解率 | 83.3% | 66.2% |
+| | H0b | st96la_c | DeepCW（参考） |
+|---|---|---|---|
+| パラメータ数 | 96 万 | 92 万 | 360 万 |
+| 遅れ | 最大約 1 秒（チャンク 0.48 秒 ＋ 先読み 0.48 秒） | 同じ | 12 秒の窓。実際には約 2〜3 秒 |
+| ストリーミングの状態 | 41,703 値（167 KB） | 196,519 値（786 KB） | — |
+| 無音のあとの初期化（4 節） | 不要 | 必要 | — |
+| CPU | 1 スレッドで、音声 1 秒あたり約 1.5 ms | 約 1.9 ms | — |
+| 強い信号（+20 dB、300 クリップ）で誤ったクリップ | 1（1 文字の抜け） | 0 | 0 |
+| 弱い信号、−15 / −16 dB での文字誤り率 | 14.0% / 26.1% | 16.0% / 27.2% | 19.7% / 42.3% |
+| 3 / 6 / 10 局のパイルアップで 50 Hz のチャネルを通したときの、目的局のコールの正解率 | 93.7 / 87.5 / 76.0% | 88.4 / 82.3 / 77.1% | 72.6 / 78.1 / 59.4% |
 
-ここでの SNR は、DeepCW の README と同じく、クリップ全体の平均の信号電力と 2500 Hz 帯域の雑音電力の比です。ほかの結果は [results.md](results.md)（準備中）にあります。
+ここでの SNR は、DeepCW の README と同じく、クリップ全体の平均の信号電力と 2500 Hz 帯域の雑音電力の比です。どれも 2026-12-18 に同じコードで、1 クリップを 12 秒の窓 1 つで読んで測りました。ほかの結果は [results.md](results.md) にあります。
 
 ## 2. 入出力の約束
 
@@ -81,9 +83,9 @@
 
 **確信度**：文字を出力したフレームでの、そのクラスの `exp(log_prob)` です。順位付けに使えます。DistillCW のピッカーは、すべての文字が 0.7（スキマー）または 0.5（シングル）以上のコールにだけ応答し、アプリは 0.6 未満の文字を薄く表示します。
 
-### 無音のあとの初期化（必須）
+### 無音のあとの初期化（st96la_c と、それより前のモデルだけ）
 
-雑音だけが数秒続くと、このモデルは、そのあとに来た強い信号でもデコードしなくなります。これはモデルの性質で、ストリーミングの処理の問題ではありません。重なった注意の文脈（st120la で 22.8 秒）が、学習のクリップ（最長 12 秒、どれも状態 0 から始まる）より長いため、長い音声では、学習で一度も通らなかった状態で動くことになります（[training.md](training.md) の 3 節）。そのため、公開しているモデル（st96la_c と、2026-12-17 より前のアプリの `st120la`）をリアルタイムの音声で動かすデコーダーは、必ず次のように初期化してください。重なった文脈が 12 秒以内のモデル（4 層・過去 2 チャンクで 7.4 秒。今のアプリのモデルもこれ）には要りません。要るかどうかは、`scripts/stream_decode.py` の `needs_idle_reset` がモデルの `.json` から計算します（アプリも同じ計算をして、要らないモデルでは初期化しません）。
+H0b にはこの節は関係ありません。重なった文脈が 7.4 秒で、学習のクリップに収まるからです。st96la_c（と 2026-12-17 より前のアプリの `st120la`）では、雑音だけが数秒続くと、モデルは、そのあとに来た強い信号でもデコードしなくなります。これはモデルの性質で、ストリーミングの処理の問題ではありません。重なった注意の文脈（st120la で 22.8 秒）が、学習のクリップ（最長 12 秒、どれも状態 0 から始まる）より長いため、長い音声では、学習で一度も通らなかった状態で動くことになります（[training.md](training.md) の 3 節）。そのため、公開しているモデル（st96la_c と、2026-12-17 より前のアプリの `st120la`）をリアルタイムの音声で動かすデコーダーは、必ず次のように初期化してください。重なった文脈が 12 秒以内のモデル（4 層・過去 2 チャンクで 7.4 秒。今のアプリのモデルもこれ）には要りません。要るかどうかは、`scripts/stream_decode.py` の `needs_idle_reset` がモデルの `.json` から計算します（アプリも同じ計算をして、要らないモデルでは初期化しません）。
 
 1. 最後に空白以外の文字を出してからの出力フレーム数を数えます。
 2. それが **4 秒**（133 フレーム）を超えたら、状態をすべて 0 に戻し、直前 **2 チャンク**分のスペクトログラムをもう一度流します（先読みがあるので、2 つのうち最初の出力はまた捨てます）。こうすると、初期化の直前に始まった文字も取り戻せます。
@@ -100,7 +102,8 @@
 ```python
 from stream_decode import StreamingDecoder          # scripts/stream_decode.py
 
-d = StreamingDecoder("st96la_c_stream.onnx")         # st96la_c_stream.onnx.json も読みます
+d = StreamingDecoder("h0b_stream.onnx",             # h0b_stream.onnx.json も読みます
+                     reset_after_s=None)             # H0b は初期化不要。st96la_c なら 4.0
 for block in audio_blocks_at_3200_hz():              # float32、ブロックの長さは任意
     new_text = d.push(block)
     if new_text:
@@ -112,7 +115,7 @@ print(d.result())
 コマンドラインからは次のようにします。
 
 ```bash
-python scripts/stream_decode.py st96la_c_stream.onnx --wav recording.wav
+python scripts/stream_decode.py h0b_stream.onnx --wav recording.wav   # 初期化は必要なモデルのときだけ
 ```
 
 ### Rust
@@ -121,14 +124,15 @@ python scripts/stream_decode.py st96la_c_stream.onnx --wav recording.wav
 
 ```toml
 [dependencies]
-distillcw-core = { git = "https://github.com/jl1nie/deepcw-distill", branch = "w1aw-eval" }
+distillcw-core = { git = "https://github.com/jl1nie/deepcw-distill", branch = "main" }
 ```
 
 ```rust
 use distillcw_core::{decoder::{Model, StreamingDecoder}, resample::Resampler, wav::WavReader};
 
-let model = Model::load("st96la_c_stream.onnx")?;        // または Model::from_memory(onnx のバイト列, json のバイト列)
-let mut dec = StreamingDecoder::new(model, Some(4.0));    // 4 秒文字が出なければ初期化
+let model = Model::load("h0b_stream.onnx")?;             // または Model::from_memory(onnx のバイト列, json のバイト列)
+let reset = model.meta.needs_idle_reset().then_some(4.0); // H0b は None、st96la_c は 4 秒
+let mut dec = StreamingDecoder::new(model, reset);
 dec.events = Some(vec![]);                                // 任意：文字ごとの時刻と確率を記録
 let mut wav = WavReader::open("recording.wav")?;
 let mut rs = Resampler::new(wav.sample_rate as f64);      // 任意のサンプリング周波数から 3200 Hz へ
@@ -168,13 +172,11 @@ cargo run --release -p distillcw-core --example decode_wav -- models/model_strea
 
 ## 7. 小さな機器で使う
 
-ストリーミングの状態は約 197,000 個の float32（約 790 KB）で、ほとんどがアテンションのキーと値です（6 層 × 2 × 4 ヘッド × 160 フレーム × 24）。重みは 92 万パラメータ（float32 で 3.7 MB）です。デスクトップの CPU なら、1 デコーダーは 1 コアで音声 1 秒あたり約 1.6 ms で済むので、CPU が足りなくなることはまずありません。制約になるのは、状態を置くメモリです。
-
-このリポジトリのアプリは、幅 120・4 層・過去 2 チャンクのモデル（H0。`st120la` を `--left-chunks 2` で学習したもの。`apps/distillcw/models/model_stream.onnx`）を埋め込むようになりました。状態はずっと小さく（キーと値が 160 フレームでなく 32 フレーム）、無音のあとの初期化も要りません（5 節）。入力もメタデータも同じなので、それ以外の説明はそのまま当てはまります。
+H0b のストリーミングの状態は 41,703 個の float32（167 KB）で、その 4 分の 3 が過去 2 チャンク分のアテンションのキーと値です（4 層 × 2 × 4 ヘッド × 32 フレーム × 30）。st96la_c は 196,519 個（786 KB。6 層、160 フレーム）です。重みは 96 万パラメータ（float32 で 3.8 MB、int8 で約 1 MB）です。デスクトップの CPU なら、1 デコーダーは 1 コアで音声 1 秒あたり約 1.5 ms で済むので、PC では CPU が足りなくなることはまずありません。マイコンでは計算とメモリの両方が制約になります。M5Stack CoreS3 では、同じ系統の幅の狭いモデル S1b（`st96x4`、63 万パラメータ）を int8 で 2 つのコアを使って動かしています（[esp32.md](esp32.md)、[cores3.md](cores3.md)）。
 
 ## 8. DeepCW の `model.onnx` の代わりに使う
 
-`st96la_c.onnx` は入出力が DeepCW の `model.onnx` と同じなので、deepcw-engine のサンプルや DeepCW 向けのプログラムに、そのまま渡せます。ただし st96la_c は**因果的な**モデルで、過去と次の 0.48 秒しか見ません。そのため、文字の出るのが DeepCW より最大約 1 秒遅れます。DeepCW の時間の前提で音声を窓に切って事後確率をつなぎ合わせるプログラムでは、窓の終わりや録音の最後の文字が欠けます（`CQ CQ DE JA1ABC` が `CQ CQ DE JA` になります。同じ WAV をストリーミング版に通すと全部読めます）。デコードにはストリーミング版を使ってください。
+`h0b.onnx`（と `st96la_c.onnx`）は入出力が DeepCW の `model.onnx` と同じなので、deepcw-engine のサンプルや DeepCW 向けのプログラムに、そのまま渡せます。ただしこのモデルは**因果的な**モデルで、過去と次の 0.48 秒しか見ません。そのため、文字の出るのが DeepCW より最大約 1 秒遅れます。DeepCW の時間の前提で音声を窓に切って事後確率をつなぎ合わせるプログラムでは、窓の終わりや録音の最後の文字が欠けます（`CQ CQ DE JA1ABC` が `CQ CQ DE JA` になります。同じ WAV をストリーミング版に通すと全部読めます）。デコードにはストリーミング版を使ってください。
 
 ## 9. ライセンス
 

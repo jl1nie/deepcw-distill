@@ -130,6 +130,33 @@ Every model is about the same on both, so they set the next work.
 - **Adopted:** H0's B is the app's model (`models/s3/h0`, `apps/distillcw/models`); demo 180.6
   QSO/h against 178.2 (paired +2.4, −9.6 to +15.0), 0 busted.
 
+## The model against DeepCW, per clip (2026-12-18)
+
+The README's model table, measured again for H0b with the same code for all three
+(`python -m deepcw_distill.evaluate` on the fixed synthetic set, one 11.5 s window per clip;
+`scripts/eval_pileup.py --clips 96 --prefilter 50`; whole-window ONNX `export/h0_flt.onnx`,
+`export/st96la_c.onnx`, DeepCW's `model.onnx`):
+
+| | H0b | st96la_c | DeepCW |
+|---|---|---|---|
+| +20 dB, 300 clips: CER (clips misread) | 0.05% (1) | 0 | 0 |
+| −14 / −15 / −16 dB, 80 clips each | 6.3 / 14.0 / 26.1% | 6.6 / 16.0 / 27.2% | 6.8 / 19.7 / 42.3% |
+| Wanted call right through 50 Hz: QSO clean / −10 dB / QRM | 100 / 80 / 91.7% | 85.7 / 80 / 91.7% | 85.7 / 60 / 83.3% |
+| 3 / 6 / 10-station pileup | 93.7 / 87.5 / 76.0% | 88.4 / 82.3 / 77.1% | 72.6 / 78.1 / 59.4% |
+| Strong / weak wanted station | 95.8 / 69.8% | 99.0 / 63.5% | 79.2 / 54.2% |
+| Streaming state; CPU per second of audio | 41,703 values; 1.5 ms | 196,519; 1.9 ms | — |
+
+- H0b's strong-signal miss is `I?1TV AA7QB` read `I?1TAA7QB` (a `V` and the word gap lost);
+  the streaming decoder gives the same. Through the streaming decoder st96la_c misses two word
+  gaps on the same 300 clips (`71 UP` → `71UP`, `N7Y G` → `N7YG`).
+- With a strong wanted station in a pileup H0b is 3 clips of 96 behind st96la_c (CER 1.2
+  against 0.2%). These per-clip scores start a fresh model on every 12 s window, unlike the
+  app's continuous streams, where H0b's strong-signal errors were measured (decode accuracy
+  above).
+- st96la_c's earlier figures (14.1 / 27.9% at −15 / −16 dB, 83.3% in 10-station pileups; DeepCW
+  18.5 / 45.8%, 66.2%) came from the evaluation of 2026-12-12 and are not reproduced by today's
+  code; the README now gives today's figures for all three.
+
 ## Pileup demo: how far rules go (2026-12-17)
 
 `distillcw-cli --demo 10`, 10 callers unless said, 30 seeds (0-29), paired by seed with a
@@ -258,6 +285,64 @@ AGN? before the call arrives). App's picker, 10 callers, seeds 0-29, 0 busted:
   zero beat. The app reaches 93% of the base human in the pileup and 94% in single mode, with
   no busted QSO. How close two calls can be and still be told apart is an assumption, not a
   measurement.
+
+### Our receiver muted while we send (2026-12-19)
+
+Until now the demo heard the band while we sent, which only a remote receiver does. On the
+user's IC-705 over its network audio (measured 2026-12-19) the audio is digital zero while it
+sends, with no sidetone, and comes back 0.48 s after the last element (semi break-in 0.5 s),
+in 20-30 ms; AGC FAST under a strong station pulls the passband floor down 32 dB at most. The
+demo now does the same: an IF filter, the audio stage's hiss, the receiver muted from our first
+element to the break-in delay after the last (`DISTILLCW_BREAK_IN`, default 0.5 s). The oracle
+and the human model lose a word that overlaps the mute too. Same seeds and settings as above
+(the app's picker), busted QSOs in brackets:
+
+| QSO/h | Pileup, 0.2 s | 0.5 s | Single, 0.2 s | 0.5 s |
+|---|---|---|---|---|
+| Ideal (oracle) | 277.4 | 255.4 | 134.1 | 131.8 |
+| Human (base) | 196.8 (1) | 179.8 (1) | 130.9 | 124.0 (3) |
+| **H0b, the app** | **174.8** | **148.8 (7)** | **121.2** | **109.0 (6)** |
+| Release (row a above) | 165.0 | 137.8 (2) | 100.9 (2) | 89.2 (11) |
+
+- **0.2 s costs almost nothing.** Callers start 0.3-1.5 s after we stop, so the oracle and the
+  human lose nothing and the app 7 (182 → 175 in the pileup, 124 → 121 in Single).
+- **0.5 s costs a sixth and brings busts.** A caller starting within the half second loses
+  his first dot or two, and what is left is another letter, read as surely as any: JJ5WB as
+  OJ5WB, W3OWX as M3OWX, VK8M as UK8M, AA8XW as TA8XW, SM3RI/P as IM3RI/P. We send that; his
+  correction starts as early and is clipped the same way, and its copy matches what we sent.
+  The human model busts the same way.
+- **Marking such words did not pay.** A word whose channel was keyed in the first 0.1 s after
+  the mute had its first character made "?" (not a call, so not sent, nor taken as our call
+  sent back): at 0.5 s busts 7 → 4 and 6 → 4, but 148.8 → 115.6 and 109.0 → 95.1, as every
+  answer that starts early sends us round again. Taking "?" plus the rest of our call as our
+  call sent back let a wrong call through (AA2QU logged for UA2QU). Dropped: shorten the
+  break-in delay instead (the app's guide says so).
+
+## CoreS3: both sides of a QSO, and the caller after our CQ, without a tap (2026-12-19)
+
+The operator decides the CoreS3's station (design A: no switch mid-QSO), but the user found
+that listening to a POTA QSO showed only the activator, and could not tap the caller in time.
+Within `manual_hz` (40 → 100 Hz) of where the operator put the channel:
+
+- **Following the other side while listening.** Moving once the station has not keyed for
+  0.8 s, on the detector's 1.5 s average, came 0.85-2.6 s after the caller began (the station
+  still looked present for 1.5 s after it stopped, and a new one had to show in two looks 0.5 s
+  apart), so its first characters went. Judged instead each 0.1 s on the newest spectra:
+  0.25-0.5 s. A single 0.1 s of noise or a weak station passes 6 dB over the floor about every
+  second, so the station counts as keying only within 12 dB of its own level, and a new one
+  from 12 dB over the floor. On a recorded IC-705 pileup the callers' replies now read
+  (`2I1PVR`, `BK GM UC5N/BK`, `73 TU E E`; before, nothing), and on a recorded QSO the
+  partner's side as the PC app reads it.
+- **Not inside our own QSO.** On the CQ corpus (`data/wifi_cq`, S1b, 100 min, 212 calls)
+  following others cost calls (86 → 80) and wrote tail-enders' text (64 → 136): it is off for
+  60 s after our transmission.
+- **The first caller after our CQ, by the same quick look.** The detector took him 1-2 s late
+  and lost the start of his call. Taking the first station that keys within reach, then for
+  1.5 s a nearer one, and reading again from where the receiver came back (at most 1.5 s; each
+  second read again costs about 8 s of lag at 88% CPU): calls copied right 88 (the old ±40 Hz)
+  → 118, transmissions not read at all 44 → 9 of 325, CER 35.6 → 21.3%; text from others 52 →
+  133 (the first to key is sometimes a tail-ender, until the nearer one starts). Waiting 0.4 or
+  0.8 s for the others to start before choosing lost calls (87, 81).
 
 ## CoreS3: H0b on the board, the catch-up, S1 taught by H0b (2026-12-18)
 

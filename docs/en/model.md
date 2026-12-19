@@ -2,8 +2,8 @@
 
 [日本語](../ja/model.md)
 
-This guide is for developers who want to decode CW with the distilled model (st96la_c) in
-their own software. The model is a standard ONNX file: anything that runs ONNX Runtime can
+This guide is for developers who want to decode CW with the distilled model (H0b, the one
+DistillCW 0.2.0 uses; or 0.1.0's st96la_c) in their own software. The model is a standard ONNX file: anything that runs ONNX Runtime can
 use it (Python, C/C++, C#, Rust, Java, JavaScript). What the model does not do for you —
 the spectrogram, the noise estimate, the streaming state and the CTC decoding — is
 described here precisely enough to reimplement, and two reference implementations exist:
@@ -18,26 +18,31 @@ Python one.
 
 ## 1. Which file
 
-Both files are on the
-[release page](https://github.com/jl1nie/deepcw-distill/releases/tag/distillcw-v0.1.0),
-each with a `.json` metadata file that must stay next to it.
+The files are on the
+[DistillCW 0.2.0 release page](https://github.com/jl1nie/deepcw-distill/releases/tag/distillcw-v0.2.0),
+each with a `.json` metadata file that must stay next to it. 0.1.0's model, st96la_c, is on the
+[0.1.0 release page](https://github.com/jl1nie/deepcw-distill/releases/tag/distillcw-v0.1.0)
+under the same pattern of names, and everything in this guide applies to it as well.
 
 | File | Use it for |
 |---|---|
-| `st96la_c_stream.onnx` | **Live decoding.** Takes 0.48 s of spectrogram at a time and carries state between calls. DistillCW 0.1.0 uses it (also in this repository as `apps/distillcw/models/st96la_c_stream.onnx`). |
-| `st96la_c.onnx` | Decoding a whole recording (up to about 12 s) in one call. Same inputs and outputs as DeepCW's `model.onnx`. Read section 8 before using it in place of DeepCW. |
+| `h0b_stream.onnx` | **Live decoding.** Takes 0.48 s of spectrogram at a time and carries state between calls. DistillCW 0.2.0 uses it (also in this repository as `apps/distillcw/models/model_stream.onnx`). |
+| `h0b.onnx` | Decoding a whole recording (up to about 12 s) in one call. Same inputs and outputs as DeepCW's `model.onnx`. Read section 8 before using it in place of DeepCW. |
 
-| | st96la_c | DeepCW (for reference) |
-|---|---|---|
-| Parameters | 0.92 M | 3.6 M |
-| Delay | up to about 1 s (0.48 s chunk + 0.48 s look-ahead) | a 12 s window, about 2–3 s in practice |
-| CPU | about 1.6 ms per second of audio, one thread | — |
-| Strong signals (+20 dB, 300 clips) | 0 errors | 0 errors |
-| Weak signals, character error rate at −15 / −16 dB | 14.1% / 27.9% | 18.5% / 45.8% |
-| Wanted station's call right, 10-station pileup through a 50 Hz channel | 83.3% | 66.2% |
+| | H0b | st96la_c | DeepCW (for reference) |
+|---|---|---|---|
+| Parameters | 0.96 M | 0.92 M | 3.6 M |
+| Delay | up to about 1 s (0.48 s chunk + 0.48 s look-ahead) | the same | a 12 s window, about 2–3 s in practice |
+| Streaming state | 41,703 values (167 KB) | 196,519 values (786 KB) | — |
+| Reset after silence (section 4) | not needed | needed | — |
+| CPU | about 1.5 ms per second of audio, one thread | about 1.9 ms | — |
+| Strong signals (+20 dB, 300 clips), clips misread | 1 (one letter dropped) | 0 | 0 |
+| Weak signals, character error rate at −15 / −16 dB | 14.0% / 26.1% | 16.0% / 27.2% | 19.7% / 42.3% |
+| Wanted station's call right, 3 / 6 / 10-station pileup through a 50 Hz channel | 93.7 / 87.5 / 76.0% | 88.4 / 82.3 / 77.1% | 72.6 / 78.1 / 59.4% |
 
 SNR here is the clip's mean signal power against noise in 2500 Hz, as in DeepCW's README.
-More results: [results.md](results.md).
+All measured on 2026-12-18 with the same code, one 12 s window per clip. More results:
+[results.md](results.md).
 
 ## 2. The contract
 
@@ -118,10 +123,11 @@ class across chunks. The space (class 40) is a word gap.
 is a useful ranking: the DistillCW picker answers a call only when every character is at
 least 0.7 (skimmer) or 0.5 (single), and the app greys out characters below 0.6.
 
-### Reset after silence (required)
+### Reset after silence (st96la_c and older models only)
 
-After a few seconds of noise alone, the model stops decoding even strong signals that
-follow. This is a property of the model, not of the streaming code: its stacked attention
+H0b does not need this section: its stacked context is 7.4 s, within its training clips.
+With st96la_c (and the app's `st120la` before 2026-12-17), after a few seconds of noise alone
+the model stops decoding even strong signals that follow. This is a property of the model, not of the streaming code: its stacked attention
 context (22.8 s for st120la) is longer than its training clips (up to 12 s, each from a
 zero state), so on long audio it runs in states training never reached
 ([training.md](training.md), section 3). Every decoder that runs the released models
@@ -148,7 +154,8 @@ this from the model's `.json` (the app does the same and skips the reset for suc
 ```python
 from stream_decode import StreamingDecoder          # scripts/stream_decode.py
 
-d = StreamingDecoder("st96la_c_stream.onnx")         # reads st96la_c_stream.onnx.json too
+d = StreamingDecoder("h0b_stream.onnx",             # reads h0b_stream.onnx.json too
+                     reset_after_s=None)             # H0b needs no reset; 4.0 for st96la_c
 for block in audio_blocks_at_3200_hz():              # float32, any block size
     new_text = d.push(block)
     if new_text:
@@ -160,7 +167,7 @@ print(d.result())
 From the command line:
 
 ```bash
-python scripts/stream_decode.py st96la_c_stream.onnx --wav recording.wav
+python scripts/stream_decode.py h0b_stream.onnx --wav recording.wav   # resets only for a model that needs it
 ```
 
 ### Rust
@@ -169,14 +176,15 @@ python scripts/stream_decode.py st96la_c_stream.onnx --wav recording.wav
 
 ```toml
 [dependencies]
-distillcw-core = { git = "https://github.com/jl1nie/deepcw-distill", branch = "w1aw-eval" }
+distillcw-core = { git = "https://github.com/jl1nie/deepcw-distill", branch = "main" }
 ```
 
 ```rust
 use distillcw_core::{decoder::{Model, StreamingDecoder}, resample::Resampler, wav::WavReader};
 
-let model = Model::load("st96la_c_stream.onnx")?;        // or Model::from_memory(onnx_bytes, json_bytes)
-let mut dec = StreamingDecoder::new(model, Some(4.0));    // reset after 4 s with no character
+let model = Model::load("h0b_stream.onnx")?;             // or Model::from_memory(onnx_bytes, json_bytes)
+let reset = model.meta.needs_idle_reset().then_some(4.0); // None for H0b, 4 s for st96la_c
+let mut dec = StreamingDecoder::new(model, reset);
 dec.events = Some(vec![]);                                // optional: each character's time and probability
 let mut wav = WavReader::open("recording.wav")?;
 let mut rs = Resampler::new(wav.sample_rate as f64);      // any rate to 3200 Hz
@@ -228,21 +236,19 @@ so its output is best through it, also for a single station.
 
 ## 7. Small devices
 
-The streaming state is about 197,000 float32 values (about 790 KB), almost all of it the
-attention keys and values (6 layers × 2 × 4 heads × 160 frames × 24). The weights are
-0.92 M parameters (3.7 MB as float32). One decoder needs about 1.6 ms of one desktop core
-per second of audio, so CPU is rarely the limit; memory for the state is.
-
-The app in this repository now embeds a model with 4 layers of width 120 and 2 past chunks
-(H0, `st120la` with `--left-chunks 2`; `apps/distillcw/models/model_stream.onnx`). Its state
-is much smaller (keys and values of 32 frames instead of 160), and it needs no reset after
-silence (section 5). It reads the same inputs and metadata, so everything else in this guide
-applies to it as well.
+H0b's streaming state is 41,703 float32 values (167 KB), three quarters of it the attention keys
+and values of 2 past chunks (4 layers × 2 × 4 heads × 32 frames × 30); st96la_c's is 196,519
+(786 KB: 6 layers, 160 frames). The weights are 0.96 M parameters (3.8 MB as float32, about
+1 MB as int8). One decoder needs about 1.5 ms of one desktop core per second of audio, so CPU
+is rarely the limit on a PC; on a microcontroller both matter. The M5Stack CoreS3 runs a
+narrower model of the same family, S1b (`st96x4`, 0.63 M parameters), in int8 on its two
+cores ([esp32.md](esp32.md), [cores3.md](cores3.md)).
 
 ## 8. Using it in place of DeepCW's `model.onnx`
 
-`st96la_c.onnx` has the same input and output as DeepCW's `model.onnx`, so deepcw-engine's
-examples and other programs built for DeepCW accept it. But st96la_c is **causal**: it sees
+`h0b.onnx` (and `st96la_c.onnx`) has the same input and output as DeepCW's `model.onnx`, so
+deepcw-engine's examples and other programs built for DeepCW accept it. But the model is
+**causal**: it sees
 only the past and the next 0.48 s, so its characters come out up to about 1 s later than
 DeepCW's. Code that cuts audio into windows and stitches the posteriors on DeepCW's timing
 loses the characters near the end of each window and of the recording (`CQ CQ DE JA1ABC`

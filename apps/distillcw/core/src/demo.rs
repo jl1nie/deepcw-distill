@@ -1134,8 +1134,8 @@ fn collect_tokens(e: &mut Engine, asm: &mut HashMap<u64, Assembler>, chars: &mut
             if a.cur.is_empty() {
                 return;
             }
-            let text: String = a.cur.iter().map(|x| x.0.as_str()).collect();
             let (t0, t1) = (a.cur[0].1, a.cur[a.cur.len() - 1].1);
+            let text: String = a.cur.iter().map(|x| x.0.as_str()).collect();
             let conf = a.cur.iter().map(|x| x.2).fold(1.0, f32::min);
             a.cur.clear();
             let k = Token { text: strip_de(&text, ""), t_first: t0, t_end: t1, conf, f: ch.f, level: ch.level_between(t0, t1), ch: Some(ch.id), open };
@@ -1237,8 +1237,8 @@ fn pending_tokens(e: &Engine, asm: &HashMap<u64, Assembler>) -> Vec<Token> {
             if a.cur.is_empty() {
                 return None;
             }
-            let text: String = a.cur.iter().map(|x| x.0.as_str()).collect();
             let (t0, t1) = (a.cur[0].1, a.cur[a.cur.len() - 1].1);
+            let text: String = a.cur.iter().map(|x| x.0.as_str()).collect();
             let conf = a.cur.iter().map(|x| x.2).fold(1.0, f32::min);
             Some(Token { text: strip_de(&text, ""), t_first: t0, t_end: t1, conf, f: ch.f, level: ch.level_between(t0, t1), ch: Some(ch.id), open: false })
         })
@@ -2228,6 +2228,9 @@ impl Demo {
         });
         let others: Vec<(usize, f64, f64, f64, f64)> =
             self.world.txs.iter().enumerate().filter(|(_, x)| !x.who.is_empty()).map(|(i, x)| (i, x.t0, x.t1, x.f, x.snr)).collect();
+        // our receiver is muted from our first element to the break-in delay after the last:
+        // a word that overlaps that is not heard, by the ideal operator or the human either
+        let deaf: Vec<(f64, f64)> = if rx_during_tx() { vec![] } else { self.op.sends.iter().map(|s| (s.t, s.t1 + break_in_s())).collect() };
         for (i, tx) in self.world.txs.iter_mut().enumerate().filter(|(_, x)| !x.who.is_empty()) {
             let words: Vec<&str> = tx.text.split_whitespace().collect();
             while tx.seen < tx.word_ends.len() && tx.word_ends[tx.seen] + delay <= t {
@@ -2235,7 +2238,7 @@ impl Demo {
                 let w1 = tx.word_ends[tx.seen];
                 let lost = mask.is_some_and(|(hz, db)| {
                     others.iter().any(|&(j, a, b, f, snr)| j != i && a < w1 && b > w0 && (f - tx.f).abs() < hz && snr > tx.snr - db)
-                });
+                }) || deaf.iter().any(|&(a, b)| a < w1 && b > w0);
                 if !lost {
                     toks.push(Token { text: words[tx.seen].into(), t_first: tx.t0, t_end: w1, conf: 1.0, f: tx.f, level: tx.snr, ch: None, open: false });
                 }

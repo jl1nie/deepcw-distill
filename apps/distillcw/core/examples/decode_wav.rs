@@ -14,7 +14,9 @@ fn main() -> Result<(), distillcw_core::decoder::Error> {
     let (model_path, wav_path) = (&args[1], &args[2]);
 
     let model = Model::load(model_path)?; // reads model_path + ".json" too
-    let mut dec = StreamingDecoder::new(model, Some(4.0)); // reset after 4 s with no character
+    // reset after 4 s with no character, for a model that needs it (not H0b: Meta::needs_idle_reset)
+    let reset = model.meta.needs_idle_reset().then_some(4.0);
+    let mut dec = StreamingDecoder::new(model, reset);
     dec.events = Some(vec![]); // record each character's time and probability
 
     let mut wav = WavReader::open(wav_path)?;

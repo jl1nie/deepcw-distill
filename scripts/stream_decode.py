@@ -252,9 +252,12 @@ def main():
     ap.add_argument("--clips", type=int, help="with --w1aw: number of clips (default all)")
     ap.add_argument("--snr", type=float, default=-10.0, help="99 = clean (W1AW only)")
     ap.add_argument("--noise-window", type=float, default=6.0)
-    ap.add_argument("--reset-after", type=float, default=4.0,
-                    help="reset the model state after this many seconds with no character (0: never)")
+    ap.add_argument("--reset-after", type=float, default=None,
+                    help="reset the model state after this many seconds with no character (0: never; "
+                         "default: 4 for a model that needs it, see needs_idle_reset, else never)")
     a = ap.parse_args()
+    if a.reset_after is None:
+        a.reset_after = 4.0 if needs_idle_reset(json.load(open(a.model + ".json"))) else 0.0
 
     if a.wav:
         sys.path.insert(0, str(Path(__file__).resolve().parents[1]))

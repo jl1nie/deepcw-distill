@@ -2,16 +2,19 @@
 
 [日本語](../ja/esp32.md) · Installing and using it: [cores3.md](cores3.md)
 
-Status (December 2026): stages 0–3 done, stage 4 under way. On the CoreS3, st120la decodes
-the built-in clips with the host's text (section 7); the demo shows the waterfall and the
-text, and a tap moves to the next station. The CoreS3 receives the IC-705 over Wi-Fi and
-decodes live CW (first runs on 7003 kHz, 2026-12-14); the USB path is not started.
+Status (2026-12-18): stages 0–3 done; stage 4 works over Wi-Fi (the USB path is not
+started); on-air trials (stage 5) are next. The firmware runs **S1b** (`st96x4`: 4 layers of
+width 96, 2 past chunks, 0.63 M parameters; `models/s3/s1b`, how it was made in
+[training.md](training.md), section 4.2) with the lock the operator decides (section 7, "the
+operator decides"). A preview build is released: [cores3.md](cores3.md) to install and use
+it. The text below keeps the design as it was planned; where the model differs from it,
+section 7 says what changed and why (st120la first, then `st96x4` for speed).
 
 A stand-alone CW decoder on an M5Stack CoreS3 that copies the one station tuned on an
 IC-705 and shows the text on the CoreS3's screen. Two uses:
 
-1. **Demo**: decodes audio clips built into the firmware, playing them on the speaker at
-   the same time, so anyone can see and hear what it does without a radio.
+1. **Demo**: decodes audio clips built into the firmware, so anyone can see what it does
+   without a radio (the speaker is off in the release build: `SPEAKER` in `cores3/src/main.rs`).
 2. **On the air**: takes the IC-705's receive audio over Wi-Fi (the radio's network remote)
    or over USB, and decodes the station in the passband.
 
@@ -34,9 +37,10 @@ only as a reference to confirm the protocol and the board's behaviour.
   it. No skimmer: every channel needs its own model state, and the state is the scarce
   resource here.
 - **Receive only.** No keying, no PTT. CI-V is read only, to show the frequency and mode.
-- **Model: st120la** (4 layers of width 120, one chunk of look-ahead). Its streaming state
-  is 17% smaller than st96la_c's, and it is at least as accurate (see
-  [results.md](results.md)).
+- **Model: st120la** as planned (4 layers of width 120, one chunk of look-ahead). Its
+  streaming state is 17% smaller than st96la_c's, and it is at least as accurate (see
+  [results.md](results.md)). Now `st96x4` (S1b): as accurate as st120la with 2 past chunks
+  and about 20% faster per step on the board (section 7, "a narrower model").
 
 ## 2. Hardware and budget
 

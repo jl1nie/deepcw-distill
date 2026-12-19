@@ -8,7 +8,7 @@ audio over Wi-Fi and shows the text of the station you tune in. It only listens.
 ## 1. Install (once)
 
 1. Download `distillcw-cores3-<version>-full.bin` from the
-   [release](https://github.com/jl1nie/deepcw-distill/releases/tag/cores3-v0.1.0).
+   [release](https://github.com/jl1nie/deepcw-distill/releases/tag/cores3-v0.2.0).
 2. Connect the CoreS3 to a PC by USB-C and open <https://espressif.github.io/esptool-js/> in
    Chrome or Edge.
 3. **Connect** → choose the CoreS3's port → Flash Address `0x0`, the file → **Program**.

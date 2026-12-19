@@ -10,7 +10,7 @@ transmitter or control the radio.
 ## 1. Install
 
 Download from the
-[release page](https://github.com/jl1nie/deepcw-distill/releases/tag/distillcw-v0.2.0).
+[release page](https://github.com/jl1nie/deepcw-distill/releases/tag/distillcw-v0.3.0).
 
 | System | File | Notes |
 |---|---|---|
@@ -100,7 +100,10 @@ QSOs, none of this applies.
 
 The demo's receiver is muted while it sends too, as on the IC-705 with semi break-in: from
 the first element to 0.5 s after the last. A caller who starts inside that half second
-loses his first characters, as he would on the air.
+loses his first characters, as he would on the air: his first letter can then read as
+another (JJ5WB as OJ5WB) and the QSO be logged with the wrong call, by the app or by ear. For
+pileups, set the radio's break-in delay short (about 0.2 s): in the demo that gives 175 QSOs
+an hour with no wrong call, against 149 with 7 at 0.5 s.
 
 ## 5. The screen
 

@@ -748,7 +748,7 @@ dependencies = [
 
 [[package]]
 name = "distillcw"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "cpal",
  "distillcw-core",
@@ -761,14 +761,14 @@ dependencies = [
 
 [[package]]
 name = "distillcw-cli"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "distillcw-core",
 ]
 
 [[package]]
 name = "distillcw-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "distillcw-tiny",
  "hound",
@@ -789,7 +789,7 @@ dependencies = [
 
 [[package]]
 name = "distillcw-web"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "distillcw-core",
  "serde",

@@ -22,7 +22,7 @@ This is a preview (December 2026). The design and measurements are in
 
 ## 2. Download
 
-From the [CoreS3 firmware release](https://github.com/jl1nie/deepcw-distill/releases/tag/cores3-v0.1.0):
+From the [CoreS3 firmware release](https://github.com/jl1nie/deepcw-distill/releases/tag/cores3-v0.2.0):
 
 | File | Write at | Use it for |
 |---|---|---|

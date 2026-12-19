@@ -1,6 +1,8 @@
 # deepcw-distill：記録（整理中）
 
 > 以前の README です。内容は `docs/ja/model.md`・`training.md`・`results.md` へ順に移します。最新の入口は [README.ja.md](../../README.ja.md) です。
+>
+> **2026-12-12 ごろ（DistillCW 0.1.0、モデル st96la_c）までの記録です。** 「最終モデル」は当時のもので、今のモデルはアプリが H0b、CoreS3 が S1b です（作り方と、そこまでに試したことは [training.md](training.md) の 4.2 節と 4.3 節）。
 
 [DeepCW](https://github.com/e04/web-deep-cw-decoder)（CW/モールス符号のConformer-CTCデコーダ、約361万パラメータ）を教師にして、
 小さな生徒モデルへ知識蒸留するためのコードです。生徒は教師と**同じ入出力形式**（`spectrogram [B,1,T,65]` → `log_probs [B,T',42]`）なので、

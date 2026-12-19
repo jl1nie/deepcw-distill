@@ -15,7 +15,7 @@ CoreS3 版のデコーダーは、IC-705 で受信している 1 局を解読し
 
 ## 2. ダウンロード
 
-[CoreS3 のファームウェアのリリース](https://github.com/jl1nie/deepcw-distill/releases/tag/cores3-v0.1.0)から入手します。
+[CoreS3 のファームウェアのリリース](https://github.com/jl1nie/deepcw-distill/releases/tag/cores3-v0.2.0)から入手します。
 
 | ファイル | 書き込むアドレス | 使う場面 |
 |---|---|---|
