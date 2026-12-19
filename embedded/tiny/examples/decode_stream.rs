@@ -69,6 +69,7 @@ fn main() {
     let blob_path = opt("--blob").map(Into::into).unwrap_or(root.join("export/st120la.dcwt"));
     let pitch: f64 = opt("--pitch").map(|s| s.parse().expect("--pitch")).unwrap_or(700.0);
     let float = a.iter().any(|x| x == "--float");
+    let no_fill = a.iter().any(|x| x == "--no-fill");
     let reset: f64 = opt("--reset").map(|s| s.parse().expect("--reset")).unwrap_or(4.0);
     let replay: usize = opt("--replay").map(|s| s.parse().expect("--replay")).unwrap_or(2);
     let onset = (a.iter().any(|x| x == "--onset")).then(|| {
@@ -152,7 +153,10 @@ fn main() {
                                           manual_hz: opt("--manual-hz").map(|s| s.parse().expect("--manual-hz")).unwrap_or(Config::default().manual_hz),
                                           manual_fresh: a.iter().any(|x| x == "--manual-fresh"),
                                           manual_rearm: a.iter().any(|x| x == "--manual-rearm"),
+                                          manual_follow_s: opt("--follow").map(|s| s.parse().expect("--follow")).unwrap_or(0.0),
                                           ..Config::default() });
+    s.mute.on = !no_fill;
+    s.follow_log = Some(Vec::new());
     s.set_pitch(pitch); // a pitch away from 700 Hz widens the band searched, as on the device
     let mut rs = Resampler::new(8000.0);
     let (mut x, mut y) = (Vec::new(), Vec::<f32>::new());
@@ -226,7 +230,11 @@ fn main() {
         rs.process(&x, &mut y);
         while y.len() >= 320 {
             let blk: Vec<f32> = y.drain(..320).collect();
+            let f0 = s.mute.filled;
             s.push(&blk);
+            if std::env::var_os("FILL_TRACE").is_some() && s.mute.filled != f0 {
+                eprintln!("fill {:.1}", ts);
+            }
         }
         // --trace: each lock and release, for analysis (scripts/score_wifi_eval.py ignores them)
         if trace {
@@ -284,4 +292,9 @@ fn main() {
         s.tx_ends,
         s.dials
     );
+    eprintln!("{} moves to the other side of a QSO, {} quick captures", s.follows, s.captures);
+    for (t, f, g, b) in s.follow_log.iter().flatten() {
+        eprintln!("follow {t:7.2} s  {f:5.0} -> {g:5.0} Hz, read again {b:.2} s");
+    }
+    eprintln!("{} steps given the band's noise (receiver muted)", s.mute.filled);
 }

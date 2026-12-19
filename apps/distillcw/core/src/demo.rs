@@ -509,6 +509,46 @@ pub struct World {
     next_arrival: f64,
     last_cycle: Vec<(f64, String)>,
     pos: usize,
+    /// the receiver's IF filter (band noise and stations; not our sidetone)
+    iff: Option<Fir>,
+    hiss_r: Rng,
+}
+
+/// A FIR with its history (the receiver's filter).
+struct Fir {
+    h: Vec<f64>,
+    hist: VecDeque<f64>,
+}
+
+impl Fir {
+    /// A band-pass of `width` Hz around `center`: Blackman-windowed sinc, 201 taps (about 90 Hz
+    /// skirts, as a crystal filter's), unity gain at the centre.
+    fn bandpass(center: f64, width: f64) -> Self {
+        let taps = 201usize;
+        let m = (taps - 1) as f64;
+        let fc = width / 2.0 / FS as f64;
+        let mut h: Vec<f64> = (0..taps)
+            .map(|n| {
+                let k = n as f64 - m / 2.0;
+                let lp = if k == 0.0 { 2.0 * fc } else { (2.0 * PI * fc * k).sin() / (PI * k) };
+                let w = 0.42 - 0.5 * (2.0 * PI * n as f64 / m).cos() + 0.08 * (4.0 * PI * n as f64 / m).cos();
+                lp * w
+            })
+            .collect();
+        let s: f64 = h.iter().sum();
+        for (n, v) in h.iter_mut().enumerate() {
+            *v = *v / s * 2.0 * (2.0 * PI * center / FS as f64 * (n as f64 - m / 2.0)).cos();
+        }
+        Self { hist: std::iter::repeat_n(0.0, taps).collect(), h }
+    }
+
+    fn run(&mut self, x: &mut [f32]) {
+        for v in x.iter_mut() {
+            self.hist.pop_front();
+            self.hist.push_back(*v as f64);
+            *v = self.hist.iter().zip(self.h.iter().rev()).map(|(a, b)| a * b).sum::<f64>() as f32;
+        }
+    }
 }
 
 impl World {
@@ -527,6 +567,8 @@ impl World {
             next_arrival: 0.0,
             last_cycle: vec![],
             pos: 0,
+            iff: None,
+            hiss_r: Rng::new(seed ^ 0x5eed_0f41),
         };
         for _ in 0..backlog {
             let c = w.new_caller(0.0);
@@ -776,7 +818,7 @@ impl World {
         if !rx_during_tx() {
             for tx in self.txs.iter().filter(|x| x.who.is_empty()) {
                 let a = tx.i0.max(self.pos);
-                let b = (tx.i0 + tx.env.len() + (BREAK_IN_S * FS as f64) as usize).min(i1);
+                let b = (tx.i0 + tx.env.len() + (break_in_s() * FS as f64) as usize).min(i1);
                 for m in muted.iter_mut().take(b.saturating_sub(self.pos)).skip(a.saturating_sub(self.pos)) {
                     *m = true;
                 }
@@ -806,10 +848,27 @@ impl World {
                 rx[i - self.pos] += (tx.amp * e * v) as f32;
             }
         }
-        for (v, &m) in rx.iter_mut().zip(&muted) {
-            if m {
-                *v = 0.0;
-            }
+        // the receiver's IF filter: as wide as the callers are spread (single: the 500 Hz
+        // crystal filter, pileup: ±650 Hz); DISTILLCW_IF=HZ another width, "off": none
+        let (fc, span) = (self.pitch.center, self.pitch.span);
+        if self.iff.is_none() {
+            self.iff = match std::env::var("DISTILLCW_IF").ok().as_deref() {
+                Some("off") => Some(Fir { h: vec![1.0], hist: [0.0].into() }),
+                v => Some(Fir::bandpass(fc, v.and_then(|v| v.parse().ok()).unwrap_or((2.0 * span).max(500.0)))),
+            };
+        }
+        if let Some(f) = self.iff.as_mut() {
+            f.run(&mut rx);
+        }
+        // muted: the receiver's own hiss, and our sidetone at our pitch (zero beat with the
+        // station we answer)
+        // the audio stage's own hiss is there always (also out of the IF filter's passband);
+        // muted, nothing else but our sidetone. Its own generator: the band and the callers are
+        // the same whatever the receiver does.
+        let (hiss, tone) = mute_levels();
+        for ((v, &m), &sd) in rx.iter_mut().zip(&muted).zip(&side) {
+            let h = hiss * self.hiss_r.normal() as f32;
+            *v = if m { h + tone * sd } else { *v + h };
         }
         self.pos = i1;
         let keep = t - 60.0;
@@ -964,8 +1023,34 @@ fn env_flag(name: &str) -> bool {
     std::env::var_os(name).is_some_and(|v| v != "0")
 }
 
-/// The receiver stays muted this long (s) after our transmission (semi break-in delay).
-const BREAK_IN_S: f64 = 0.2;
+/// The receiver stays muted this long (s) after our transmission (semi break-in delay; the
+/// user's rig: 500 ms). DISTILLCW_BREAK_IN=S another.
+fn break_in_s() -> f64 {
+    static G: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *G.get_or_init(|| std::env::var("DISTILLCW_BREAK_IN").ok().and_then(|v| v.parse().ok()).unwrap_or(0.5))
+}
+
+/// The muted receiver: (hiss, sidetone amplitude), band noise = 1.
+/// DISTILLCW_MUTE="HISS_DB,SIDETONE_DB": the audio stage's hiss under the band noise (default
+/// -80: the IC-705's floor out of its passband is 75-90 dB down, and its audio is zero while it
+/// sends), the sidetone as a station's SNR in 2500 Hz (default "off": the IC-705's network audio
+/// has none)
+fn mute_levels() -> (f32, f32) {
+    static G: std::sync::OnceLock<(f32, f32)> = std::sync::OnceLock::new();
+    *G.get_or_init(|| {
+        let v = std::env::var("DISTILLCW_MUTE").unwrap_or_default();
+        let mut it = v.split(',');
+        let hiss: f64 = it.next().and_then(|x| x.trim().parse().ok()).unwrap_or(-80.0);
+        let tone = match it.next().map(str::trim) {
+            None | Some("off") => 0.0,
+            x => {
+                let snr: f64 = x.and_then(|x| x.parse().ok()).unwrap_or(10.0);
+                (4.0 * 10f64.powf(snr / 10.0) * 2500.0 / (FS as f64 / 2.0)).sqrt()
+            }
+        };
+        (10f64.powf(hiss / 20.0) as f32, tone as f32)
+    })
+}
 
 fn rx_during_tx() -> bool {
     static G: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -1040,7 +1125,7 @@ fn channel_quiet(ch: &crate::engine::Channel, a: &Assembler, dits: f64) -> bool 
     horizon - a.last_t >= need && ch.quiet_since(a.last_t, need, env_f("DISTILLCW_QUIET_SNR", 8.0), env_f("DISTILLCW_QUIET_FRAC", 0.5))
 }
 
-fn collect_tokens(e: &mut Engine, asm: &mut HashMap<u64, Assembler>, chars: &mut Vec<f64>, quiet_ok: bool) -> Vec<Token> {
+fn collect_tokens(e: &mut Engine, asm: &mut HashMap<u64, Assembler>, chars: &mut Vec<f64>, quiet_ok: bool, deaf: &[(f64, f64)]) -> Vec<Token> {
     let mut out = vec![];
     for ch in e.channels.iter_mut() {
         let ev = ch.dec.events.as_mut().map(std::mem::take).unwrap_or_default();
@@ -1072,7 +1157,7 @@ fn collect_tokens(e: &mut Engine, asm: &mut HashMap<u64, Assembler>, chars: &mut
         };
         for c in ev {
             let t = ch.frame_time(c.frame);
-            if c.ch == " " {
+            if c.ch == " " || deaf.iter().any(|&(a, b)| t >= a && t <= b) {
                 flush(a, &mut out, false);
             } else {
                 a.cur.push((c.ch, t, c.prob));
@@ -1119,6 +1204,9 @@ pub struct Listener {
     /// end a word once its channel has gone quiet (`quiet_end`), not only after WORD_GAP of
     /// decoded audio; None: as DISTILLCW_QUIET says
     pub quiet: Option<bool>,
+    /// our own transmissions (start, end of the receiver's mute): what is decoded then is our
+    /// sidetone, never a caller; its characters are dropped one by one and end the word
+    pub deaf: Vec<(f64, f64)>,
 }
 
 impl Listener {
@@ -1126,7 +1214,7 @@ impl Listener {
     pub fn take(&mut self, e: &mut Engine, my: &str) -> Heard {
         e.record_events = true;
         let mut chars = vec![];
-        let words = collect_tokens(e, &mut self.asm, &mut chars, self.quiet.unwrap_or_else(quiet_end));
+        let words = collect_tokens(e, &mut self.asm, &mut chars, self.quiet.unwrap_or_else(quiet_end), &self.deaf);
         let pending = pending_tokens(e, &self.asm).iter().flat_map(|k| split_runon(k, my)).collect();
         let dits = env_f("DISTILLCW_EARLY_DITS", 3.0);
         let quiet_pending = pending_tokens(e, &self.asm)
@@ -2163,8 +2251,8 @@ impl Demo {
 
     pub fn listen(&mut self, e: &mut Engine) -> Result<(), crate::decoder::Error> {
         // our transmission just ended: fresh decoders for the calls that follow
+        // (the decoders go on as they were: what we do is no business of theirs)
         if self.op.tx_end > self.t - 0.1 && self.op.tx_end <= self.t {
-            e.reset_decoders()?;
             // single mode: keep the station we are working; otherwise let go, so that the
             // first caller to appear after our CQ or TU gets the decoder
             if e.mode == crate::engine::Mode::Single {
@@ -2186,6 +2274,9 @@ impl Demo {
         if std::env::var("DISTILLCW_QUIET_CALLS").map_or(true, |v| v != "0") {
             self.ears.quiet = Some(self.op.state == State::Calls);
         }
+        // what is decoded while we send is our own sidetone, never a caller (we heard ourselves
+        // "W3F?" and logged W3F): the operator drops every character of it
+        self.ears.deaf = self.op.sends.iter().rev().take(4).map(|s| (s.t, s.t1 + break_in_s())).collect();
         let h = self.ears.take(e, &my);
         if let Some(c) = self.copied.as_mut() {
             c.extend(h.words.iter().flat_map(|k| split_runon(k, &my)));

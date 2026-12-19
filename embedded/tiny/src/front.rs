@@ -235,11 +235,15 @@ pub struct Config {
     /// operator put the channel at the first detection that hears one within reach: whoever
     /// answers our transmission (the next chaser of an activation), not the last one held
     pub manual_rearm: bool,
+    /// with `manual`: the channel's station silent this long (s), and another sending within
+    /// `manual_hz` of where the operator put the channel: the channel goes to it (the other side
+    /// of a QSO heard there; the operator need not tap it). 0: off. Never farther than that.
+    pub manual_follow_s: f64,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Self { bw: 50.0, lo: 400.0, hi: 1200.0, thresh_db: 6.0, release: 5.0, afc: 0.3, pitch: None, pitch_hz: 100.0, keep: 4.0, nudge: 50.0, strong_db: 0.0, strong_cq: true, window_only: true, manual: false, manual_hz: 40.0, manual_fresh: false, manual_rearm: false, tx_tail_s: 1.5, hurry_s: 1.5, shed_s: 4.0, reselect_s: 3.0, keep_partner: false, partner_hold_s: 0.0, partner_turnover: false, strongest: false, decide_after_s: 0.0, switch_db: 1.0, accumulate: false, lead: true, rx_at_pitch: false, early_keep_hz: 20.0, lead_relock: false, fixed: false, catchup_s: 3.0 }
+        Self { bw: 50.0, lo: 400.0, hi: 1200.0, thresh_db: 6.0, release: 5.0, afc: 0.3, pitch: None, pitch_hz: 100.0, keep: 4.0, nudge: 50.0, strong_db: 0.0, strong_cq: true, window_only: true, manual: false, manual_hz: 40.0, manual_fresh: false, manual_rearm: false, manual_follow_s: 0.0, tx_tail_s: 1.5, hurry_s: 1.5, shed_s: 4.0, reselect_s: 3.0, keep_partner: false, partner_hold_s: 0.0, partner_turnover: false, strongest: false, decide_after_s: 0.0, switch_db: 1.0, accumulate: false, lead: true, rx_at_pitch: false, early_keep_hz: 20.0, lead_relock: false, fixed: false, catchup_s: 3.0 }
     }
 }
 
@@ -249,6 +253,19 @@ const SETTLE_S: f64 = 0.3;
 const HIST: usize = 3 * FS;
 /// the longest stretch of receive kept for `side_decode`, samples
 const ROUND_MAX: usize = 16 * FS;
+/// `manual_follow_s`: how much past audio a move to the other side of a QSO reads again (s)
+const MANUAL_BACK_S: f64 = 1.5;
+/// `manual_follow_s`: a new station must have keyed in one of the 0.1 s spectra this many back
+const FOLLOW_SEGS: usize = 4;
+/// back on receive: for this long (s) a station nearer to where the operator put the channel takes
+/// over from the one first taken
+const RECAPTURE_S: f64 = 1.5;
+/// `manual_follow_s`: not within this long (s) after our own transmission (we are in a QSO)
+const FOLLOW_AFTER_TX_S: f64 = 60.0;
+/// `manual_follow_s`: a new station from this far over the band's floor in 0.1 s (dB)
+const FOLLOW_ON_DB: f32 = 12.0;
+/// `manual_follow_s`: the channel's station keys while within this of its own level (dB)
+const FOLLOW_HELD_DB: f32 = 12.0;
 
 /// 0.5 s of white noise through a channel at `f`, at the noise level of `y` (the channel's own
 /// audio, at least 1 s; else nothing): what a catch-up feeds the decoder first (see `lock`).
@@ -409,6 +426,8 @@ pub fn is_call(w: &str) -> bool {
 pub struct Single<'a> {
     pub cfg: Config,
     pub dec: Decoder<'a>,
+    /// a receiver muted by our transmission, given the band's noise (mute.rs)
+    pub mute: crate::mute::Mute,
     /// the locked station: frequency (Hz)
     pub f: Option<f64>,
     pub pinned: bool,
@@ -475,6 +494,18 @@ pub struct Single<'a> {
     pub detections: usize,
     /// transmit -> receive changes so far
     pub tx_ends: usize,
+    /// moves of the channel to the other side of a QSO (`manual_follow_s`)
+    pub follows: usize,
+    /// stations taken by the quick look (`manual_follow_s`), not the detector
+    pub captures: usize,
+    /// when the channel's station last keyed (s, `manual_follow_s`)
+    last_on: f64,
+    /// when our own transmission last ended (s)
+    tx_off_at: f64,
+    /// the channel's station's level in 0.1 s (`manual_follow_s`)
+    held_level: f32,
+    /// each move: (time s, from Hz, to Hz, audio read again s); off unless set to `Some`
+    pub follow_log: Option<Vec<(f64, f64, f64, f64)>>,
     /// dial moves so far
     pub dials: usize,
     /// when the dial will have been still long enough to start at the pitch (`dial`), s
@@ -520,6 +551,7 @@ impl<'a> Single<'a> {
             steer,
             seen: 0.0,
             hist: vec![0.0; HIST],
+            mute: crate::mute::Mute::new(),
             n: 0,
             next_det: 0.5,
             prev_peaks: Vec::new(),
@@ -559,6 +591,12 @@ impl<'a> Single<'a> {
             settled: false,
             dial_off: 0.0,
             tx_ends: 0,
+            follows: 0,
+            captures: 0,
+            last_on: 0.0,
+            tx_off_at: 0.0,
+            held_level: 0.0,
+            follow_log: None,
             after_tx: false,
             round: Vec::new(),
             round_peaks: Vec::new(),
@@ -593,7 +631,11 @@ impl<'a> Single<'a> {
     /// Feed audio at 3200 Hz, any block size.
     pub fn push(&mut self, x: &[f32]) {
         for b in x.chunks(320) {
-            self.step(b);
+            // a receiver muted by our transmission is given the band's noise first (mute.rs)
+            match self.mute.process(b) {
+                Some(y) => self.step(&y),
+                None => self.step(b),
+            }
         }
     }
 
@@ -610,6 +652,9 @@ impl<'a> Single<'a> {
         }
         if self.n % SEG == 0 && self.n - self.rx_from >= SEG {
             self.segment();
+            if self.cfg.manual && self.cfg.manual_follow_s > 0.0 {
+                self.follow(x.len());
+            }
         }
         let t = self.t();
         if let (true, None, Some(p)) = (self.cfg.manual, self.f, self.cfg.pitch) {
@@ -709,6 +754,149 @@ impl<'a> Single<'a> {
         }
         self.segs.push_back(p);
         crate::prof::add(crate::prof::Part::Lock, t0);
+    }
+
+    /// `manual_follow_s`, each 0.1 s: the channel's station has not keyed for that long and
+    /// another within `manual_hz` of where the operator put the channel keys now: the channel
+    /// goes to it (the other side of the QSO) and reads again the audio since the last station
+    /// last keyed. Judged on the newest 0.1 s spectra, not the detector's 1.5 s average (on the
+    /// IC-705 pileup of 2026-12-19 that left the move 0.85-2.6 s after the caller began, and
+    /// its first characters unread).
+    fn follow(&mut self, cur: usize) {
+        let (Some(f), Some(a), false) = (self.f, self.anchor, self.tx) else { return };
+        // in our own QSO the other side is ours, and whoever else sends is a tail-ender (CQ
+        // corpus: following them cost calls and wrote their text): listening only
+        let in_qso = self.tx_ends > 0 && self.t() - self.tx_off_at < FOLLOW_AFTER_TX_S;
+        // just back on receive: a station nearer to where the operator put the channel than
+        // the one taken (the first to key) takes over, as the detector's choice would have
+        let settling = self.captured && self.tx_ends > 0 && self.t() - self.tx_off_at < RECAPTURE_S;
+        if self.captured && in_qso && !settling {
+            return;
+        }
+        let m = self.segs.len();
+        if m < FOLLOW_SEGS {
+            return;
+        }
+        let t = self.t();
+        let df = FS as f64 / SEG as f64;
+        let (k0, k1, kb, nk) = self.bins();
+        // the band's floor: the median over the detector's 1.5 s, which keying hardly moves
+        let mut avg = vec![0.0f32; nk];
+        for sg in &self.segs {
+            for (v, &p) in avg.iter_mut().zip(sg) {
+                *v += p / m as f32;
+            }
+        }
+        let mut band: Vec<f32> = avg[k0 - kb..=k1 - kb].to_vec();
+        band.sort_by(f32::total_cmp);
+        let floor = band[band.len() / 2] + 1e-20;
+        // a single 0.1 s of noise passes 6 dB over the floor often (and the weak stations of a
+        // pileup more so): a station keys when within FOLLOW_HELD_DB of its own level, and a new
+        // one counts from FOLLOW_ON_DB over the floor
+        let on = libm::powf(10.0, FOLLOW_ON_DB / 10.0) * floor;
+        let newest = &self.segs[m - 1];
+        let near = |k: f64| (libm::round(k / df) as usize).clamp(k0, k1) - kb;
+        // the channel's station keying in the newest 0.1 s (its bin or a neighbour)
+        let kf = near(f);
+        if !self.captured || settling {
+            // no station yet (back on receive after our transmission): the one keying now
+            // nearest to where the operator put the channel, from the first 0.1 s it shows in
+            // (the detector's 1.5 s average took it 1-2 s late, without the start of its call)
+            let reach = self.cfg.manual_hz;
+            let mut best: Option<(f64, f32)> = None;
+            for k in k0..=k1 {
+                let g = k as f64 * df;
+                if (g - a).abs() > reach || (settling && (g - a).abs() >= (f - a).abs() - 20.0) {
+                    continue;
+                }
+                let j = k - kb;
+                let p = newest[j];
+                if p <= on || p < newest[j - 1] || p <= newest[j + 1] {
+                    continue;
+                }
+                if !self.segs.iter().rev().skip(1).take(FOLLOW_SEGS - 1).any(|sg| sg[j - 1..=j + 1].iter().any(|&q| q > on)) {
+                    continue;
+                }
+                let (l, c, r) = (libm::logf(newest[j - 1] + 1e-20), libm::logf(p), libm::logf(newest[j + 1] + 1e-20));
+                let den = l - 2.0 * c + r;
+                let gk = g + if den != 0.0 { 0.5 * (l - r) / den } else { 0.0 } as f64 * df;
+                if best.is_none_or(|b| (gk - a).abs() < (b.0 - a).abs()) {
+                    best = Some((gk, p));
+                }
+            }
+            // taken at once (waiting 0.4 or 0.8 s for the others who answer, to take the
+            // nearest, cost calls on the CQ corpus: 118 -> 87, 81 of 212)
+            let Some((g, pg)) = best else { return };
+            // read again since we were back on receive (at most MANUAL_BACK_S)
+            let since = if self.tx_ends > 0 { t - self.tx_off_at } else { MANUAL_BACK_S };
+            self.captured = true;
+            self.seen = t;
+            self.last_on = t;
+            self.held_level = pg;
+            self.captures += 1;
+            self.move_to(g, ((since.min(MANUAL_BACK_S)) * FS as f64) as usize, cur);
+            return;
+        }
+        let p = newest[kf - 1..=kf + 1].iter().fold(0.0f32, |a, &b| a.max(b));
+        // its level: the loudest 0.1 s since it was taken, falling 1 dB a second
+        self.held_level = (self.held_level * libm::powf(10.0, -0.01)).max(p);
+        if p > on && p > self.held_level * libm::powf(10.0, -FOLLOW_HELD_DB / 10.0) {
+            self.last_on = t;
+            return;
+        }
+        if t - self.last_on < self.cfg.manual_follow_s {
+            return;
+        }
+        // another keying now: a peak in the newest 0.1 s, also on in one of the 0.3 s before
+        let reach = self.cfg.manual_hz;
+        let mut best: Option<(f64, f32)> = None;
+        for k in k0..=k1 {
+            let g = k as f64 * df;
+            if (g - a).abs() > reach || (g - f).abs() <= 20.0 {
+                continue;
+            }
+            let j = k - kb;
+            let p = newest[j];
+            if p <= on || p < newest[j - 1] || p <= newest[j + 1] {
+                continue;
+            }
+            if !self.segs.iter().rev().skip(1).take(FOLLOW_SEGS - 1).any(|sg| sg[j - 1..=j + 1].iter().any(|&q| q > on)) {
+                continue;
+            }
+            if best.is_none_or(|b| p > b.1) {
+                let (l, c, r) = (libm::logf(newest[j - 1] + 1e-20), libm::logf(p), libm::logf(newest[j + 1] + 1e-20));
+                let den = l - 2.0 * c + r;
+                let off = if den != 0.0 { 0.5 * (l - r) / den } else { 0.0 };
+                best = Some((g + off as f64 * df, p));
+            }
+        }
+        let Some((g, pg)) = best else { return };
+        self.held_level = pg;
+        let back = ((t - self.last_on + 0.2).min(MANUAL_BACK_S) * FS as f64) as usize;
+        self.seen = t;
+        self.last_on = t;
+        self.follows += 1;
+        if let Some(l) = self.follow_log.as_mut() {
+            l.push((t, f, g, back as f64 / FS as f64));
+        }
+        self.move_to(g, back, cur);
+    }
+
+    /// The channel onto `g`, reading again the last `back` samples through it (no fresh start:
+    /// the decoder goes on, so the text reads on as one QSO).
+    fn move_to(&mut self, g: f64, back: usize, cur: usize) {
+        self.f = Some(g);
+        self.steer = Steer::new(g, self.cfg.bw / 2.0);
+        let mut h = self.recent(back.min(HIST));
+        h.truncate(h.len().saturating_sub(cur));
+        let mut y = Vec::with_capacity(h.len());
+        for b in h.chunks(320) {
+            self.steer.process(b, &mut y);
+        }
+        for b in y.chunks(320) {
+            self.dec.push(b);
+        }
+        self.drain();
     }
 
     /// Signals in the band now: (frequency, power).
@@ -861,6 +1049,8 @@ impl<'a> Single<'a> {
                 {
                     self.captured = true;
                     self.seen = t;
+                    self.last_on = t;
+                    self.held_level = 0.0;
                     self.f = Some(g);
                     self.steer.f = g;
                 }
@@ -1206,6 +1396,9 @@ impl<'a> Single<'a> {
         if on {
             self.partner = self.f.filter(|_| self.cfg.partner_hold_s <= 0.0 || self.chars > 0);
             self.tx_at = self.t();
+        }
+        if !on {
+            self.tx_off_at = self.t();
         }
         if !on && self.cfg.manual {
             // the operator's station stays; the decoder goes on (the muted receiver's tail

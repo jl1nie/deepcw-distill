@@ -21,9 +21,10 @@ use crate::decoder::{Error, Model, StreamingDecoder, BINS};
 
 /// `single_switch`: a carrier this far over the channel's floor counts as a station.
 const SWITCH_SNR_DB: f64 = 6.0;
-/// Our own transmission, seen in the receiver's audio (muted, or our sidetone alone): the
-/// band's floor this far under the receive floor ...
-const TX_DROP_DB: f64 = 20.0;
+/// Our own transmission, seen in the receiver's audio: the passband's floor this far under the
+/// receive floor. On the user's IC-705 (2026-12-19) the audio is muted to digital zero while it
+/// sends, while AGC FAST under a strong station pulled the floor down by 32 dB at most.
+const TX_DROP_DB: f64 = 40.0;
 /// ... at every 0.1 s step for this long.
 const TX_MIN_S: f64 = 0.5;
 /// After our transmission, whom to take is decided once the detector's 1.5 s look holds only
@@ -39,8 +40,9 @@ const TX_UNDO_S: f64 = 3.0;
 /// Our own transmissions, from the band's floor (single mode, listening only).
 #[derive(Default)]
 struct Tx {
-    /// band floor (dB) of each receive step in the last 10 s
-    rx_floor: std::collections::VecDeque<(f64, f64)>,
+    /// the bins where the receiver passes the band (its IF filter), and when they were found
+    pass: Vec<usize>,
+    pass_at: usize,
     /// start of the current run of steps far under the receive floor
     low_since: Option<f64>,
     /// sending now
@@ -51,6 +53,14 @@ struct Tx {
     engaged: bool,
     /// the last move at the end of an over: (the station left, when)
     moved: Option<(f64, f64)>,
+    /// the receive spectrum of each receive step (|X|^2, 320-point Hann, 10 Hz bins)
+    rx_spec: std::collections::VecDeque<Vec<f32>>,
+    /// the band's noise for a muted receiver, while it is muted
+    fill: Option<Fill>,
+    /// the last step was muted
+    prev_low: bool,
+    /// the generator of the noise a muted receiver is given (fixed: the same audio, the same text)
+    rng: u64,
 }
 use crate::steer::Steer;
 use crate::FS;
@@ -237,6 +247,63 @@ pub struct Engine {
     tx: Tx,
 }
 
+/// Noise shaped as the band was heard (the receiver's filter included): white noise through a
+/// FIR whose response is the receive spectrum's.
+struct Fill {
+    h: Vec<f64>,
+    hist: std::collections::VecDeque<f64>,
+    /// its standard deviation
+    rms: f64,
+}
+
+impl Fill {
+    /// From the receive steps' spectra: each bin's lower quartile (a station keying in the bin
+    /// moves it little) is the noise's |X|^2 there, at -ln 0.75 of its mean.
+    fn from_receive(spec: &std::collections::VecDeque<Vec<f32>>) -> Option<Self> {
+        if spec.len() < 10 {
+            return None;
+        }
+        let seg = 320;
+        let w2: f64 = hanning(seg).iter().map(|w| w * w).sum();
+        let mut z = vec![Complex::new(0.0f64, 0.0); seg];
+        for k in 0..=seg / 2 {
+            let mut col: Vec<f32> = spec.iter().map(|r| r[k]).collect();
+            col.sort_by(f32::total_cmp);
+            let mean = col[col.len() / 4] as f64 / 0.75f64.ln().abs();
+            // white noise of unit variance through h: |X_k|^2 of mean |H_k|^2 sum(w^2)
+            let a = (mean / w2).sqrt();
+            z[k] = Complex::new(a, 0.0);
+            if k > 0 && k < seg / 2 {
+                z[seg - k] = Complex::new(a, 0.0);
+            }
+        }
+        FftPlanner::<f64>::new().plan_fft_inverse(seg).process(&mut z);
+        // zero phase, centred, Hann-tapered
+        let win = hanning(seg);
+        let h: Vec<f64> = (0..seg).map(|n| z[(n + seg / 2) % seg].re / seg as f64 * win[n]).collect();
+        let rms = h.iter().map(|v| v * v).sum::<f64>().sqrt();
+        Some(Self { hist: std::iter::repeat_n(0.0, h.len()).collect(), h, rms })
+    }
+
+    fn next(&mut self, white: f64) -> f64 {
+        self.hist.pop_front();
+        self.hist.push_back(white);
+        self.hist.iter().zip(self.h.iter().rev()).map(|(a, b)| a * b).sum()
+    }
+}
+
+impl Tx {
+    /// A standard normal deviate (Box-Muller on a fixed LCG).
+    fn gauss(&mut self) -> f64 {
+        let mut u = || {
+            self.rng = self.rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((self.rng >> 11) as f64 + 0.5) / (1u64 << 53) as f64
+        };
+        let (a, b) = (u(), u());
+        (-2.0 * a.ln()).sqrt() * (2.0 * std::f64::consts::PI * b).cos()
+    }
+}
+
 impl Engine {
     pub fn new(model: Arc<Model>, cfg: Config) -> Self {
         let mut planner = FftPlanner::<f32>::new();
@@ -305,6 +372,11 @@ impl Engine {
     }
 
     fn step(&mut self, x: &[f32]) -> Result<(), Error> {
+        // the band's floor, every step (the time is the end of this step)
+        let floor = self.band_floor(x, (self.n + x.len()) as f64 / FS as f64);
+        let low = floor.is_some_and(|f| f.1);
+        let filled = self.fill_muted(x, low);
+        let x: &[f32] = filled.as_deref().unwrap_or(x);
         let l = self.buf.len();
         let i = self.n % l;
         if x.len() <= l - i {
@@ -316,8 +388,11 @@ impl Engine {
         self.n += x.len();
         self.cur = x.len();
         self.waterfall(x.len());
-        if self.cfg.single_switch.is_some() {
-            self.watch_tx(x)?;
+        // what follows from our transmission: only with `single_switch`
+        if let Some((_, low)) = floor
+            && self.cfg.single_switch.is_some()
+        {
+            self.watch_tx(low)?;
         }
         if self.t() >= self.next_det {
             self.next_det = self.t() + 0.5;
@@ -453,28 +528,104 @@ impl Engine {
     /// floor falls far under the receive floor and stays there, also between the elements (a
     /// strong station pulling the AGC down lets it rise in every gap). When it ends, the
     /// decoders start afresh.
-    fn watch_tx(&mut self, x: &[f32]) -> Result<(), Error> {
+    /// A muted receiver (our own transmission: the band's floor far down) is given the band's
+    /// noise back, in the audio, so that everything after (channel filters, the decoders'
+    /// spectrograms and noise estimates, the detector) hears what it hears on receive: the
+    /// same noise, whether the receiver goes silent or keeps a hiss; our sidetone, if any, stays
+    /// on top. Also the start of the step after the last muted one, up to where the band is
+    /// back. None: nothing to add.
+    fn fill_muted(&mut self, x: &[f32], low: bool) -> Option<Vec<f32>> {
+        let was = std::mem::replace(&mut self.tx.prev_low, low);
+        if !low && !was {
+            self.tx.fill = None;
+            return None;
+        }
+        if self.tx.fill.is_none() {
+            self.tx.fill = Fill::from_receive(&self.tx.rx_spec);
+        }
+        let sigma = self.tx.fill.as_ref()?.rms;
+        let mut y = x.to_vec();
+        let n = if low {
+            y.len()
+        } else {
+            // the receiver came back within this step: where 10 ms blocks are no longer far
+            // under the band's noise
+            let blk = (FS / 100) as usize;
+            y.chunks(blk).take_while(|b| (b.iter().map(|v| (*v as f64).powi(2)).sum::<f64>() / b.len() as f64).sqrt() < 0.1 * sigma).count() * blk
+        };
+        let tx = &mut self.tx;
+        let mut f = tx.fill.take()?;
+        for v in y.iter_mut().take(n) {
+            *v += f.next(tx.gauss()) as f32;
+        }
+        tx.fill = Some(f);
+        Some(y)
+    }
+
+    /// The band's floor (dB) of this step's audio, and whether it is far under the receive floor
+    /// (a muted receiver: our own transmission); keeps the receive floor of the last 10 s.
+    fn band_floor(&mut self, x: &[f32], t: f64) -> Option<(f64, bool)> {
         let seg = 320;
         if x.len() < seg {
-            return Ok(());
+            return None;
         }
-        let t = self.t();
         let win = hanning(seg);
         let mut z: Vec<Complex<f64>> = x[x.len() - seg..].iter().zip(&win).map(|(&a, w)| Complex::new(a as f64 * w, 0.0)).collect();
         self.det_fft.process(&mut z);
         let df = FS as f64 / seg as f64;
-        let band: Vec<f64> = (1..seg / 2)
-            .filter(|&k| k as f64 * df >= self.cfg.lo && k as f64 * df <= self.cfg.hi)
-            .map(|k| z[k].norm_sqr())
-            .collect();
-        if band.is_empty() {
-            return Ok(());
-        }
-        let floor = 10.0 * (median(band) + 1e-30).log10();
+        let now: Vec<f32> = (0..=seg / 2).map(|k| z[k].norm_sqr() as f32).collect();
         let tx = &mut self.tx;
-        tx.rx_floor.retain(|&(t0, _)| t0 >= t - 10.0);
-        let rx = (tx.rx_floor.len() >= 10).then(|| median(tx.rx_floor.iter().map(|x| x.1).collect()));
+        // where the receiver passes the band: the bins of lo..hi within 10 dB of the loudest in
+        // the receive spectrum (each bin's lower quartile: noise, not stations). Out of the IF
+        // filter there is only the audio stage's own hiss, which our transmission leaves as it
+        // is; only the passband falls silent. Every 10 receive steps.
+        let range: Vec<usize> = (1..seg / 2).filter(|&k| k as f64 * df >= self.cfg.lo && k as f64 * df <= self.cfg.hi).collect();
+        if range.is_empty() {
+            return None;
+        }
+        if tx.pass.is_empty() || tx.rx_spec.len() % 10 == 0 && tx.pass_at != tx.rx_spec.len() {
+            tx.pass_at = tx.rx_spec.len();
+            tx.pass = if tx.rx_spec.len() < 10 {
+                range.clone()
+            } else {
+                let q = |k: usize| {
+                    let mut col: Vec<f32> = tx.rx_spec.iter().map(|r| r[k]).collect();
+                    col.sort_by(f32::total_cmp);
+                    col[col.len() / 4]
+                };
+                let prof: Vec<f32> = range.iter().map(|&k| q(k)).collect();
+                let top = prof.iter().copied().fold(0.0f32, f32::max);
+                range.iter().zip(&prof).filter(|&(_, &p)| p >= 0.1 * top).map(|(&k, _)| k).collect()
+            };
+        }
+        // the lower fifth of the passband, not the median: our sidetone's key clicks spread over
+        // hundreds of Hz, the bins far from it stay down
+        let pass = &tx.pass;
+        let fifth = |r: &[f32]| {
+            let mut v: Vec<f32> = pass.iter().map(|&k| r[k]).collect();
+            v.sort_by(f32::total_cmp);
+            10.0 * (v[v.len() / 5] as f64 + 1e-30).log10()
+        };
+        let floor = fifth(&now);
+        // the receive floor: the last 10 s heard (100 receive steps), however long we send
+        let rx = (tx.rx_spec.len() >= 10).then(|| median(tx.rx_spec.iter().map(|r| fifth(r)).collect()));
         let low = rx.is_some_and(|r| floor < r - TX_DROP_DB);
+        if !low {
+            // the receive spectrum (the receiver's filter shape), also for the noise a muted
+            // receiver is given
+            tx.rx_spec.push_back(now);
+            while tx.rx_spec.len() > 100 {
+                tx.rx_spec.pop_front();
+                tx.pass_at = usize::MAX;
+            }
+        }
+        let _ = t;
+        Some((floor, low))
+    }
+
+    fn watch_tx(&mut self, low: bool) -> Result<(), Error> {
+        let t = self.t();
+        let tx = &mut self.tx;
         if low {
             let since = *tx.low_since.get_or_insert(t);
             if !tx.on && t - since >= TX_MIN_S {
@@ -494,7 +645,6 @@ impl Engine {
             }
         } else {
             tx.low_since = None;
-            tx.rx_floor.push_back((t, floor));
             if tx.on {
                 tx.on = false;
                 tx.rearm = Some(t);
@@ -619,18 +769,6 @@ impl Engine {
         // catch up on the last 3 s, up to the block being processed (step() feeds that)
         let mut hist = self.recent((3.0 * FS as f64) as usize + self.cur);
         hist.truncate(hist.len().saturating_sub(self.cur));
-        // not back into a muted receiver (our own transmission): the decoder would start on
-        // digital silence, nothing it was trained on, and lose the next station's first
-        // character; it starts where the receiver came back
-        let mut run = 0;
-        let mut from = 0;
-        for (i, v) in hist.iter().enumerate() {
-            run = if v.abs() < 1e-7 { run + 1 } else { 0 };
-            if run >= FS / 10 {
-                from = i + 1;
-            }
-        }
-        hist.drain(..from);
         ch.t0 = t - hist.len() as f64 / FS as f64;
         if self.record_events {
             ch.dec.events = Some(vec![]);

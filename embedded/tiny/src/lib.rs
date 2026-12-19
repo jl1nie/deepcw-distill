@@ -18,6 +18,7 @@ pub mod blob;
 pub mod decoder;
 pub mod front;
 pub mod model;
+pub mod mute;
 mod ops;
 pub mod prof;
 pub mod resample;

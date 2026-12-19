@@ -87,14 +87,20 @@ else on, it keeps the station, and lets go after 5 s of silence. **Click the wat
 pin one frequency instead.
 
 When you transmit, the app sees it in the receiver's audio, with nothing to press: the
-receiver is muted or plays your sidetone alone, so the band's noise floor falls 20 dB or
-more. While you send it keeps the station; if it had just moved on (within 3 s before you
+receiver is muted (over the IC-705's network audio, to silence), so the noise floor in the
+receiver's passband falls 40 dB or more. While it is muted, the app plays the band's noise
+into its decoders in place of the silence, so they go on as if they heard the band and do
+not mistake the return of the band for a signal. While you send it keeps the station; if it had just moved on (within 3 s before you
 began), it goes back to the one whose over had ended, the station you are answering. After
 your transmission it keeps the station if it answers, else takes whoever calls (as after a
 CQ). Once you have sent, it waits 3 s instead of 1.2 s at the end of the station's over for
 your reply. A very strong station pulling the AGC down can look like your transmission for a
 moment; that only delays a move, the copy is the same. In the demo, which works its own
 QSOs, none of this applies.
+
+The demo's receiver is muted while it sends too, as on the IC-705 with semi break-in: from
+the first element to 0.5 s after the last. A caller who starts inside that half second
+loses his first characters, as he would on the air.
 
 ## 5. The screen
 

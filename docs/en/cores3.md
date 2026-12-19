@@ -169,13 +169,18 @@ Below it:
 How to copy a station:
 
 - **Tune the station in as you would by ear**: put it on the radio's CW pitch (zero beat it).
-  The CoreS3 takes the station near the pitch and stays on it; it never jumps to another
-  station by itself, so the text does not switch in the middle of a QSO.
+  The CoreS3 copies stations within 100 Hz of the pitch (of the station you tapped). While
+  you only listen, it follows both sides of the QSO there: when the station has stopped
+  for 0.8 s and another sends within that range, it moves to it. It never goes farther by
+  itself, and once you have transmitted (for a minute after) it stays on your partner.
 - **Tap** anywhere on the screen: move to the next station heard (the next triangle up in
   frequency; after the highest, the lowest). The footer shows `HOLD`.
 - **Press for about 1 second**: go back to the station at the pitch.
-- When you transmit, the CoreS3 starts again at the pitch as your transmission ends, ready
-  for the station who answers.
+- When you transmit, the CoreS3 starts again at the pitch as your transmission ends and
+  takes the first station that calls within 100 Hz of it, no tap needed; if one nearer the
+  pitch starts within 1.5 s, it moves to that one. Each move reads the last second or so
+  again, so the start of the call is kept. When several call, the call of one you do not
+  answer may show for a moment. A station farther off than another caller still needs a tap.
 
 The text comes about 1 to 2 seconds after the sound (`behind` in the footer).
 

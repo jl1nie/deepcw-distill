@@ -508,7 +508,7 @@ fn decode_task(model: &Model, rx: Receiver<Msg>, shared: &Mutex<Shared>) {
         // takes whoever answers within reach (the next chaser). A station heard last 15 s ago
         // (our own transmissions not counted) is let go.
         log::info!("[model] stacked context {:.1} s: idle reset {:?}", model.cfg.stacked_context_s(), model.cfg.idle_reset_s());
-        let s = Single::new(Decoder::new(model, model.cfg.idle_reset_s()), FrontConfig { pitch: Some(PITCH), release: 15.0, keep: 15.0, manual: true, manual_rearm: true, ..FrontConfig::default() });
+        let s = Single::new(Decoder::new(model, model.cfg.idle_reset_s()), FrontConfig { pitch: Some(PITCH), release: 15.0, keep: 15.0, manual: true, manual_rearm: true, manual_hz: 100.0, manual_follow_s: 0.8, ..FrontConfig::default() });
         set_internal_limit(64 * 1024);
         s
     };
@@ -583,6 +583,7 @@ fn decode_task(model: &Model, rx: Receiver<Msg>, shared: &Mutex<Shared>) {
                     log::info!("[side] back on receive: {} left for the next transmission", jobs.len() + reader.is_some() as usize);
                 }
                 s.set_tx(on);
+                log::info!("[tx] {}; {} steps of muted receiver given the band's noise so far", if on { "on" } else { "off" }, s.mute.filled);
             }
             Msg::Dial(shift) => s.dial(shift),
             Msg::Cycle => match s.cycle() {
@@ -1062,6 +1063,12 @@ impl Ui<'_> {
                     (sh.f, sh.worst_ms)
                 };
                 log::info!("[text] {new:?} (lock {f:?}, worst chunk {worst:.0} ms; behind {:.1} s, at most {:.1})", v.behind, v.worst_behind);
+            } else if t_text.elapsed().as_secs() >= 10 {
+                // nothing read: where the channel is and what is heard, to tell why
+                t_text = Instant::now();
+                let sh = self.shared.lock().unwrap();
+                let cands: Vec<i32> = sh.cands.iter().map(|&c| c as i32).collect();
+                log::info!("[text] none (lock {:?}, window {:?}, heard {cands:?})", sh.f.map(|f| f as i32), sh.window);
             }
             // our own transmission over: whoever answers is a new station (Single::set_tx)
             if TXRX {

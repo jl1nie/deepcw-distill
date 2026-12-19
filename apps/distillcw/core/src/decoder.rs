@@ -282,9 +282,6 @@ pub struct StreamingDecoder {
     prev: i64,
     skip: usize,
     pub reset_after_s: Option<f64>,
-    /// frames of a muted receiver (`MUTED`) replaced by noise: how many, and the generator
-    pub muted_frames: u64,
-    rng: u64,
     idle_frames: usize,
     replaying: bool,
     pub text: String,
@@ -313,8 +310,12 @@ pub struct CharEvent {
 }
 
 const RAYLEIGH: f32 = 2.145_966; // sqrt(-2 ln 0.1)
-/// A frame with every bin under this fraction of the noise level is a muted receiver.
-const MUTED: f32 = 0.1;
+
+/// DISTILLCW_NOISE_TRACE=label: each chunk's noise level on stderr (debugging).
+fn noise_trace() -> Option<String> {
+    static G: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    G.get_or_init(|| std::env::var("DISTILLCW_NOISE_TRACE").ok()).clone()
+}
 /// A frame with every bin under this (|X|; full-scale tone ~64) is digital silence.
 const SILENT: f32 = 1e-6;
 
@@ -342,8 +343,6 @@ impl StreamingDecoder {
             prev: -1,
             skip,
             reset_after_s,
-            muted_frames: 0,
-            rng: 0x9e37_79b9_7f4a_7c15,
             idle_frames: 0,
             replaying: false,
             text: String::new(),
@@ -419,26 +418,17 @@ impl StreamingDecoder {
     }
 
     fn step(&mut self) -> Result<String, Error> {
-        let mut raw = std::mem::take(&mut self.raw);
-        // a muted receiver (our own transmission, or digital silence in a file): every bin far
-        // under the noise floor, which never happens on receive. The model never heard such
-        // silence in training (it then loses the next station's first character): it hears
-        // noise at the floor instead, and the noise estimate does not take these frames in.
-        // Digital silence (a muted receiver at the start of a channel's history: a channel
-        // opened just after our transmission catches up through it) never enters the estimate.
-        let sigma = (!self.hist.is_empty()).then(|| self.noise());
-        for r in raw.iter_mut() {
-            let silent = r.iter().all(|&v| v < SILENT);
-            match sigma {
-                None if silent => {}
-                Some(sg) if r.iter().all(|&v| v < MUTED * sg) => {
-                    for v in r.iter_mut() {
-                        *v = sg * self.rayleigh();
-                    }
-                    self.muted_frames += 1;
-                }
-                _ => self.hist.push_back(*r),
+        let raw = std::mem::take(&mut self.raw);
+        // Digital silence at the start of a channel's history (a file that begins silent) never
+        // enters the noise estimate. A receiver muted by our own transmission is the engine's
+        // business (`Engine::step` fills it with the band's noise, in the audio).
+        for r in raw.iter() {
+            if !(self.hist.is_empty() && r.iter().all(|&v| v < SILENT)) {
+                self.hist.push_back(*r);
             }
+        }
+        if let Some(tr) = &noise_trace() {
+            eprintln!("{tr} noise {:.5} frames {}", self.noise(), self.next_frame);
         }
         while self.hist.len() > self.hist_len {
             self.hist.pop_front();
@@ -454,14 +444,6 @@ impl StreamingDecoder {
             }
         }
         Ok(out)
-    }
-
-    /// A Rayleigh deviate of unit scale (the magnitude of complex noise), from a fixed
-    /// generator: the same audio gives the same text.
-    fn rayleigh(&mut self) -> f32 {
-        self.rng = self.rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-        let u = ((self.rng >> 11) as f64 + 0.5) / (1u64 << 53) as f64;
-        (-2.0 * u.ln()).sqrt() as f32
     }
 
     fn run(&mut self, raw: &[[f32; BINS]]) -> Result<String, Error> {

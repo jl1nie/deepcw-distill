@@ -1,7 +1,7 @@
 //! Listen to an IC-705 from the host: log in, take the receive audio for some seconds, read
 //! the frequency, mode and CW pitch, write the audio to a WAV file (8 kHz mono), log out.
 //!
-//!     ICOM_ADDR=a.b.c.d ICOM_USER=... ICOM_PASS=... cargo run -p distillcw-icom --example listen -- SECONDS OUT.wav [--dial HZ] [--cw]
+//!     ICOM_ADDR=a.b.c.d ICOM_USER=... ICOM_PASS=... cargo run -p distillcw-icom --example listen -- SECONDS OUT.wav [--dial HZ] [--cw] [--fil N]
 //!
 //! `--dial HZ` sets the radio's frequency, `--cw` its mode to CW (filter 1), once CI-V answers.
 //!
@@ -31,6 +31,11 @@ fn main() {
     }
     if a.iter().any(|x| x == "--cw") {
         r.client.civ_command(&[0x06, 0x03, 0x01]);
+    }
+    // --fil N: CW with the radio's filter N (1-3; their widths are the radio's settings)
+    if let Some(i) = a.iter().position(|x| x == "--fil") {
+        let n: u8 = a[i + 1].parse().expect("--fil N");
+        r.client.civ_command(&[0x06, 0x03, n]);
     }
     let t0 = Instant::now();
     let mut first: Option<f64> = None;
