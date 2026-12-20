@@ -82,13 +82,13 @@ pub struct Contest {
     pub flutter: f64,
     /// share of the time another JA station runs inside our passband
     pub qrm: f64,
-    /// what we send for our power
+    /// what we send for our power (100 W in cut numbers)
     pub power: String,
 }
 
 impl Default for Contest {
     fn default() -> Self {
-        Self { snr_shift: 6.0, flutter: 0.2, qrm: 0.15, power: "100".into() }
+        Self { snr_shift: 6.0, flutter: 0.2, qrm: 0.15, power: "1TT".into() }
     }
 }
 
@@ -184,6 +184,34 @@ pub fn state_of(r: &mut Rng, call: &str) -> String {
     a[r.below(a.len())].into()
 }
 
+/// Whether `state` is one of the call's area (US: the digit's states; Canada: the prefix's
+/// province). A station may live elsewhere (a tenth do here), so a state that does not fit is
+/// not wrong, only not confirmed by the call.
+pub fn fits_call(call: &str, state: &str) -> bool {
+    let Some(digit) = call.chars().find(|c| c.is_ascii_digit()).and_then(|c| c.to_digit(10)) else { return false };
+    let ve = ["VE", "VA", "VO", "VY"].iter().any(|p| call.starts_with(p));
+    if ve {
+        let s = match (&call[..2], digit) {
+            ("VO", _) => "NL",
+            ("VY", 1) => "YT",
+            ("VY", 2) => "PE",
+            ("VY", 0) => "NU",
+            (_, 1) => "NS",
+            (_, 2) => "QC",
+            (_, 3) => "ON",
+            (_, 4) => "MB",
+            (_, 5) => "SK",
+            (_, 6) => "AB",
+            (_, 7) => "BC",
+            (_, 8) => "NT",
+            (_, 9) => "NB",
+            _ => return false,
+        };
+        return s == state;
+    }
+    is_wve(call) && AREAS[digit as usize].contains(&state)
+}
+
 /// East coast: the polar path from Japan, where auroral flutter is heard.
 pub fn east_coast(call: &str) -> bool {
     let digit = call.chars().find(|c| c.is_ascii_digit()).and_then(|c| c.to_digit(10)).unwrap_or(0);
@@ -196,6 +224,18 @@ pub fn east_coast(call: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn states_fit_calls() {
+        assert!(fits_call("W1AW", "CT"));
+        assert!(!fits_call("W1AW", "TX"));
+        assert!(fits_call("K5ZD", "TX"));
+        assert!(fits_call("N0AX", "MN"));
+        assert!(fits_call("VE3XX", "ON"));
+        assert!(!fits_call("VE3XX", "QC"));
+        assert!(fits_call("VO1AA", "NL"));
+        assert!(!fits_call("JA1ABC", "CA"));
+    }
 
     #[test]
     fn wve_calls() {

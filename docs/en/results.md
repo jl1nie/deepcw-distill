@@ -451,6 +451,29 @@ exchange, where a word of two letters is easy to get wrong.
   for the base human. `DE` before a call is not taken as Delaware. Its 4 busted calls are a
   letter added or one element off, as in the other demos.
 
+### The state checked against the call area (2026-12-21)
+
+We now send our power in cut numbers (`5NN 1TT`). A state is taken only when it is in the
+list of states and provinces and either fits the call's area (`contest::fits_call`: W1 →
+New England, VE3 → ON, …) with the report or after `ST?`, or comes twice (a station living
+outside its area: a tenth of them here). Else `ST?`, three times at most; then the state
+copied most often is logged. A state word is no longer read as a fragment of the call
+(before, `CA CA CA` after `ST?` made the operator send the call again). Hypothesis: the
+wrong states go, for a few more `ST?`. Same runs as above, 2 a minute (busted, wrong state):
+
+| | Before | Checked |
+|---|---|---|
+| Ideal (oracle) | 112.2 | 108.9 |
+| Human T −15 | 92.4 (1, 1) | 94.2 (0, 1) |
+| Human T −12 | 88.8 (1, 0) | 84.9 (0, 0) |
+| Human T −9 | 78.0 (0, 1) | 80.1 (1, 0) |
+| **The app (H0b)** | **82.5** (4, 5) | **97.5** (3, 0) |
+
+- The app's wrong states 5 → 0, with 60 `ST?` in 200 minutes (30 before). It is now 3 above
+  the base human (95% −9 to +16) and 13-17 above T −12 and −9.
+- The fix that counts is the second: a station answering `ST?` with its state alone was sent
+  the call again, a whole over lost.
+
 ## CoreS3: both sides of a QSO, and the caller after our CQ, without a tap (2026-12-19)
 
 The operator decides the CoreS3's station (design A: no switch mid-QSO), but the user found

@@ -1173,7 +1173,7 @@ impl World {
         if t <= nz.qrm_until && t >= nz.qrm_next_tx {
             let text = match nz.qrm_k % 3 {
                 0 => format!("CQ TEST {}", nz.qrm_call),
-                1 => format!("{} 5NN 100", contest::wve_call(&mut nz.r)),
+                1 => format!("{} 5NN 1TT", contest::wve_call(&mut nz.r)),
                 _ => if nz.r.random() < 0.5 { "TU".to_string() } else { format!("TU {}", nz.qrm_call) },
             };
             nz.qrm_k += 1;
@@ -2430,7 +2430,13 @@ impl Operator {
                 let w = k.text.as_str();
                 self.lock_f.is_none_or(|f| (k.f - f).abs() <= 30.0) && w.len() >= 2 && garbled_report(w) && w.chars().any(|c| "5N9".contains(c))
             });
-        let got_full = if self.contest.is_some() { state.is_some() && (report_like || n_state >= 2 || self.st_asks > 0) } else { got_exch };
+        // Confirmed: a state from the dictionary (`contest::STATES`) that fits the call's area
+        // (`contest::fits_call`) with the report or after "ST?", or the same state twice (a
+        // station living outside its call area). Else "ST?", three times at most; then the
+        // state copied most often is logged, if there is one.
+        let fits = state.as_deref().is_some_and(|s| contest::fits_call(&self.sent, s));
+        let confirmed = state.is_some() && (n_state >= 2 || (fits && (report_like || self.st_asks > 0)));
+        let got_full = if self.contest.is_some() { confirmed || (state.is_some() && self.st_asks >= ST_ASKS) } else { got_exch };
         let early = early && corr.is_none();
         // a call-like word near ours came back with the report but could not be read (unsure,
         // or 3 off: "JI4LT 5NN" copied "2I4LT 5NN" after we sent JI4R): send ours again to
@@ -2447,7 +2453,8 @@ impl Operator {
                     && w.chars().any(|c| c.is_ascii_alphabetic())
                     && edit_distance(w, &self.sent) <= 3
                     && k.t_first <= report_end + 0.3;
-                let fragment = w.len() >= 2 && !garbled_report(w) && k.t_end <= report_start + 0.2;
+                // (contest: a state is the exchange, never a fragment of a call)
+                let fragment = w.len() >= 2 && !garbled_report(w) && k.t_end <= report_start + 0.2 && !(self.contest.is_some() && contest::STATES.contains(&w));
                 k.text != self.sent && !EXCH.contains(&w) && w != "DE" && on_station && (call_like || fragment)
             });
         // contest: an exchange with a call near ours before it is read the same way
@@ -2464,7 +2471,7 @@ impl Operator {
         if let (Some(c), Some(sure)) = (corr.as_ref(), self.shortcut) {
             // it sent its call back with the report and we read it for sure: log it, close
             // with "<call> TU <MY>" ("JL1NII 599" -> "JL1NIE 599" -> "JL1NIE TU XX9DX")
-            if !by_unread && got_exch && corr_conf >= sure {
+            if !by_unread && got_exch && corr_conf >= sure && self.contest.is_none() {
                 self.stats.corrections += 1;
                 self.stats.shortcuts += 1;
                 let ok = self.answering.as_deref() == Some(c.as_str());
@@ -2549,10 +2556,10 @@ impl Operator {
             self.state = State::Calls;
             return;
         }
-        // contest: the report came, the state did not: ask for it (twice at most, then the
-        // station is let go and calls again)
-        if self.contest.is_some() && (got_exch || self.st_asks > 0) && state.is_none() {
-            if self.st_asks < 2 {
+        // contest: the report came, the state is not confirmed: ask for it (ST_ASKS times at
+        // most; then, with no state at all, the station is let go and calls again)
+        if self.contest.is_some() && (got_exch || report_like || self.st_asks > 0) && !confirmed {
+            if self.st_asks < ST_ASKS {
                 self.st_asks += 1;
                 self.stats.st_asks += 1;
                 let end = self.send(w, "ST?", t);
@@ -2595,6 +2602,9 @@ impl Operator {
         }
     }
 }
+
+/// Contest: "ST?" sent at most this many times in a QSO.
+const ST_ASKS: usize = 3;
 
 /// The state copied most often, then the surest.
 fn vote<'a>(v: impl Iterator<Item = &'a (String, f32)>) -> Option<String> {

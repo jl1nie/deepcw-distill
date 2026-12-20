@@ -165,7 +165,8 @@ to practise reading a pileup.
   Network shows for them in Japan, and send `5NN` and their state or province. The band has
   noise that rises and falls, static crashes, a fluttery signal now and then, and another JA
   station running near you. Worked with the single decoder; the log shows each state, and a
-  QSO with the wrong state is marked. If the state is not copied the app asks `ST?`.
+  QSO with the wrong state is marked. You send `5NN 1TT` (100 W). A state is taken when it
+  fits the call's area or is heard twice; else the app asks `ST?` (three times at most).
 
 The QSO goes CQ → a caller's call → `CALL 5NN` → its report (`5NN TU`, `R 5NN`, …) →
 `TU` (your call every 3–5 QSOs). If you send a call 1–2 characters off, that station sends
