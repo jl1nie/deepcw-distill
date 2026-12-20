@@ -1173,7 +1173,7 @@ impl World {
         if t <= nz.qrm_until && t >= nz.qrm_next_tx {
             let text = match nz.qrm_k % 3 {
                 0 => format!("CQ TEST {}", nz.qrm_call),
-                1 => format!("{} 5NN 1TT", contest::wve_call(&mut nz.r)),
+                1 => format!("{} 5NN ATT", contest::wve_call(&mut nz.r)),
                 _ => if nz.r.random() < 0.5 { "TU".to_string() } else { format!("TU {}", nz.qrm_call) },
             };
             nz.qrm_k += 1;

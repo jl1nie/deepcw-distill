@@ -88,7 +88,7 @@ pub struct Contest {
 
 impl Default for Contest {
     fn default() -> Self {
-        Self { snr_shift: 6.0, flutter: 0.2, qrm: 0.15, power: "1TT".into() }
+        Self { snr_shift: 6.0, flutter: 0.2, qrm: 0.15, power: "ATT".into() }
     }
 }
 
