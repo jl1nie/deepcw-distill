@@ -15,6 +15,8 @@
   const saved = JSON.parse(localStorage.getItem('distillcw') ?? '{}');
   let source = $state<'device' | 'wav' | 'demo'>(saved.source ?? 'demo');
   let demoRate = $state<number>(saved.demoRate ?? 6);
+  // contest: W/VE callers a minute (at 2 most CQs go unanswered: too few to try the app on)
+  let contestRate = $state<number>(saved.contestRate ?? 4);
   let demoWpm = $state<number>(saved.ourWpm ?? 30);
   let demoFew = $state<boolean>(saved.demoFew ?? false);
   // the contest run (ARRL DX CW from Japan), worked with the single decoder
@@ -49,7 +51,7 @@
     invoke('set_volume', { v: muted ? 0 : volume });
   });
   $effect(() => {
-    localStorage.setItem('distillcw', JSON.stringify({ source, device, wavPath, speed, bw, thresh, maxCh, reset, lo, hi, rxPitch, rxWidth, wfHeight, volume, muted, output, demoRate, ourWpm: demoWpm, demoSeed, demoFew, demoContest, demoMy }));
+    localStorage.setItem('distillcw', JSON.stringify({ source, device, wavPath, speed, bw, thresh, maxCh, reset, lo, hi, rxPitch, rxWidth, wfHeight, volume, muted, output, demoRate, contestRate, ourWpm: demoWpm, demoSeed, demoFew, demoContest, demoMy }));
   });
 
   // ---- live state
@@ -109,7 +111,7 @@
     logged = 0;
     const src =
       source === 'wav' ? { kind: 'wav', path: wavPath, speed }
-      : source === 'demo' ? { kind: 'demo', seed: demoSeed, rate: demoFew || demoContest ? 2 : demoRate, wpm: demoWpm, speed, few: demoFew && !demoContest, contest: demoContest, my: demoMy }
+      : source === 'demo' ? { kind: 'demo', seed: demoSeed, rate: demoContest ? contestRate : demoFew ? 2 : demoRate, wpm: demoWpm, speed, few: demoFew && !demoContest, contest: demoContest, my: demoMy }
       : { kind: 'device', name: device || null };
     try {
       // the demo has its own receiver and band: the radio filter is for live audio and WAV files
@@ -368,6 +370,7 @@
         {/if}
         <h2>Demo pileup</h2>
         <label title="New callers a minute (60 are waiting at the start)">Arrivals <span><input type="number" bind:value={demoRate} min="1" max="30" disabled={running} /> /min</span></label>
+        <label title="Contest: new W/VE callers a minute (up to 3 call at once; each calls for 20-180 s)">Contest arrivals <span><input type="number" bind:value={contestRate} min="1" max="12" disabled={running} /> /min</span></label>
         <label title="The call we send in CQ and TU">My call <input type="text" class="call" bind:value={demoMy} maxlength="12" spellcheck="false" autocapitalize="characters" disabled={running} oninput={() => (demoMy = demoMy.toUpperCase())} /></label>
         <label title="Our sending speed">Our speed <span><input type="number" bind:value={demoWpm} min="12" max="45" disabled={running} /> wpm</span></label>
         <label title="Same seed, same pileup">Seed <input type="number" bind:value={demoSeed} min="0" disabled={running} /></label>

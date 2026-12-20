@@ -161,7 +161,7 @@ to practise reading a pileup.
 - On every demo's band the noise rises and falls, static crashes, and a caller flutters
   now and then (one in ten; in the contest, east-coast stations).
 - **Contest**: you run in the ARRL International DX CW contest from Japan. Only W/VE
-  stations call (2 a minute, up to 3 at once), at the speeds and strengths the Reverse Beacon
+  stations call (4 a minute by default, ⚙ Contest arrivals; up to 3 at once), at the speeds and strengths the Reverse Beacon
   Network shows for them in Japan, and send `5NN` and their state or province. The band has
   noise that rises and falls, static crashes, a fluttery signal now and then, and another JA
   station running near you. Worked with the single decoder; the log shows each state, and a

@@ -178,10 +178,10 @@ fn run_demo(model: &str, my: &str, contest: bool, rate: Option<f64>, minutes: f6
     // few: a quiet frequency worked with the single decoder
     let max = pitch.3.unwrap_or(if few { 3 } else { 10 });
     let mut d = if contest {
-        // a run: two stations waiting at the start, then `rate` a minute (default 1)
+        // a run: two stations waiting at the start, then `rate` a minute (default 4, as the GUI)
         let c = distillcw_core::contest::Contest::from_env();
         eprintln!("contest: {c:?}");
-        Demo::with_contest(seed, my, wpm, rate.unwrap_or(1.0), 2, max, calls, p, Some(c))
+        Demo::with_contest(seed, my, wpm, rate.unwrap_or(4.0), 2, max, calls, p, Some(c))
     } else if few {
         Demo::new(seed, my, wpm, rate.unwrap_or(2.0), 4, max, calls, p)
     } else {
