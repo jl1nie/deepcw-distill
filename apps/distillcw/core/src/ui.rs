@@ -104,6 +104,16 @@ pub fn picker_rule() -> crate::demo::Crowd {
     c
 }
 
+/// Our call in the app's demo unless the operator sets another (⚙ Demo: My call).
+pub const DEFAULT_MY_CALL: &str = "JL1NIE";
+
+/// A call the operator typed, as the demo sends it: upper case, letters, digits and "/" only;
+/// the default when nothing is left.
+pub fn my_call(s: &str) -> String {
+    let c: String = s.trim().to_ascii_uppercase().chars().filter(|c| c.is_ascii_alphanumeric() || *c == '/').collect();
+    if c.is_empty() { DEFAULT_MY_CALL.into() } else { c }
+}
+
 /// The demo as the GUI runs it, and whether it is the few-caller one worked in single mode.
 pub struct DemoRun {
     pub d: Box<Demo>,
@@ -116,11 +126,13 @@ impl DemoRun {
     /// `calls`: real callsigns (empty: made-up ones), `calls_from` says where they came from.
     /// few: a quiet frequency, a few callers at a time, worked with the single decoder; else a
     /// pileup worked by the skimmer.
-    pub fn new(seed: u64, rate: f64, wpm: f64, few: bool, calls: Vec<String>, calls_from: String) -> Self {
+    /// `my`: our call as typed (`my_call`).
+    pub fn new(seed: u64, rate: f64, wpm: f64, few: bool, my: &str, calls: Vec<String>, calls_from: String) -> Self {
+        let my = my_call(my);
         let mut r = if few {
-            DemoRun { d: Box::new(Demo::new(seed, "XX9DX", wpm, rate, 4, 3, calls, Pitch::single())), few, calls_from }
+            DemoRun { d: Box::new(Demo::new(seed, &my, wpm, rate, 4, 3, calls, Pitch::single())), few, calls_from }
         } else {
-            DemoRun { d: Box::new(Demo::new(seed, "XX9DX", wpm, rate, 60, 10, calls, Pitch::pileup())), few, calls_from }
+            DemoRun { d: Box::new(Demo::new(seed, &my, wpm, rate, 60, 10, calls, Pitch::pileup())), few, calls_from }
         };
         r.d.op.picker.crowd = picker_rule();
         r.d.op.picker.theta = if few { Picker::THETA_SINGLE } else { Picker::THETA_PILEUP };

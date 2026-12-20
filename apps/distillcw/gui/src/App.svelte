@@ -18,6 +18,8 @@
   let demoWpm = $state<number>(saved.ourWpm ?? 30);
   let demoFew = $state<boolean>(saved.demoFew ?? false);
   let demoSeed = $state<number>(saved.demoSeed ?? 0);
+  // our call in the demo (distillcw_core::ui::DEFAULT_MY_CALL)
+  let demoMy = $state<string>(saved.demoMy ?? 'JL1NIE');
   let device = $state<string>(saved.device ?? '');
   let wavPath = $state<string>(saved.wavPath ?? '');
   let speed = $state<number>(saved.speed ?? 1);
@@ -27,6 +29,16 @@
   let reset = $state<boolean>(saved.reset ?? true);
   let lo = $state<number>(saved.lo ?? 300);
   let hi = $state<number>(saved.hi ?? 1200);
+  // the radio's IF filter: pitch and -6 dB width set the band and the channel count (0: off)
+  let rxPitch = $state<number>(saved.rxPitch ?? 700);
+  let rxWidth = $state<number>(saved.rxWidth ?? 0);
+  // mirrors distillcw_core::engine::filter_band (keep the two in step; core/tests/filter_band.rs)
+  function filterBand(pitch: number, width: number, chBw: number): [number, number, number] {
+    const half = Math.max(width / 2 - Math.max(0.1 * width, 25), 50);
+    const l = Math.max(pitch - half, 100), h = Math.min(pitch + half, 1550);
+    return [l, h, Math.min(Math.max(Math.floor((h - l) / chBw) + 1, 1), 12)];
+  }
+  const band = $derived(rxWidth > 0 ? filterBand(rxPitch, rxWidth, bw) : [lo, hi, maxCh]);
   let wfHeight = $state<number>(saved.wfHeight ?? 240);
   let volume = $state<number>(saved.volume ?? 0.5);
   let muted = $state<boolean>(saved.muted ?? false);
@@ -35,7 +47,7 @@
     invoke('set_volume', { v: muted ? 0 : volume });
   });
   $effect(() => {
-    localStorage.setItem('distillcw', JSON.stringify({ source, device, wavPath, speed, bw, thresh, maxCh, reset, lo, hi, wfHeight, volume, muted, output, demoRate, ourWpm: demoWpm, demoSeed, demoFew }));
+    localStorage.setItem('distillcw', JSON.stringify({ source, device, wavPath, speed, bw, thresh, maxCh, reset, lo, hi, rxPitch, rxWidth, wfHeight, volume, muted, output, demoRate, ourWpm: demoWpm, demoSeed, demoFew, demoMy }));
   });
 
   // ---- live state
@@ -95,10 +107,11 @@
     logged = 0;
     const src =
       source === 'wav' ? { kind: 'wav', path: wavPath, speed }
-      : source === 'demo' ? { kind: 'demo', seed: demoSeed, rate: demoFew ? 2 : demoRate, wpm: demoWpm, speed, few: demoFew }
+      : source === 'demo' ? { kind: 'demo', seed: demoSeed, rate: demoFew ? 2 : demoRate, wpm: demoWpm, speed, few: demoFew, my: demoMy }
       : { kind: 'device', name: device || null };
     try {
-      await invoke('start', { source: src, settings: { bw, lo, hi, thresh_db: thresh, max_channels: maxCh, reset, output: output || null } });
+      // the demo has its own receiver and band: the radio filter is for live audio and WAV files
+      await invoke('start', { source: src, settings: { bw, lo: band[0], hi: band[1], thresh_db: thresh, max_channels: source === 'demo' ? maxCh : band[2], reset, output: output || null } });
       running = true;
       mode = 'skimmer';
     } catch (e) {
@@ -333,11 +346,25 @@
             {#each outputs as d (d)}<option value={d}>{d}</option>{/each}
           </select></label>
         <h2>Skimmer</h2>
-        <label>Band <span><input type="number" bind:value={lo} min="100" max="3000" step="50" disabled={running} />–<input type="number" bind:value={hi} min="200" max="1600" step="50" disabled={running} /> Hz</span></label>
+        <label title="The radio's CW filter (-6 dB width) and its pitch: the skimmer and Single look only inside it, with channels for its width">Radio filter
+          <span><select bind:value={rxWidth} disabled={running}>
+            <option value={0}>Off</option><option value={1000}>1000 Hz</option><option value={600}>600 Hz</option><option value={500}>500 Hz</option>
+            <option value={400}>400 Hz</option><option value={300}>300 Hz</option><option value={250}>250 Hz</option><option value={200}>200 Hz</option>
+          </select>{#if rxWidth > 0} at <input type="number" bind:value={rxPitch} min="300" max="1500" step="10" disabled={running} /> Hz{/if}</span></label>
+        {#if rxWidth > 0}
+          <div class="row">Band <span class="muted">{band[0].toFixed(0)}–{band[1].toFixed(0)} Hz</span></div>
+        {:else}
+          <label>Band <span><input type="number" bind:value={lo} min="100" max="3000" step="50" disabled={running} />–<input type="number" bind:value={hi} min="200" max="1600" step="50" disabled={running} /> Hz</span></label>
+        {/if}
         <label>Detection threshold <span><input type="number" bind:value={thresh} min="3" max="20" disabled={running} /> dB</span></label>
-        <label>Channels at most <input type="number" bind:value={maxCh} min="1" max="32" disabled={running} /></label>
+        {#if rxWidth > 0}
+          <div class="row">Channels at most <span class="muted">{band[2]}</span></div>
+        {:else}
+          <label>Channels at most <input type="number" bind:value={maxCh} min="1" max="32" disabled={running} /></label>
+        {/if}
         <h2>Demo pileup</h2>
         <label title="New callers a minute (60 are waiting at the start)">Arrivals <span><input type="number" bind:value={demoRate} min="1" max="30" disabled={running} /> /min</span></label>
+        <label title="The call we send in CQ and TU">My call <input type="text" class="call" bind:value={demoMy} maxlength="12" spellcheck="false" autocapitalize="characters" disabled={running} oninput={() => (demoMy = demoMy.toUpperCase())} /></label>
         <label title="Our sending speed">Our speed <span><input type="number" bind:value={demoWpm} min="12" max="45" disabled={running} /> wpm</span></label>
         <label title="Same seed, same pileup">Seed <input type="number" bind:value={demoSeed} min="0" disabled={running} /></label>
         <p class="muted small">Changes apply at the next Start.</p>
@@ -352,7 +379,7 @@
 
 <main>
   <div class="right">
-    <WaterfallPanel bind:this={wf} lo={demo ? demo.band[0] : lo} hi={demo ? demo.band[1] : hi} {bw} truth={demo?.on_air ?? []} txing={!!demo?.sending} markers={channels} {focus} {running} bind:height={wfHeight}
+    <WaterfallPanel bind:this={wf} lo={demo ? demo.band[0] : band[0]} hi={demo ? demo.band[1] : band[1]} {bw} truth={demo?.on_air ?? []} txing={!!demo?.sending} markers={channels} {focus} {running} bind:height={wfHeight}
       onpick={single} onfocus={(id) => (focus = id)} />
     <div class="lower" class:demo={!!demo}>
       {#if demo}
@@ -394,8 +421,9 @@
     box-shadow: 0 8px 24px rgba(0, 0, 0, 0.25); display: flex; flex-direction: column; gap: 8px;
   }
   .popover h2 { margin-top: 4px; }
-  .popover label { display: flex; justify-content: space-between; align-items: center; gap: 8px; font-size: 13px; }
+  .popover label, .popover .row { display: flex; justify-content: space-between; align-items: center; gap: 8px; font-size: 13px; }
   .popover input[type='number'] { width: 64px; padding: 2px 6px; }
+  .popover input.call { width: 96px; padding: 2px 6px; text-transform: uppercase; font-family: var(--mono, monospace); }
   .popover .dev { max-width: 170px; }
   .small { font-size: 12px; margin: 0; }
   .error { display: flex; justify-content: space-between; align-items: center; background: var(--err-bg); border-bottom: 1px solid var(--err-line); padding: 6px 12px; }

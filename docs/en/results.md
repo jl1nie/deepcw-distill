@@ -330,6 +330,40 @@ and the human model lose a word that overlaps the mute too. Same seeds and setti
   86.3 ± 2.6 in Single (2 busted), against 0.3.0's 176.2 and 122.6: on a muted receiver
   0.3.0 works 33% and 42% more.
 
+## The detector behind a narrow radio filter (2026-12-20)
+
+The detector takes the median of the Band's 10 Hz bins for the noise floor. Behind a 500 Hz
+CW filter most of the default Band (300-1500 Hz) holds only the audio stage's hiss, so the
+floor sits under the passband's noise and the noise itself opens channels. Measured filter
+skirts (Sherwood, −6 / −60 dB): IC-7300 515 / 666 Hz, IC-7610 517 / 658, FTdx5000D 530 / 715,
+FT-1000D 420 / 810; 455 kHz crystal filters 500 / 1500-2000 (YK-88C, YF-122C, makers' figures).
+DSP filters are 60 dB down 70-95 Hz past the −6 dB point; crystal skirts are slower but take
+signal and noise down alike. So the detector looks inside the −6 dB points only:
+`engine::filter_band` (app: ⚙ Radio filter; `distillcw-cli --filter PITCH WIDTH`) puts the
+Band a tenth of the width (at least 25 Hz) inside each edge and Channels at most at the band's
+width over the channel filter's, plus one (at most 12): 500 Hz at 700 Hz gives 500-900 Hz and
+9 channels. Both modes use the same detector, so the setting serves the skimmer and Single.
+
+Synthetic 60 s files (band noise through the filter's response, the audio stage's hiss 60 dB
+down; stations at 0 dB keying `CQ TEST JA1ABC`), H0b, `distillcw-cli`, skimmer:
+
+| 500 Hz at 700 Hz | Noise only: false words, default Band → Radio filter | Stations at 530, 700, 880 Hz: lines besides the three stations' copies |
+|---|---|---|
+| DSP (IC-7300's skirt) | 3 → 0 | 9 → 0 |
+| Crystal, 6/60 shape 1.9 | 1 → 0 | 11 → 0 |
+| Crystal, 3 | 3 → 0 | 10 → 0 |
+| Crystal, 4 | 5 → 0 | 10 → 0 |
+
+- With the Radio filter each station is read whole on one channel at its pitch. With the
+  default Band behind the DSP filter the 880 Hz station was read only in part (`CQ TEST
+  JA1ABC JA1A5`, on a channel at 831 Hz); the other lines are noise and doubled channels.
+- With a 250 Hz filter (stations at 700 and 790 Hz) the default Band gave 8 (DSP) and 15
+  (crystal 3) such lines, the Radio filter (600-800 Hz, 5 channels) none.
+- Single, listening (`--single-auto`): no false words with either Band; with the Radio filter
+  it locks when the first station keys (4.0 s) instead of on a noise peak at 1.0 s.
+- Model steps follow the channels open: the CLI's time for a file fell 4-180 times (on this
+  Mac ONNX Runtime runs the model through CoreML, so the times are for comparison only).
+
 ## CoreS3: both sides of a QSO, and the caller after our CQ, without a tap (2026-12-19)
 
 The operator decides the CoreS3's station (design A: no switch mid-QSO), but the user found

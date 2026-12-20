@@ -47,11 +47,20 @@ fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let (mut span, mut on_frac, mut callers): (Option<f64>, Option<f64>, Option<usize>) = (None, None, None);
     // detector / channel settings (default: the engine's)
     let mut tune = Config::default();
+    // the radio's IF filter (pitch, -6 dB width): sets the band and channel count after all flags
+    let mut filter: Option<(f64, f64)> = None;
+    let mut single_auto = false;
+    // the demo's call; the app's default is JL1NIE (ui::DEFAULT_MY_CALL), the CLI keeps XX9DX so
+    // that the figures in the documents come back
+    let mut my = String::from("XX9DX");
     while let Some(a) = args.next() {
         match a.as_str() {
             "--model" => model = args.next(),
             "--single" => single = Some(args.next().ok_or("--single needs a frequency")?.parse::<f64>()?),
             "--no-reset" => reset = None,
+            // as the app's Single button on live audio: lock onto whoever sends, follow over by over
+            "--single-auto" => single_auto = true,
+            "--my" => my = distillcw_core::ui::my_call(&args.next().ok_or("--my needs a call")?),
             "--oracle" => oracle = true,
             "--few" => snp = true,
             "--calls" => calls_path = args.next(),
@@ -74,16 +83,29 @@ fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             "--max-ch" => tune.max_channels = args.next().ok_or("--max-ch needs a number")?.parse()?,
             "--bw" => tune.bw = args.next().ok_or("--bw needs Hz")?.parse()?,
             "--close-after" => tune.close_after = args.next().ok_or("--close-after needs seconds")?.parse()?,
+            "--filter" => {
+                let p: f64 = args.next().ok_or("--filter needs PITCH WIDTH")?.parse()?;
+                let w: f64 = args.next().ok_or("--filter needs PITCH WIDTH")?.parse()?;
+                filter = Some((p, w));
+            }
+            "--band" => {
+                tune.lo = args.next().ok_or("--band needs LO HI")?.parse()?;
+                tune.hi = args.next().ok_or("--band needs LO HI")?.parse()?;
+            }
             "--seed" => seed = args.next().ok_or("--seed needs a number")?.parse()?,
             "--rounds" => rounds = args.next().ok_or("--rounds needs tx, gap or gap:SECONDS")?.parse()?,
             "--wpm" => wpm = args.next().ok_or("--wpm needs a speed")?.parse::<f64>()?,
             "--demo" => demo = Some(args.next().ok_or("--demo needs minutes")?.parse::<f64>()?),
             "-h" | "--help" => {
-                println!("usage: distillcw-cli FILE.wav [--model M_stream.onnx] [--single HZ] [--no-reset]\n       distillcw-cli --demo MINUTES [--few] [--oracle] [--wpm N] [--calls ALLCALL7.TXT] [--rounds tx|gap[:S]] [--seed N]\n       [--score] [--pitch real|legacy] [--span HZ] [--on-frac F] [--callers N]\n       [--crowd HZ] [--crowd-conf C] [--crowd-once] [--prefer-clear] [--reliable-first] [--no-twice] [--conf-first] [--no-late] [--shortcut CONF]\n       [--thresh DB] [--max-ch N] [--bw HZ] [--close-after S]   (--score: the copy against the truth)\n       (a simulated pileup worked from the skimmer's copy; --few: a few callers, worked in single mode;\n        --rounds: where the picker starts a round of calls: our transmission's end (tx, default) or\n        the first character after S seconds with none on the band (gap, 1.6 s), as a receive-only decoder)");
+                println!("usage: distillcw-cli FILE.wav [--model M_stream.onnx] [--single HZ | --single-auto] [--no-reset]\n       distillcw-cli --demo MINUTES [--my CALL] [--few] [--oracle] [--wpm N] [--calls ALLCALL7.TXT] [--rounds tx|gap[:S]] [--seed N]\n       [--score] [--pitch real|legacy] [--span HZ] [--on-frac F] [--callers N]\n       [--crowd HZ] [--crowd-conf C] [--crowd-once] [--prefer-clear] [--reliable-first] [--no-twice] [--conf-first] [--no-late] [--shortcut CONF]\n       [--thresh DB] [--max-ch N] [--bw HZ] [--close-after S] [--band LO HI] [--filter PITCH WIDTH]   (--score: the copy against the truth)\n       (a simulated pileup worked from the skimmer's copy; --few: a few callers, worked in single mode;\n        --rounds: where the picker starts a round of calls: our transmission's end (tx, default) or\n        the first character after S seconds with none on the band (gap, 1.6 s), as a receive-only decoder)");
                 return Ok(());
             }
             _ => wav = Some(a),
         }
+    }
+    if let Some((p, w)) = filter {
+        (tune.lo, tune.hi, tune.max_channels) = distillcw_core::engine::filter_band(p, w, tune.bw);
+        eprintln!("filter {w:.0} Hz at {p:.0} Hz: band {:.0}-{:.0} Hz, {} channels at most", tune.lo, tune.hi, tune.max_channels);
     }
     let model = model.unwrap_or_else(|| {
         let exe = std::env::current_exe().unwrap_or_default();
@@ -101,14 +123,17 @@ fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             None => vec![],
         };
         eprintln!("callsigns: {}", path.as_ref().map(|p| format!("{} from {}", calls.len(), p.display())).unwrap_or("made up".into()));
-        return run_demo(&model, minutes, reset, oracle, wpm, calls, snp, rounds, seed, score, tune, (legacy_pitch, span, on_frac, callers), crowd, shortcut, theta);
+        return run_demo(&model, &my, minutes, reset, oracle, wpm, calls, snp, rounds, seed, score, tune, (legacy_pitch, span, on_frac, callers), crowd, shortcut, theta);
     }
     let wav = wav.ok_or("no input file (distillcw-cli --help)")?;
     let mut src = WavReader::open(&wav)?;
     let mut rs = Resampler::new(src.sample_rate as f64);
-    let mut e = Engine::new(Model::load(&model)?, Config { reset_after: reset, ..Config::default() });
+    let mut e = Engine::new(Model::load(&model)?, Config { reset_after: reset, ..tune });
     if let Some(f) = single {
         e.set_single(f)?;
+    } else if single_auto {
+        e.cfg.single_switch = Some(1.2);
+        e.set_single_auto();
     }
     let t0 = std::time::Instant::now();
     loop {
@@ -135,7 +160,7 @@ fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     Ok(())
 }
 
-fn run_demo(model: &str, minutes: f64, reset: Option<f64>, oracle: bool, wpm: f64, calls: Vec<String>, few: bool, rounds: distillcw_core::demo::Rounds, seed: u64, score: bool, tune: Config, pitch: (bool, Option<f64>, Option<f64>, Option<usize>), crowd: distillcw_core::demo::Crowd, shortcut: Option<f32>, theta: Option<f32>) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+fn run_demo(model: &str, my: &str, minutes: f64, reset: Option<f64>, oracle: bool, wpm: f64, calls: Vec<String>, few: bool, rounds: distillcw_core::demo::Rounds, seed: u64, score: bool, tune: Config, pitch: (bool, Option<f64>, Option<f64>, Option<usize>), crowd: distillcw_core::demo::Crowd, shortcut: Option<f32>, theta: Option<f32>) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     use distillcw_core::demo::Demo;
     use distillcw_core::demo::Pitch;
     let mut p = if pitch.0 { Pitch::legacy() } else if few { Pitch::single() } else { Pitch::pileup() };
@@ -146,7 +171,7 @@ fn run_demo(model: &str, minutes: f64, reset: Option<f64>, oracle: bool, wpm: f6
     let mut e = Engine::new(Model::load(model)?, Config { reset_after: reset, lo, hi, ..tune });
     // few: a quiet frequency worked with the single decoder
     let max = pitch.3.unwrap_or(if few { 3 } else { 10 });
-    let mut d = if few { Demo::new(seed, "XX9DX", wpm, 2.0, 4, max, calls, p) } else { Demo::new(seed, "XX9DX", wpm, 6.0, 60, max, calls, p) };
+    let mut d = if few { Demo::new(seed, my, wpm, 2.0, 4, max, calls, p) } else { Demo::new(seed, my, wpm, 6.0, 60, max, calls, p) };
     d.set_rounds(rounds);
     d.op.picker.crowd = crowd;
     d.op.shortcut = shortcut;
@@ -201,7 +226,7 @@ fn run_demo(model: &str, minutes: f64, reset: Option<f64>, oracle: bool, wpm: f6
     }
     if let Some(c) = &d.copied {
         let sends: Vec<(f64, f64)> = d.op.sends.iter().map(|s| (s.t, s.t1)).collect();
-        score::report(c, &truth, "XX9DX", &sends);
+        score::report(c, &truth, my, &sends);
     }
     if std::env::var_os("DISTILLCW_TIME").is_some() {
         for (k, (n, secs)) in &d.op.time_by {

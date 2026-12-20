@@ -32,7 +32,7 @@ enum Source {
     Wav { path: String, speed: f64 },
     Device { name: Option<String> },
     /// few: a few callers worked with the single decoder, else a pileup worked by the skimmer
-    Demo { seed: u64, rate: f64, wpm: f64, speed: f64, #[serde(default)] few: bool },
+    Demo { seed: u64, rate: f64, wpm: f64, speed: f64, #[serde(default)] few: bool, #[serde(default)] my: String },
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -199,7 +199,7 @@ impl Input {
                 Input::Wav { r: WavReader::open(path).map_err(|e| format!("{path}: {e}"))?, speed: *speed }
             }
             Source::Device { name } => Input::Device { name: name.clone() },
-            Source::Demo { seed, rate, wpm, speed, few } => {
+            Source::Demo { seed, rate, wpm, speed, few, my } => {
                 // real callsigns from JTDX's ALLCALL7.TXT when it is installed
                 let path = find_allcall7();
                 let calls = path.as_ref().and_then(|p| load_callsigns(p).ok()).unwrap_or_default();
@@ -207,7 +207,7 @@ impl Input {
                     Some(p) if !calls.is_empty() => format!("{} calls from {}", calls.len(), p.display()),
                     _ => "made-up calls (ALLCALL7.TXT not found)".into(),
                 };
-                Input::Demo { d: DemoRun::new(*seed, *rate, *wpm, *few, calls, calls_from), speed: *speed }
+                Input::Demo { d: DemoRun::new(*seed, *rate, *wpm, *few, my, calls, calls_from), speed: *speed }
             }
         })
     }

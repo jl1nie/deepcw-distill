@@ -150,7 +150,7 @@ The picker only advises. Whom you work is up to you.
 ## 6. The demo
 
 The demo is a simulated DX pileup that the app works by itself, from nothing but what the
-decoder copies. Your call is XX9DX. Use it to see how the skimmer and the picker behave, or
+decoder copies. Your call is JL1NIE unless you set another in ⚙ (My call). Use it to see how the skimmer and the picker behave, or
 to practise reading a pileup.
 
 - **Pileup**: 60 stations are waiting at the start, 6 more arrive each minute, and up to 10
@@ -161,7 +161,7 @@ to practise reading a pileup.
 
 The QSO goes CQ → a caller's call → `CALL 5NN` → its report (`5NN TU`, `R 5NN`, …) →
 `TU` (your call every 3–5 QSOs). If you send a call 1–2 characters off, that station sends
-its call back until you get it right, then answers `TU` alone; you close with `TU XX9DX`.
+its call back until you get it right, then answers `TU` alone; you close with `TU` and your call.
 
 The Operator panel shows what you sent, the QSOs an hour so far, the log and who is really
 on the air. In the Pick panel each copy is marked right (✓) or wrong (✗, with the true
@@ -181,10 +181,11 @@ Changes apply at the next Start.
 | Channel filter | 50 Hz | Width of each channel's filter. 25 Hz rejects close neighbours better; 100 Hz tolerates drift |
 | Reset after silence | on | A channel's decoder starts afresh after 4 s with no character, for models that can otherwise stop decoding after a long stretch of noise. The built-in model does not need it, so the app skips the reset whatever this says; it matters only with another model. Leave it on |
 | Audio output | system default | Where WAV and demo audio is played |
-| Band | 300–1200 Hz | The pitch range the skimmer searches (up to 1550 Hz) |
+| Radio filter | Off | Your radio's CW filter (its −6 dB width) and the pitch it is centred on. The skimmer and Single then look for signals only inside it: the Band is set a tenth of the width (at least 25 Hz) inside each edge, and Channels at most to as many channel filters as fit in that band (at most 12). For live audio and WAV files; the demo has its own receiver |
+| Band | 300–1200 Hz | The pitch range the skimmer searches (up to 1550 Hz); set by Radio filter when that is on |
 | Detection threshold | 6 dB | How far over the noise a signal must be to get a channel |
-| Channels at most | 12 | The most channels open at once |
-| Demo: arrivals, our speed, seed | 6/min, 30 wpm, 0 | See section 6 |
+| Channels at most | 12 | The most channels open at once; set by Radio filter when that is on |
+| Demo: arrivals, my call, our speed, seed | 6/min, JL1NIE, 30 wpm, 0 | See section 6 |
 
 ## 8. Troubleshooting
 
@@ -195,7 +196,8 @@ Changes apply at the next Start.
 | Text appears late | Normal: the decoder looks up to about 1 s ahead, and a word is shown when it ends |
 | Characters missing at the start of a station | The channel opens when the signal is detected and catches up on the last 3 s; very short transmissions may still lose a character |
 | A neighbour's characters mixed in | Use the 25 Hz channel filter, or Single mode with the waterfall pinned |
-| High CPU use | Lower Channels at most; each channel needs about 1.6 ms of CPU per second of audio |
+| Short words or letters out of nothing, with a narrow radio filter (500 Hz or less) | Set Radio filter to your filter. With a Band wider than the filter, the detector takes the silence outside the filter for the noise floor and opens channels on the noise inside it |
+| High CPU use | Set Radio filter, or lower Channels at most; each channel needs about 1.6 ms of CPU per second of audio |
 
 ## 9. Limits
 

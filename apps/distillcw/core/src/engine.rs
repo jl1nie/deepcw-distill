@@ -219,6 +219,30 @@ impl Default for Config {
     }
 }
 
+/// The detector's band and channel count for a receiver whose IF filter passes `width` Hz
+/// (−6 dB) around `pitch`, with channel filters `bw` Hz wide: (lo, hi, max_channels).
+///
+/// The detector takes the median of the band's 10 Hz bins as the noise floor. Bins outside
+/// the IF filter hold only the audio stage's hiss, so a band reaching past the filter puts
+/// that floor under the passband's noise and opens channels on noise (a 500 Hz filter with
+/// the default 300-1500 Hz band read 5 false words a minute). Outside the −6 dB points there
+/// is nothing to find: DSP filters are 60 dB down 70-95 Hz further on (Sherwood: IC-7300
+/// 515/666 Hz, IC-7610 517/658, FTdx5000D 530/715 at −6/−60 dB), and the slower skirts of
+/// crystal filters (6/60 shape factor 1.9-4) attenuate signal and noise alike. Their
+/// passband's corners are rounded, so the band also keeps clear of the last tenth of the
+/// width on each side (at least 25 Hz), and is never under 100 Hz wide.
+/// Channels: stations closer than a channel filter's width share a channel, so the band holds
+/// at most its width over `bw`, plus one; never more than the default 12.
+pub fn filter_band(pitch: f64, width: f64, bw: f64) -> (f64, f64, usize) {
+    let half = (width / 2.0 - (0.1 * width).max(25.0)).max(50.0);
+    let (lo, hi) = ((pitch - half).max(100.0), (pitch + half).min(MAX_PITCH));
+    let n = ((hi - lo) / bw).floor() as usize + 1;
+    (lo, hi, n.clamp(1, 12))
+}
+
+/// The highest pitch a channel can decode (the model works at 3200 Hz).
+pub const MAX_PITCH: f64 = 1550.0;
+
 pub struct Engine {
     model: Arc<Model>,
     pub cfg: Config,
