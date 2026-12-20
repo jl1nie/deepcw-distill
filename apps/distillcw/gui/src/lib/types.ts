@@ -17,14 +17,16 @@ export interface Snapshot {
 export const SPEC_BINS = 65;
 
 export interface Sent { t: number; t1: number; text: string }
-export interface Qso { t: number; call: string; ok: boolean; f: number }
+export interface Qso { t: number; call: string; ok: boolean; f: number; exch: string; exch_ok: boolean }
 export interface OnAir { call: string; f: number; snr: number; wpm: number; text: string }
 export interface DemoDto {
   kind: 'pileup' | 'single';
+  /** a contest run (worked as 'single'): the log carries each station's state */
+  contest: boolean;
   my: string;
   wpm: number;
   state: 'idle' | 'calls' | 'exchange';
-  stats: { qsos: number; busts: number; corrections: number; agn: number; partials: number; cq: number };
+  stats: { qsos: number; busts: number; corrections: number; agn: number; partials: number; cq: number; exch_wrong: number; st_asks: number; exch_lost: number };
   sending: Sent | null;
   sends: Sent[];
   log: Qso[];

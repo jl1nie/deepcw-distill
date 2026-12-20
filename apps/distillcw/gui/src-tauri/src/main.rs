@@ -32,7 +32,7 @@ enum Source {
     Wav { path: String, speed: f64 },
     Device { name: Option<String> },
     /// few: a few callers worked with the single decoder, else a pileup worked by the skimmer
-    Demo { seed: u64, rate: f64, wpm: f64, speed: f64, #[serde(default)] few: bool, #[serde(default)] my: String },
+    Demo { seed: u64, rate: f64, wpm: f64, speed: f64, #[serde(default)] few: bool, #[serde(default)] contest: bool, #[serde(default)] my: String },
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -82,9 +82,10 @@ fn model(_app: &AppHandle, state: &AppState) -> Result<Arc<Model>, String> {
 
 #[tauri::command]
 fn autostart_wav() -> Option<String> {
-    // DISTILLCW_DEMO=1 starts the pileup demo, =single the few-caller single-mode demo
+    // DISTILLCW_DEMO=1 starts the pileup demo, =single the few-caller single-mode demo,
+    // =contest the contest run
     if let Some(v) = std::env::var_os("DISTILLCW_DEMO") {
-        return Some(if v == "single" { "single".into() } else { "demo".into() });
+        return Some(if v == "single" || v == "contest" { v.to_string_lossy().into_owned() } else { "demo".into() });
     }
     std::env::var("DISTILLCW_WAV").ok().filter(|s| !s.is_empty())
 }
@@ -107,7 +108,7 @@ fn start(app: AppHandle, state: State<'_, AppState>, source: Source, settings: S
     let model = model(&app, &state)?;
     // the demo's callers fall in its pitch model's band
     let demo_band = match &source {
-        Source::Demo { few, .. } => Some(DemoRun::band(*few)),
+        Source::Demo { few, contest, .. } => Some(DemoRun::band(*few || *contest)),
         _ => None,
     };
     let cfg = Config {
@@ -125,7 +126,7 @@ fn start(app: AppHandle, state: State<'_, AppState>, source: Source, settings: S
     let (tx, rx) = mpsc::channel();
     // open the input here so errors reach the caller
     let input = Input::open(&source)?;
-    let few = matches!(source, Source::Demo { few: true, .. });
+    let few = matches!(source, Source::Demo { few: true, .. } | Source::Demo { contest: true, .. });
     *state.tx.lock().unwrap() = Some(tx);
     std::thread::spawn(move || {
         let mut eng = Engine::new(model, cfg);
@@ -199,7 +200,7 @@ impl Input {
                 Input::Wav { r: WavReader::open(path).map_err(|e| format!("{path}: {e}"))?, speed: *speed }
             }
             Source::Device { name } => Input::Device { name: name.clone() },
-            Source::Demo { seed, rate, wpm, speed, few, my } => {
+            Source::Demo { seed, rate, wpm, speed, few, contest, my } => {
                 // real callsigns from JTDX's ALLCALL7.TXT when it is installed
                 let path = find_allcall7();
                 let calls = path.as_ref().and_then(|p| load_callsigns(p).ok()).unwrap_or_default();
@@ -207,7 +208,7 @@ impl Input {
                     Some(p) if !calls.is_empty() => format!("{} calls from {}", calls.len(), p.display()),
                     _ => "made-up calls (ALLCALL7.TXT not found)".into(),
                 };
-                Input::Demo { d: DemoRun::new(*seed, *rate, *wpm, *few, my, calls, calls_from), speed: *speed }
+                Input::Demo { d: DemoRun::new(*seed, *rate, *wpm, *few, *contest, my, calls, calls_from), speed: *speed }
             }
         })
     }

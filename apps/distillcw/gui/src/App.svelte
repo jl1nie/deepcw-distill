@@ -17,6 +17,8 @@
   let demoRate = $state<number>(saved.demoRate ?? 6);
   let demoWpm = $state<number>(saved.ourWpm ?? 30);
   let demoFew = $state<boolean>(saved.demoFew ?? false);
+  // the contest run (ARRL DX CW from Japan), worked with the single decoder
+  let demoContest = $state<boolean>(saved.demoContest ?? false);
   let demoSeed = $state<number>(saved.demoSeed ?? 0);
   // our call in the demo (distillcw_core::ui::DEFAULT_MY_CALL)
   let demoMy = $state<string>(saved.demoMy ?? 'JL1NIE');
@@ -47,7 +49,7 @@
     invoke('set_volume', { v: muted ? 0 : volume });
   });
   $effect(() => {
-    localStorage.setItem('distillcw', JSON.stringify({ source, device, wavPath, speed, bw, thresh, maxCh, reset, lo, hi, rxPitch, rxWidth, wfHeight, volume, muted, output, demoRate, ourWpm: demoWpm, demoSeed, demoFew, demoMy }));
+    localStorage.setItem('distillcw', JSON.stringify({ source, device, wavPath, speed, bw, thresh, maxCh, reset, lo, hi, rxPitch, rxWidth, wfHeight, volume, muted, output, demoRate, ourWpm: demoWpm, demoSeed, demoFew, demoContest, demoMy }));
   });
 
   // ---- live state
@@ -107,7 +109,7 @@
     logged = 0;
     const src =
       source === 'wav' ? { kind: 'wav', path: wavPath, speed }
-      : source === 'demo' ? { kind: 'demo', seed: demoSeed, rate: demoFew ? 2 : demoRate, wpm: demoWpm, speed, few: demoFew, my: demoMy }
+      : source === 'demo' ? { kind: 'demo', seed: demoSeed, rate: demoFew || demoContest ? 2 : demoRate, wpm: demoWpm, speed, few: demoFew && !demoContest, contest: demoContest, my: demoMy }
       : { kind: 'device', name: device || null };
     try {
       // the demo has its own receiver and band: the radio filter is for live audio and WAV files
@@ -250,9 +252,10 @@
   onMount(() => {
     refreshDevices();
     invoke<string | null>('autostart_wav').then((p) => {
-      if (p === 'demo' || p === 'single') {
+      if (p === 'demo' || p === 'single' || p === 'contest') {
         source = 'demo';
         demoFew = p === 'single';
+        demoContest = p === 'contest';
         start();
       } else if (p) {
         source = 'wav';
@@ -287,8 +290,9 @@
     {:else}
       {#if source === 'demo'}
         <div class="seg" title="Pileup: many callers, worked with the skimmer. Single: a few callers at a time, worked with the single decoder.">
-          <button class:on={!demoFew} disabled={running} onclick={() => (demoFew = false)}>Pileup</button>
-          <button class:on={demoFew} disabled={running} onclick={() => (demoFew = true)}>Single</button>
+          <button class:on={!demoFew && !demoContest} disabled={running} onclick={() => ((demoFew = false), (demoContest = false))}>Pileup</button>
+          <button class:on={demoFew && !demoContest} disabled={running} onclick={() => ((demoFew = true), (demoContest = false))}>Single</button>
+          <button class:on={demoContest} disabled={running} onclick={() => ((demoFew = false), (demoContest = true))} title="A run in the ARRL DX CW contest from Japan: W/VE stations call, the exchange carries their state">Contest</button>
         </div>
       {/if}
       {#if source === 'wav'}

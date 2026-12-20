@@ -364,6 +364,59 @@ down; stations at 0 dB keying `CQ TEST JA1ABC`), H0b, `distillcw-cli`, skimmer:
 - Model steps follow the channels open: the CLI's time for a file fell 4-180 times (on this
   Mac ONNX Runtime runs the model through CoreML, so the times are for comparison only).
 
+## A contest run: the ARRL DX CW from Japan (2026-12-21)
+
+`distillcw-cli --demo MIN --contest [--rate PER_MIN]` (app: Demo → Contest; assumptions in
+`core/src/contest.rs`, changed with `DISTILLCW_CONTEST="k=v,..."`). We call `CQ TEST JL1NIE`
+and send `5NN 100`; W/VE stations call and send `5NN` and their state. Hypothesis: with
+three callers at most, the app's copy is as good as a human's but it loses time on the
+exchange, where a word of two letters is easy to get wrong.
+
+- **The stations.** Strength and speed follow the Reverse Beacon Network: JA skimmers
+  hearing W/VE on 2026-02-21/22 (the ARRL DX CW), SNR 5/9/16/24/31 dB at the 10/25/50/75/90th
+  percentile, 25/29/33 wpm at the 10/50/90th. The RBN measures in 50 Hz against noise in
+  500 Hz and hears the strong runners best, so the demo moves it down 6 dB and converts it to
+  2500 Hz (−7 dB): a median of +3 dB. 20% of east coast stations flutter (auroral path, 5-15
+  Hz Doppler). A station leaves 20-180 s after it arrives unless we are working it.
+- **The band.** The noise steps ±6 dB every 10-60 s; static crashes of 2-30 ms at 3-20 times
+  the noise, one a second; another JA running 120-230 Hz away at 8-25 dB 15% of the time.
+- **The exchange.** Replies vary as on the air (`TU 5NN MA`, `R 5NN MA`, `5NN MA MA`, `599
+  MA`, …). The app takes a state with a report (`5NN`, or a garbled one such as `F5NN`), or
+  the same state twice; else it sends `ST?` (twice at most, then `AGN?`). A QSO counts when
+  the call and the state are both right.
+- **The human.** The base human of the DXpedition demo (T −15 dB at 20 wpm, 40 Hz and 6 dB,
+  MISS 0.3, 0.6 s). New: each character is judged against the band noise as it is then, and
+  a fluttery signal costs a fifth value of dB (`DISTILLCW_HUMAN="T,SEP,CAP,MISS,FLUTTER"`;
+  0 by default, so the other demos are unchanged). Static crashes do not touch the human
+  model.
+
+20 minutes, seeds 0-9, paired by seed, valid QSO/h (busted, wrong state in the log):
+
+| | 2 callers a minute | 1 a minute |
+|---|---|---|
+| Ideal (oracle) | 112.2 | 63.9 |
+| Human T −15, flutter 0 | 90.3 (1, 1) | 52.2 |
+| Human T −15, flutter 6 dB | 92.4 (1, 1) | 53.7 |
+| Human T −12 | 88.8 (1, 0) | 46.8 (2, 1) |
+| Human T −9 | 78.0 (0, 1) | 43.8 |
+| **The app (H0b)** | **82.5** (4, 5) | **48.6** (1, 1) |
+
+- At 2 a minute the app is 10 QSO/h under the base human (95% interval −22 to +2) and at the
+  level of a human 3-6 dB less sensitive (T −12 to −9). At 1 a minute it is within 5 of every
+  human. Ideal copy still takes 20-30% more: the band's weak and fast callers set the rate,
+  not the operator.
+- The human's base is likely too kind here. On the air a CW signal "just decodable" by ear
+  is put at −10 to −12 dB in 2500 Hz (−14 for a better operator) ([PA2OHH](https://qsl.net/pa2ohh/24nerd.htm));
+  a listening test needed +8 to +12 dB in narrowband noise for every sign right at 80-150
+  signs a minute ([Scand. Audiology, 1995](https://informahealthcare.com/doi/abs/10.3109/01050399509042211)).
+  T −15 at 20 wpm is −13.4 at 29 wpm, the contest's median. Fatigue over 48 hours and
+  static crashes are not in the model. With T −12 to −9 the app is level with the human.
+- Flutter at 6 dB makes no difference within the spread of 10 seeds.
+- Where the app loses against the human is the exchange: at 2 a minute 5 of its 280 QSOs
+  logged a wrong state (`ND`, `NS`, `NE`, `TN`, `MB`: each a real abbreviation), against 1
+  for the base human. `DE` before a call is not taken as Delaware. Its 4 busted calls are a
+  letter added or one element off, as in the other demos.
+
 ## CoreS3: both sides of a QSO, and the caller after our CQ, without a tap (2026-12-19)
 
 The operator decides the CoreS3's station (design A: no switch mid-QSO), but the user found

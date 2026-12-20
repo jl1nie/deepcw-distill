@@ -16,6 +16,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::f64::consts::PI;
 
+use crate::contest::{self, Contest};
 use crate::engine::Engine;
 use crate::FS;
 
@@ -288,6 +289,8 @@ pub fn envelope(r: &mut Rng, text: &str, k: &Keying) -> (Vec<f32>, Vec<usize>) {
 #[derive(Clone)]
 struct Fading {
     w: [(f64, f64); 8],
+    /// Doppler spread, Hz (over 3 Hz: auroral flutter)
+    fd: f64,
 }
 
 impl Fading {
@@ -296,7 +299,7 @@ impl Fading {
         for x in w.iter_mut() {
             *x = (2.0 * PI * fd * (2.0 * PI * r.random()).cos(), 2.0 * PI * r.random());
         }
-        Self { w }
+        Self { w, fd }
     }
     fn gain(&self, t: f64) -> (f64, f64) {
         let (mut re, mut im) = (0.0, 0.0);
@@ -329,12 +332,15 @@ pub struct Human {
     pub sep: f64,
     pub cap: f64,
     pub miss: f64,
+    /// a fluttery signal (Doppler over 3 Hz) needs this much more, dB: its elements smear
+    /// into a buzz the ear cannot time (optional 5th value; default 0, as before)
+    pub flutter: f64,
 }
 
 impl Human {
     fn parse(v: &str) -> Option<Self> {
         let x: Vec<f64> = v.split(',').map(|s| s.trim().parse().ok()).collect::<Option<_>>()?;
-        (x.len() == 4).then(|| Self { t: x[0], sep: x[1], cap: x[2], miss: x[3] })
+        (x.len() == 4 || x.len() == 5).then(|| Self { t: x[0], sep: x[1], cap: x[2], miss: x[3], flutter: x.get(4).copied().unwrap_or(0.0) })
     }
 }
 
@@ -433,10 +439,12 @@ impl World {
             return Some(k);
         }
         let mut r = Rng::new(tx.t0.to_bits() ^ (tx.f.to_bits() << 1) ^ (wi as u64).wrapping_mul(0x2545_f491_4f6c_dd1d));
-        let thr = h.t + 10.0 * (tx.wpm / 20.0).log10();
+        let flutter = tx.fade.as_ref().is_some_and(|f| f.fd > 3.0);
+        let thr = h.t + 10.0 * (tx.wpm / 20.0).log10() + if flutter { h.flutter } else { 0.0 };
         let mut out = String::new();
         for (&c, &(a, b)) in letters.iter().zip(&spans) {
-            let l = tx.level(a, b);
+            // against the band's noise as it is then (the contest's level steps)
+            let l = tx.level(a, b) - self.noise_db_at(0.5 * (a + b));
             let p = 1.0 / (1.0 + (-(l - thr) / 1.5).exp());
             let u = r.random();
             let masked = self.txs.iter().any(|o| {
@@ -475,6 +483,8 @@ pub struct Caller {
     worked: bool,
     /// we sent its call wrong this QSO: it answers the right call with "TU" alone
     correcting: bool,
+    /// contest: the state or province it sends (empty otherwise)
+    pub qth: String,
 }
 
 /// A transmission on the air (`who` empty: us).
@@ -512,6 +522,33 @@ pub struct World {
     /// the receiver's IF filter (band noise and stations; not our sidetone)
     iff: Option<Fir>,
     hiss_r: Rng,
+    /// a contest run (None: the DXpedition pileup / single demo)
+    pub contest: Option<Contest>,
+    /// contest band noise and the other run station: their own draws, so that the callers are
+    /// the same whatever these are set to
+    noise: NoiseState,
+}
+
+/// The contest's band: noise level steps, QRN and another JA station running near us.
+struct NoiseState {
+    r: Rng,
+    /// level now and where it goes, dB; next change, s
+    db: f64,
+    to_db: f64,
+    next_step: f64,
+    /// next QRN crash, s; the end of a crash that runs past a block
+    next_qrn: f64,
+    qrn_tail: Vec<f32>,
+    /// the other run station: on until, next on, its next over, its call, pitch, level, over number
+    qrm_until: f64,
+    qrm_next_on: f64,
+    qrm_next_tx: f64,
+    qrm_call: String,
+    qrm_f: f64,
+    qrm_snr: f64,
+    qrm_k: usize,
+    /// the noise level of each block: (end time, dB), the last two minutes
+    hist: VecDeque<(f64, f64)>,
 }
 
 /// A FIR with its history (the receiver's filter).
@@ -554,7 +591,34 @@ impl Fir {
 impl World {
     /// `calls`: real callsigns to draw from (empty: made up).
     pub fn new(seed: u64, my: &str, rate: f64, backlog: usize, max_callers: usize, calls: Vec<String>, pitch: Pitch) -> Self {
+        Self::with_contest(seed, my, rate, backlog, max_callers, calls, pitch, None)
+    }
+
+    /// The same, as a contest run (`contest`): only W/VE stations call (from `calls`, else made
+    /// up), with the contest's speeds, levels, paths and band.
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_contest(seed: u64, my: &str, rate: f64, backlog: usize, max_callers: usize, mut calls: Vec<String>, pitch: Pitch, contest: Option<Contest>) -> Self {
+        if contest.is_some() {
+            calls.retain(|c| contest::is_wve(c));
+        }
         let mut w = Self {
+            contest,
+            noise: NoiseState {
+                r: Rng::new(seed ^ 0xc0_7e57),
+                db: 0.0,
+                to_db: 0.0,
+                next_step: 0.0,
+                next_qrn: 0.0,
+                qrn_tail: vec![],
+                qrm_until: -1.0,
+                qrm_next_on: 0.0,
+                qrm_next_tx: 0.0,
+                qrm_call: String::new(),
+                qrm_f: 0.0,
+                qrm_snr: 0.0,
+                qrm_k: 0,
+                hist: VecDeque::new(),
+            },
             pitch,
             r: Rng::new(seed),
             calls,
@@ -570,6 +634,12 @@ impl World {
             iff: None,
             hiss_r: Rng::new(seed ^ 0x5eed_0f41),
         };
+        if let Some(c) = &w.contest {
+            let n = &mut w.noise;
+            n.next_step = n.r.uniform(10.0, 60.0);
+            n.next_qrn = if c.qrn > 0.0 { n.r.exponential(1.0 / c.qrn) } else { f64::INFINITY };
+            n.qrm_next_on = if c.qrm > 0.0 { n.r.exponential(QRM_ON_S * (1.0 - c.qrm) / c.qrm) } else { f64::INFINITY };
+        }
         for _ in 0..backlog {
             let c = w.new_caller(0.0);
             w.pool.push(c);
@@ -579,6 +649,9 @@ impl World {
     }
 
     fn new_caller(&mut self, t: f64) -> Caller {
+        if self.contest.is_some() {
+            return self.new_contest_caller(t);
+        }
         let call = loop {
             let c = callsign_from(&mut self.r, &self.calls);
             if !self.seen.contains(&c) && c != self.my {
@@ -597,7 +670,46 @@ impl World {
             let fd = r.uniform(0.05f64.ln(), 1.0f64.ln()).exp();
             Some(Fading::new(r, fd))
         };
-        Caller { call, f, snr, kp, fade, phase: 2.0 * PI * r.random(), leave: t + r.uniform(900.0, 3600.0), worked: false, correcting: false }
+        Caller { call, f, snr, kp, fade, phase: 2.0 * PI * r.random(), leave: t + r.uniform(900.0, 3600.0), worked: false, correcting: false, qth: String::new() }
+    }
+
+    /// A W/VE station in the contest: RBN's speeds and levels (`contest`), flutter on the polar
+    /// path now and then; it calls for a minute or two, then tunes on.
+    fn new_contest_caller(&mut self, t: f64) -> Caller {
+        let c = self.contest.clone().expect("a contest");
+        let call = loop {
+            let c = if !self.calls.is_empty() && self.r.random() < 0.9 { self.calls[self.r.below(self.calls.len())].clone() } else { contest::wve_call(&mut self.r) };
+            if !self.seen.contains(&c) && c != self.my {
+                break c;
+            }
+        };
+        self.seen.insert(call.clone());
+        let r = &mut self.r;
+        let qth = contest::state_of(r, &call);
+        let snr = c.snr(r);
+        let f = self.pitch.draw(r);
+        let mut kp = Keying::caller(r);
+        kp.wpm = c.wpm(r);
+        let fade = if contest::east_coast(&call) && r.random() < c.flutter {
+            let fd = r.uniform(5.0, 15.0);
+            Some(Fading::new(r, fd))
+        } else if r.random() < 0.3 {
+            None
+        } else {
+            let fd = r.uniform(0.05f64.ln(), 1.0f64.ln()).exp();
+            Some(Fading::new(r, fd))
+        };
+        Caller { call, f, snr, kp, fade, phase: 2.0 * PI * r.random(), leave: t + r.uniform(20.0, 180.0), worked: false, correcting: false, qth }
+    }
+
+    /// The band noise's level at t against the nominal, dB (the contest's steps; else 0).
+    fn noise_db_at(&self, t: f64) -> f64 {
+        self.noise.hist.iter().find(|x| x.0 >= t).map_or(self.noise.hist.back().map_or(0.0, |x| x.1), |x| x.1)
+    }
+
+    /// The state a caller sends (contest), by its call.
+    pub fn qth_of(&self, call: &str) -> Option<&str> {
+        self.pool.iter().find(|c| c.call == call).map(|c| c.qth.as_str())
     }
 
     pub fn update_pool(&mut self, t: f64) {
@@ -636,8 +748,8 @@ impl World {
     /// dropped, calls under way are cut off (with a short fade).
     fn stop_callers(&mut self, t: f64) {
         let cut = t + 0.2;
-        self.txs.retain(|x| x.who.is_empty() || x.t0 < cut);
-        for x in self.txs.iter_mut().filter(|x| !x.who.is_empty() && x.t1 > cut) {
+        self.txs.retain(|x| x.who.is_empty() || is_qrm(&x.who) || x.t0 < cut);
+        for x in self.txs.iter_mut().filter(|x| !x.who.is_empty() && !is_qrm(&x.who) && x.t1 > cut) {
             let n = ((cut - x.t0) * FS as f64) as usize;
             let fade = (0.005 * FS as f64) as usize;
             x.env.truncate(n);
@@ -724,8 +836,23 @@ impl World {
         self.update_pool(t_end);
         let delay = self.r.uniform(CALL_MIN_S, 1.0);
         if let Some(ci) = self.pool.iter().position(|c| c.call == sent) {
+            // contest: a station we are working stays until the QSO is over
+            if !self.pool[ci].qth.is_empty() {
+                self.pool[ci].leave = self.pool[ci].leave.max(t_end + 60.0);
+            }
             let call = self.pool[ci].call.clone();
-            let reply = if std::mem::take(&mut self.pool[ci].correcting) {
+            let qth = self.pool[ci].qth.clone();
+            let reply = if !qth.is_empty() {
+                // the contest: its report and state; after correcting us, "TU" or "R" with them
+                if std::mem::take(&mut self.pool[ci].correcting) {
+                    if self.r.random() < 0.5 { format!("TU 5NN {qth}") } else { format!("R 5NN {qth}") }
+                } else if self.r.random() < 0.15 {
+                    format!("R {call} 5NN {qth}")
+                } else {
+                    let replies = ["TU 5NN Q", "5NN Q", "R 5NN Q", "5NN Q Q", "TU 5NN Q TU", "599 Q"];
+                    replies[self.r.below(replies.len())].replace('Q', &qth)
+                }
+            } else if std::mem::take(&mut self.pool[ci].correcting) {
                 "TU".to_string()
             } else if self.r.random() < 0.15 {
                 if self.r.random() < 0.5 { format!("R {call} 5NN") } else { format!("{call} 5NN TU") }
@@ -761,10 +888,16 @@ impl World {
                 // our call for it was 1-2 characters off: it sends its call back
                 let call = self.pool[ci].call.clone();
                 self.pool[ci].correcting = true;
+                if !self.pool[ci].qth.is_empty() {
+                    self.pool[ci].leave = self.pool[ci].leave.max(t_end + 60.0);
+                }
                 let u = self.r.random();
                 let mut text = if u < 0.5 { call.clone() } else if u < 0.8 { format!("{call} {call}") } else { format!("DE {call}") };
                 if self.r.random() < 0.5 {
                     text.push_str(" 5NN");
+                    if !self.pool[ci].qth.is_empty() {
+                        text = format!("{text} {}", self.pool[ci].qth);
+                    }
                 }
                 self.transmit(ci, &text, t_end + delay);
                 return (Answer::Correct, Some(call));
@@ -783,6 +916,21 @@ impl World {
         (Answer::None, None)
     }
 
+    /// Contest: we asked "ST?": the station sends its state again.
+    fn send_state(&mut self, call: &str, t_end: f64) {
+        self.update_pool(t_end);
+        let Some(ci) = self.pool.iter().position(|c| c.call == call && !c.qth.is_empty()) else { return };
+        let q = self.pool[ci].qth.clone();
+        let text = match self.r.below(4) {
+            0 => format!("{q} {q}"),
+            1 => format!("5NN {q}"),
+            2 => format!("{q} {q} {q}"),
+            _ => q,
+        };
+        let delay = self.r.uniform(CALL_MIN_S, 1.0);
+        self.transmit(ci, &text, t_end + delay);
+    }
+
     fn mark_worked(&mut self, call: &str) {
         if let Some(c) = self.pool.iter_mut().find(|c| c.call == call) {
             c.worked = true;
@@ -791,12 +939,12 @@ impl World {
 
     /// Is a caller on the air (audibly) now? What the operator hears, whatever is decoded.
     fn active(&self, t: f64) -> bool {
-        self.txs.iter().any(|x| !x.who.is_empty() && x.t0 <= t && t < x.t1 && x.snr >= -12.0)
+        self.txs.iter().any(|x| !x.who.is_empty() && !is_qrm(&x.who) && x.t0 <= t && t < x.t1 && x.snr >= -12.0)
     }
 
     /// Someone audible is sending within `hz` of `f`.
     fn active_near(&self, t: f64, f: f64, hz: f64) -> bool {
-        self.txs.iter().any(|x| !x.who.is_empty() && x.t0 <= t && t < x.t1 && x.snr >= -12.0 && (x.f - f).abs() <= hz)
+        self.txs.iter().any(|x| !x.who.is_empty() && !is_qrm(&x.who) && x.t0 <= t && t < x.t1 && x.snr >= -12.0 && (x.f - f).abs() <= hz)
     }
 
     /// Stations transmitting at t.
@@ -812,6 +960,9 @@ impl World {
         }
         let n = i1 - self.pos;
         let mut rx: Vec<f32> = (0..n).map(|_| self.r.normal() as f32).collect();
+        if self.contest.is_some() {
+            self.contest_band(&mut rx, t);
+        }
         let mut side = vec![0.0f32; n];
         // our own transmission mutes the receiver (a rig, an SDR alike) until the break-in
         // delay after it; DISTILLCW_RX_DURING_TX=1: the band is heard all along (only a remote
@@ -881,6 +1032,113 @@ impl World {
     }
 }
 
+/// The other run station's transmissions are marked so (not a caller of ours).
+fn is_qrm(who: &str) -> bool {
+    who.starts_with('#')
+}
+
+/// The other run station: on for this long on average, s.
+const QRM_ON_S: f64 = 240.0;
+
+impl World {
+    /// The contest's band on this block of noise ending at t: level steps, QRN crashes, and the
+    /// other JA station's overs (put on the air as transmissions).
+    fn contest_band(&mut self, rx: &mut [f32], t: f64) {
+        let c = self.contest.clone().expect("a contest");
+        let n = rx.len();
+        let t0 = t - n as f64 / FS as f64;
+        let nz = &mut self.noise;
+        // level steps of up to ±6 dB every 10-60 s, about 0.4 s to move (rigsim's noise_steps)
+        if c.steps {
+            if t >= nz.next_step {
+                nz.to_db = (nz.to_db + nz.r.uniform(-6.0, 6.0)).clamp(-6.0, 6.0);
+                nz.next_step = t + nz.r.uniform(10.0, 60.0);
+            }
+            let from = nz.db;
+            let step = (nz.to_db - nz.db).clamp(-1.5, 1.5);
+            nz.db += step;
+            nz.hist.push_back((t, nz.db));
+            while nz.hist.front().is_some_and(|x| x.0 < t - 120.0) {
+                nz.hist.pop_front();
+            }
+            for (i, v) in rx.iter_mut().enumerate() {
+                let db = from + step * (i + 1) as f64 / n as f64;
+                *v *= 10f64.powf(db / 20.0) as f32;
+            }
+        }
+        // QRN: crashes of 2-30 ms, 3-20 times the noise (rigsim's qrn)
+        let tail = std::mem::take(&mut nz.qrn_tail);
+        for (v, a) in rx.iter_mut().zip(&tail) {
+            *v += a;
+        }
+        if tail.len() > n {
+            nz.qrn_tail = tail[n..].to_vec();
+        }
+        while nz.next_qrn < t {
+            let i = ((nz.next_qrn - t0).max(0.0) * FS as f64) as usize;
+            let len = (nz.r.uniform(0.002, 0.03) * FS as f64).max(1.0) as usize;
+            let amp = nz.r.uniform(3.0, 20.0);
+            for k in 0..len {
+                let v = (amp * nz.r.normal() * (-(k as f64) / (len as f64 / 4.0)).exp()) as f32;
+                let j = i + k;
+                if j < n {
+                    rx[j] += v;
+                } else {
+                    let m = j - n;
+                    if nz.qrn_tail.len() <= m {
+                        nz.qrn_tail.resize(m + 1, 0.0);
+                    }
+                    nz.qrn_tail[m] += v;
+                }
+            }
+            nz.next_qrn += nz.r.exponential(1.0 / c.qrn);
+        }
+        // another JA station running 120-230 Hz off our frequency, strong, now and then
+        if t >= nz.qrm_next_on && t > nz.qrm_until {
+            nz.qrm_until = t + nz.r.uniform(0.5, 1.5) * QRM_ON_S;
+            nz.qrm_next_on = nz.qrm_until + nz.r.exponential(QRM_ON_S * (1.0 - c.qrm) / c.qrm.max(1e-6));
+            let side = if nz.r.random() < 0.5 { -1.0 } else { 1.0 };
+            nz.qrm_f = self.pitch.center + side * nz.r.uniform(120.0, 230.0);
+            nz.qrm_snr = nz.r.uniform(8.0, 25.0);
+            let pre = ["JA", "JH", "JR", "JE", "JF", "JG", "JI", "JJ", "JK", "JL", "JM", "JN", "JO", "JP", "JQ", "JS", "7K", "7L"];
+            let sfx: String = (0..2 + nz.r.below(2)).map(|_| (b'A' + nz.r.below(26) as u8) as char).collect();
+            nz.qrm_call = format!("{}{}{}", pre[nz.r.below(pre.len())], nz.r.below(10), sfx);
+            nz.qrm_next_tx = t;
+            nz.qrm_k = 0;
+        }
+        if t <= nz.qrm_until && t >= nz.qrm_next_tx {
+            let text = match nz.qrm_k % 3 {
+                0 => format!("CQ TEST {}", nz.qrm_call),
+                1 => format!("{} 5NN 100", contest::wve_call(&mut nz.r)),
+                _ => if nz.r.random() < 0.5 { "TU".to_string() } else { format!("TU {}", nz.qrm_call) },
+            };
+            nz.qrm_k += 1;
+            let k = Keying::exact(nz.r.uniform(28.0, 34.0));
+            let (env, ends) = envelope(&mut nz.r, &text, &k);
+            let len = env.len() as f64 / FS as f64;
+            let ps = 10f64.powf(nz.qrm_snr / 10.0) * 2500.0 / (FS as f64 / 2.0);
+            self.txs.push_back(Tx {
+                who: format!("#{}", nz.qrm_call),
+                text,
+                t0: t,
+                t1: t + len,
+                f: nz.qrm_f,
+                snr: nz.qrm_snr,
+                wpm: k.wpm,
+                word_ends: ends.iter().map(|&e| t + e as f64 / FS as f64).collect(),
+                seen: 0,
+                i0: (t * FS as f64) as usize,
+                env,
+                amp: (4.0 * ps).sqrt(),
+                phase: 0.0,
+                fade: None,
+            });
+            // its callers (far away) are not heard here: a gap, then its next over
+            nz.qrm_next_tx = t + len + nz.r.uniform(2.0, 4.5);
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Answer {
     Ok,
@@ -909,9 +1167,10 @@ pub fn edit_distance(a: &str, b: &str) -> usize {
 /// drops the space when the word gap is keyed short (common). A word that is a call or a known
 /// word stays whole; otherwise it is cut into the fewest pieces that are all calls or known
 /// words, if it can be. The pieces share the word's times and confidence.
-fn split_runon(k: &Token, my: &str) -> Vec<Token> {
+/// `extra`: more known words (the contest's states and "TEST").
+fn split_runon(k: &Token, my: &str, extra: &[&str]) -> Vec<Token> {
     const KNOWN: &[&str] = &["5NN", "599", "TU", "R", "QSL", "73", "RR", "CQ", "DE", "K", "BK", "KN", "AGN", "?"];
-    let ok = |w: &str| w == my || KNOWN.contains(&w) || is_call(w, my);
+    let ok = |w: &str| w == my || KNOWN.contains(&w) || extra.contains(&w) || is_call(w, my);
     let w: Vec<char> = k.text.chars().collect();
     if w.len() < 4 || ok(&k.text) {
         return vec![k.clone()];
@@ -935,7 +1194,7 @@ fn split_runon(k: &Token, my: &str) -> Vec<Token> {
             if !ok(&piece) {
                 continue;
             }
-            let cost = c + if KNOWN.contains(&piece.as_str()) || piece == my { 9 } else { 10 };
+            let cost = c + if KNOWN.contains(&piece.as_str()) || extra.contains(&piece.as_str()) || piece == my { 9 } else { 10 };
             if best[i].is_none_or(|b| cost < b.0) {
                 best[i] = Some((cost, j));
             }
@@ -1213,6 +1472,8 @@ pub struct Listener {
     /// our own transmissions (start, end of the receiver's mute): what is decoded then is our
     /// sidetone, never a caller; its characters are dropped one by one and end the word
     pub deaf: Vec<(f64, f64)>,
+    /// more known words for run-on copies (the contest's states)
+    pub extra: &'static [&'static str],
 }
 
 impl Listener {
@@ -1221,7 +1482,7 @@ impl Listener {
         e.record_events = true;
         let mut chars = vec![];
         let words = collect_tokens(e, &mut self.asm, &mut chars, self.quiet.unwrap_or_else(quiet_end), &self.deaf);
-        let pending = pending_tokens(e, &self.asm).iter().flat_map(|k| split_runon(k, my)).collect();
+        let pending = pending_tokens(e, &self.asm).iter().flat_map(|k| split_runon(k, my, self.extra)).collect();
         let dits = env_f("DISTILLCW_EARLY_DITS", 3.0);
         let quiet_pending = pending_tokens(e, &self.asm)
             .into_iter()
@@ -1429,7 +1690,7 @@ impl Picker {
 
     /// A receive-only decoder: take what was copied (the demo's operator does this itself).
     pub fn listen(&mut self, h: Heard) {
-        let words: Vec<Token> = h.words.iter().flat_map(|k| split_runon(k, &self.my)).collect();
+        let words: Vec<Token> = h.words.iter().flat_map(|k| split_runon(k, &self.my, &[])).collect();
         self.activity(&h.chars);
         self.feed(&words);
         self.pending = h.pending;
@@ -1648,6 +1909,12 @@ pub struct Stats {
     pub needless: usize,
     /// corrected QSOs closed at once with "<call> TU <MY>"
     pub shortcuts: usize,
+    /// contest: QSOs logged with the right call but the wrong state (lost in log checking)
+    pub exch_wrong: usize,
+    /// contest: "ST?" sent
+    pub st_asks: usize,
+    /// contest: QSOs given up for want of the state
+    pub exch_lost: usize,
 }
 
 /// A correction we sent, for analysis.
@@ -1683,6 +1950,9 @@ pub struct Qso {
     /// truth: who answered our "<call> 5NN" (None: nobody), and the call we sent
     pub answered: Option<String>,
     pub sent: String,
+    /// contest: the state logged, and whether it is the one the station sent
+    pub exch: String,
+    pub exch_ok: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, serde::Serialize)]
@@ -1732,6 +2002,11 @@ pub struct Operator {
     /// the station sent its call back with the report and we copied it this sure: log it and
     /// close with "<call> TU <MY>" at once (None: always send "<call> 5NN" again for its TU)
     pub shortcut: Option<f32>,
+    /// a contest run: the exchange carries the state (`<CALL> 5NN <POWER>`, `TU 5NN MA`)
+    pub contest: Option<Contest>,
+    /// contest: the states copied in this QSO so far (each over's), and "ST?" sent in it
+    qso_states: Vec<(String, f32)>,
+    st_asks: usize,
 }
 
 impl Operator {
@@ -1766,13 +2041,31 @@ impl Operator {
             quiet_pending: vec![],
             picker: Picker::new(my, Rounds::Tx),
             shortcut: None,
+            contest: None,
+            qso_states: vec![],
+            st_asks: 0,
         }
+    }
+
+    /// Our exchange for a call: "<CALL> 5NN", with our power in a contest.
+    fn exch_msg(&self, call: &str) -> String {
+        match &self.contest {
+            Some(c) => format!("{call} 5NN {}", c.power),
+            None => format!("{call} 5NN"),
+        }
+    }
+
+    /// Words the contest adds to what a run-on copy may be read into.
+    fn extra_words(&self) -> &'static [&'static str] {
+        if self.contest.is_some() { contest::STATES } else { &[] }
     }
 
     fn send(&mut self, w: &mut World, text: &str, t: f64) -> f64 {
         let t0 = t + self.react;
         let kind = if text == "AGN?" {
             "agn"
+        } else if text == "ST?" {
+            "st"
         } else if text.ends_with('?') {
             "partial"
         } else if text.contains("5NN") {
@@ -1802,7 +2095,8 @@ impl Operator {
     /// `chars`: when the decoder put out characters (any channel), for the picker's rounds.
     fn step(&mut self, w: &mut World, t: f64, new: Vec<Token>, chars: &[f64]) {
         let my = self.my.clone();
-        let words: Vec<Token> = new.iter().flat_map(|k| split_runon(k, &my)).collect();
+        let extra = self.extra_words();
+        let words: Vec<Token> = new.iter().flat_map(|k| split_runon(k, &my, extra)).collect();
         self.picker.activity(chars);
         self.picker.feed(&words);
         if t < self.tx_end {
@@ -1836,7 +2130,8 @@ impl Operator {
 
     fn cq(&mut self, w: &mut World, t: f64) {
         self.stats.cq += 1;
-        let end = self.send(w, &format!("CQ {}", self.my), t);
+        let cq = if self.contest.is_some() { format!("CQ TEST {}", self.my) } else { format!("CQ {}", self.my) };
+        let end = self.send(w, &cq, t);
         w.call_round(end, None);
         self.state = State::Calls;
     }
@@ -1903,7 +2198,10 @@ impl Operator {
             self.lock_ch = pick.ch;
             self.retries = 0;
             self.corrected = 0;
-            let end = self.send(w, &format!("{} 5NN", pick.text), t);
+            self.qso_states.clear();
+            self.st_asks = 0;
+            let msg = self.exch_msg(&pick.text);
+            let end = self.send(w, &msg, t);
             (self.answer_kind, self.answering) = w.answer(&pick.text, end);
             if self.answer_kind == Answer::Correct {
                 self.stats.wrong_picks += 1;
@@ -2021,7 +2319,7 @@ impl Operator {
         // once it had to correct us, a station sent its call right answers "TU" alone: a report
         // then comes with its call sent back again, the call perhaps lost ("JK1JH 5NN" copied
         // "H 5NN" after we sent JU1JH), so it confirms nothing (DISTILLCW_TU_AFTER_CORR=0: off)
-        let tu_only = self.corrected > 0 && std::env::var("DISTILLCW_TU_AFTER_CORR").map_or(true, |v| v != "0");
+        let tu_only = self.contest.is_none() && self.corrected > 0 && std::env::var("DISTILLCW_TU_AFTER_CORR").map_or(true, |v| v != "0");
         let got_exch = if tu_only {
             heard.iter().any(|k| k.text == "TU") && !heard.iter().any(|k| is_report(k))
         } else {
@@ -2046,6 +2344,29 @@ impl Operator {
         };
         let early = !early_tok.is_empty();
         let got_exch = got_exch || early;
+        // contest: the state, from this over (near the station) and the QSO's earlier ones; the
+        // QSO needs it with the report, or alone after "ST?"
+        let st_now: Vec<(String, f32)> = heard
+            .iter()
+            .filter(|k| contest::STATES.contains(&k.text.as_str()) && self.lock_f.is_none_or(|f| (k.f - f).abs() <= 30.0))
+            // "DE" before a call is "this is", not Delaware
+            .filter(|k| {
+                k.text != "DE"
+                    || !heard.iter().any(|j| is_call(&j.text, &self.my) && j.t_end > k.t_end && j.t_end - k.t_end < 3.0 && (j.f - k.f).abs() <= 30.0)
+            })
+            .map(|k| (k.text.clone(), k.conf))
+            .collect();
+        let state = if self.contest.is_some() { vote(self.qso_states.iter().chain(&st_now)) } else { None };
+        // The state with the report; the report is always 5NN, so a garbled one on the station
+        // ("F5NN IA IA") will do, as by ear; or the state twice, or after "ST?". A lone
+        // two-letter word is not enough: noise decodes into "TN" or "ND" now and then.
+        let n_state = self.qso_states.iter().chain(&st_now).filter(|x| Some(&x.0) == state.as_ref()).count();
+        let report_like = got_exch
+            || heard.iter().any(|k| {
+                let w = k.text.as_str();
+                self.lock_f.is_none_or(|f| (k.f - f).abs() <= 30.0) && w.len() >= 2 && garbled_report(w) && w.chars().any(|c| "5N9".contains(c))
+            });
+        let got_full = if self.contest.is_some() { state.is_some() && (report_like || n_state >= 2 || self.st_asks > 0) } else { got_exch };
         let early = early && corr.is_none();
         // a call-like word near ours came back with the report but could not be read (unsure,
         // or 3 off: "JI4LT 5NN" copied "2I4LT 5NN" after we sent JI4R): send ours again to
@@ -2065,11 +2386,12 @@ impl Operator {
                 let fragment = w.len() >= 2 && !garbled_report(w) && k.t_end <= report_start + 0.2;
                 k.text != self.sent && !EXCH.contains(&w) && w != "DE" && on_station && (call_like || fragment)
             });
-        let by_unread = corr.is_none() && got_exch && unread;
+        // contest: an exchange with a call near ours before it is read the same way
+        let by_unread = corr.is_none() && (got_exch || (self.contest.is_some() && got_full)) && unread;
         let heard_t = heard.iter().map(|k| format!("{}({:.0}% {:.0}Hz {:.2}-{:.2})", k.text, k.conf * 100.0, k.f, k.start(), k.t_end)).collect::<Vec<_>>().join(" ");
         let heard_s = heard.iter().map(|k| format!("{}({:.0}%)", k.text, k.conf * 100.0)).collect::<Vec<_>>().join(" ");
         let corr = corr.or_else(|| by_unread.then(|| self.sent.clone()));
-        if over != Some(true) && !early && !(got_exch && corr.is_none() && t - self.last_arrival >= 0.3) {
+        if over != Some(true) && !early && !(got_full && corr.is_none() && t - self.last_arrival >= 0.3) {
             if over.is_none() {
                 self.retry(w, t);
             }
@@ -2090,7 +2412,7 @@ impl Operator {
                 } else {
                     self.stats.busts += 1;
                 }
-                self.log.push(Qso { t, call: c.clone(), ok, f: self.lock_f.unwrap_or(0.0), answered: self.answering.clone(), sent: self.sent.clone() });
+                self.log.push(Qso { t, call: c.clone(), ok, f: self.lock_f.unwrap_or(0.0), answered: self.answering.clone(), sent: self.sent.clone(), exch: String::new(), exch_ok: true });
                 self.since_id = 0;
                 let msg = format!("{c} TU {}", self.my);
                 let end = self.send(w, &msg, t);
@@ -2099,6 +2421,7 @@ impl Operator {
                 return;
             }
         }
+        self.qso_states.extend(st_now.iter().cloned());
         if let Some(c) = corr {
             // not logged yet: send the call as now copied, until it answers "TU"
             if self.corrected >= 3 {
@@ -2123,25 +2446,31 @@ impl Operator {
             self.corrected += 1;
             self.retries = 0;
             self.sent = c;
-            let msg = format!("{} 5NN", self.sent);
+            let msg = self.exch_msg(&self.sent);
             let end = self.send(w, &msg, t);
             (self.answer_kind, self.answering) = w.answer(&self.sent.clone(), end);
             return;
         }
-        if got_exch {
+        if got_full {
             let ok = self.answering.as_deref() == Some(self.sent.as_str()) && self.answer_kind == Answer::Ok;
+            // contest: the state logged against the one the station sent
+            let exch = state.clone().unwrap_or_default();
+            let exch_ok = self.contest.is_none() || self.answering.as_deref().and_then(|a| w.qth_of(a)) == Some(exch.as_str());
             if let Some(a) = self.answering.clone() {
                 w.mark_worked(&a);
             }
             if ok {
                 self.stats.qsos += 1;
+                if !exch_ok {
+                    self.stats.exch_wrong += 1;
+                }
             } else {
                 self.stats.busts += 1;
             }
             if !ok && env_flag("DISTILLCW_BUSTTRACE") {
                 eprintln!("BUSTTRACE {t:.1} sent {} answering {:?} kind {:?} heard [{}]", self.sent, self.answering, self.answer_kind, heard_t);
             }
-            self.log.push(Qso { t, call: self.sent.clone(), ok, f: self.lock_f.unwrap_or(0.0), answered: self.answering.clone(), sent: self.sent.clone() });
+            self.log.push(Qso { t, call: self.sent.clone(), ok, f: self.lock_f.unwrap_or(0.0), answered: self.answering.clone(), sent: self.sent.clone(), exch, exch_ok });
             // "TU"; our call every 3-5 QSOs, and after a correction ("TU <MY>": on to the next)
             self.since_id += 1;
             let msg = if self.corrected > 0 || self.since_id >= self.id_every {
@@ -2156,13 +2485,33 @@ impl Operator {
             self.state = State::Calls;
             return;
         }
+        // contest: the report came, the state did not: ask for it (twice at most, then the
+        // station is let go and calls again)
+        if self.contest.is_some() && (got_exch || self.st_asks > 0) && state.is_none() {
+            if self.st_asks < 2 {
+                self.st_asks += 1;
+                self.stats.st_asks += 1;
+                let end = self.send(w, "ST?", t);
+                if let Some(a) = self.answering.clone() {
+                    w.send_state(&a, end);
+                }
+            } else {
+                self.stats.exch_lost += 1;
+                self.stats.agn += 1;
+                let end = self.send(w, "AGN?", t);
+                w.call_round(end, None);
+                self.state = State::Calls;
+            }
+            return;
+        }
         self.retry(w, t);
     }
 
     fn retry(&mut self, w: &mut World, t: f64) {
         if self.retries < 1 {
             self.retries += 1;
-            let end = self.send(w, &format!("{} 5NN", self.sent), t);
+            let msg = self.exch_msg(&self.sent);
+            let end = self.send(w, &msg, t);
             (self.answer_kind, self.answering) = w.answer(&self.sent.clone(), end);
         } else {
             self.stats.agn += 1;
@@ -2183,6 +2532,17 @@ impl Operator {
     }
 }
 
+/// The state copied most often, then the surest.
+fn vote<'a>(v: impl Iterator<Item = &'a (String, f32)>) -> Option<String> {
+    let mut m: HashMap<&str, (usize, f32)> = HashMap::new();
+    for (s, c) in v {
+        let e = m.entry(s.as_str()).or_insert((0, 0.0));
+        e.0 += 1;
+        e.1 = e.1.max(*c);
+    }
+    m.into_iter().max_by(|a, b| a.1.0.cmp(&b.1.0).then(a.1.1.total_cmp(&b.1.1)).then(b.0.cmp(a.0))).map(|(s, _)| s.to_string())
+}
+
 // ------------------------------------------------------------------ the demo
 pub struct Demo {
     pub world: World,
@@ -2197,11 +2557,21 @@ impl Demo {
     /// `rate`: new callers a minute; `backlog`: stations already waiting at the first CQ.
     /// `wpm`: our own speed (qsosim: 25).
     pub fn new(seed: u64, my: &str, wpm: f64, rate: f64, backlog: usize, max_callers: usize, calls: Vec<String>, pitch: Pitch) -> Self {
+        Self::with_contest(seed, my, wpm, rate, backlog, max_callers, calls, pitch, None)
+    }
+
+    /// The same, as a contest run (see `contest`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_contest(seed: u64, my: &str, wpm: f64, rate: f64, backlog: usize, max_callers: usize, calls: Vec<String>, pitch: Pitch, contest: Option<Contest>) -> Self {
+        let mut op = Operator::new(my, wpm);
+        op.contest = contest.clone();
+        let mut ears = Listener::default();
+        ears.extra = op.extra_words();
         Self {
-            world: World::new(seed, my, rate, backlog, max_callers, calls, pitch),
-            op: Operator::new(my, wpm),
+            world: World::with_contest(seed, my, rate, backlog, max_callers, calls, pitch, contest),
+            op,
             copied: None,
-            ears: Listener::default(),
+            ears,
             t: 0.0,
         }
     }
@@ -2237,7 +2607,7 @@ impl Demo {
         // our receiver is muted from our first element to the break-in delay after the last:
         // a word that overlaps that is not heard, by the ideal operator or the human either
         let deaf: Vec<(f64, f64)> = if rx_during_tx() { vec![] } else { self.op.sends.iter().map(|s| (s.t, s.t1 + break_in_s())).collect() };
-        for (i, tx) in self.world.txs.iter_mut().enumerate().filter(|(_, x)| !x.who.is_empty()) {
+        for (i, tx) in self.world.txs.iter_mut().enumerate().filter(|(_, x)| !x.who.is_empty() && !is_qrm(&x.who)) {
             let words: Vec<&str> = tx.text.split_whitespace().collect();
             while tx.seen < tx.word_ends.len() && tx.word_ends[tx.seen] + delay <= t {
                 let w0 = if tx.seen == 0 { tx.t0 } else { tx.word_ends[tx.seen - 1] };
@@ -2288,7 +2658,8 @@ impl Demo {
         self.ears.deaf = self.op.sends.iter().rev().take(4).map(|s| (s.t, s.t1 + break_in_s())).collect();
         let h = self.ears.take(e, &my);
         if let Some(c) = self.copied.as_mut() {
-            c.extend(h.words.iter().flat_map(|k| split_runon(k, &my)));
+            let extra = self.op.extra_words();
+            c.extend(h.words.iter().flat_map(|k| split_runon(k, &my, extra)));
         }
         self.op.pending = h.pending.clone();
         self.op.quiet_pending = h.quiet_pending.clone();
@@ -2312,7 +2683,7 @@ mod tests {
     #[test]
     fn runon_copy_is_read_into_words() {
         let tok = |t: &str| super::Token { text: t.into(), t_first: 0.0, t_end: 1.0, conf: 1.0, f: 700.0, level: 0.0, ch: None, open: false };
-        let read = |t: &str| super::split_runon(&tok(t), "XX9DX").into_iter().map(|k| k.text).collect::<Vec<_>>().join(" ");
+        let read = |t: &str| super::split_runon(&tok(t), "XX9DX", &[]).into_iter().map(|k| k.text).collect::<Vec<_>>().join(" ");
         assert_eq!(read("5NNTU"), "5NN TU");
         assert_eq!(read("HL3ANF5NN"), "HL3ANF 5NN");
         assert_eq!(read("BH1RNNBH1RNN"), "BH1RNN BH1RNN");

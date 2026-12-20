@@ -73,6 +73,8 @@ pub struct OnAir {
 pub struct DemoDto {
     /// "pileup" or "single"
     pub kind: &'static str,
+    /// a contest run (worked as "single"): the log carries each station's state
+    pub contest: bool,
     pub my: String,
     pub wpm: f64,
     pub state: String,
@@ -118,6 +120,8 @@ pub fn my_call(s: &str) -> String {
 pub struct DemoRun {
     pub d: Box<Demo>,
     pub few: bool,
+    /// a contest run (ARRL DX CW from Japan; worked with the single decoder, as `few`)
+    pub contest: bool,
     /// where the callsigns come from
     pub calls_from: String,
 }
@@ -127,12 +131,18 @@ impl DemoRun {
     /// few: a quiet frequency, a few callers at a time, worked with the single decoder; else a
     /// pileup worked by the skimmer.
     /// `my`: our call as typed (`my_call`).
-    pub fn new(seed: u64, rate: f64, wpm: f64, few: bool, my: &str, calls: Vec<String>, calls_from: String) -> Self {
+    /// `contest`: a contest run instead (`crate::contest`), worked as `few`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(seed: u64, rate: f64, wpm: f64, few: bool, contest: bool, my: &str, calls: Vec<String>, calls_from: String) -> Self {
         let my = my_call(my);
-        let mut r = if few {
-            DemoRun { d: Box::new(Demo::new(seed, &my, wpm, rate, 4, 3, calls, Pitch::single())), few, calls_from }
+        let few = few || contest;
+        let mut r = if contest {
+            let c = Some(crate::contest::Contest::default());
+            DemoRun { d: Box::new(Demo::with_contest(seed, &my, wpm, rate, 2, 3, calls, Pitch::single(), c)), few, contest, calls_from }
+        } else if few {
+            DemoRun { d: Box::new(Demo::new(seed, &my, wpm, rate, 4, 3, calls, Pitch::single())), few, contest, calls_from }
         } else {
-            DemoRun { d: Box::new(Demo::new(seed, &my, wpm, rate, 60, 10, calls, Pitch::pileup())), few, calls_from }
+            DemoRun { d: Box::new(Demo::new(seed, &my, wpm, rate, 60, 10, calls, Pitch::pileup())), few, contest, calls_from }
         };
         r.d.op.picker.crowd = picker_rule();
         r.d.op.picker.theta = if few { Picker::THETA_SINGLE } else { Picker::THETA_PILEUP };
@@ -160,6 +170,7 @@ impl DemoRun {
         let tail = |n: usize, len: usize| len.saturating_sub(n);
         DemoDto {
             kind: if self.few { "single" } else { "pileup" },
+            contest: self.contest,
             my: op.my.clone(),
             wpm: op.keying.wpm,
             state: serde_json::to_value(op.state).ok().and_then(|v| v.as_str().map(String::from)).unwrap_or_default(),

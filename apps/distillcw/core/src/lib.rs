@@ -3,6 +3,7 @@
 //! `deepcw_distill/qsosim.py: Steer`), checked against it by `tests/golden.rs`
 //! (data from `scripts/make_distillcw_golden.py`).
 
+pub mod contest;
 pub mod decoder;
 pub mod demo;
 pub mod engine;

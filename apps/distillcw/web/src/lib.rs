@@ -47,7 +47,7 @@ enum Source {
     /// a WAV file decoded by the browser, or a sound card: audio comes through `push`
     Wav,
     Device,
-    Demo { seed: u64, rate: f64, wpm: f64, #[serde(default)] few: bool, #[serde(default)] my: String },
+    Demo { seed: u64, rate: f64, wpm: f64, #[serde(default)] few: bool, #[serde(default)] contest: bool, #[serde(default)] my: String },
 }
 
 #[derive(Deserialize)]
@@ -85,9 +85,9 @@ impl Session {
         let source: Source = serde_json::from_str(source).map_err(err)?;
         let s: Settings = serde_json::from_str(settings).map_err(err)?;
         let (demo, band) = match source {
-            Source::Demo { seed, rate, wpm, few, my } => {
-                let d = DemoRun::new(seed, rate, wpm, few, &my, vec![], "made-up calls".into());
-                (Some(d), Some(DemoRun::band(few)))
+            Source::Demo { seed, rate, wpm, few, contest, my } => {
+                let d = DemoRun::new(seed, rate, wpm, few, contest, &my, vec![], "made-up calls".into());
+                (Some(d), Some(DemoRun::band(few || contest)))
             }
             Source::Wav | Source::Device => (None, None),
         };

@@ -50,6 +50,8 @@ fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // the radio's IF filter (pitch, -6 dB width): sets the band and channel count after all flags
     let mut filter: Option<(f64, f64)> = None;
     let mut single_auto = false;
+    let mut contest = false;
+    let mut rate: Option<f64> = None;
     // the demo's call; the app's default is JL1NIE (ui::DEFAULT_MY_CALL), the CLI keeps XX9DX so
     // that the figures in the documents come back
     let mut my = String::from("XX9DX");
@@ -60,6 +62,10 @@ fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             "--no-reset" => reset = None,
             // as the app's Single button on live audio: lock onto whoever sends, follow over by over
             "--single-auto" => single_auto = true,
+            // the demo as an ARRL DX CW run from Japan (core/src/contest.rs; DISTILLCW_CONTEST
+            // sets its assumptions)
+            "--contest" => contest = true,
+            "--rate" => rate = Some(args.next().ok_or("--rate needs callers a minute")?.parse()?),
             "--my" => my = distillcw_core::ui::my_call(&args.next().ok_or("--my needs a call")?),
             "--oracle" => oracle = true,
             "--few" => snp = true,
@@ -97,7 +103,7 @@ fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             "--wpm" => wpm = args.next().ok_or("--wpm needs a speed")?.parse::<f64>()?,
             "--demo" => demo = Some(args.next().ok_or("--demo needs minutes")?.parse::<f64>()?),
             "-h" | "--help" => {
-                println!("usage: distillcw-cli FILE.wav [--model M_stream.onnx] [--single HZ | --single-auto] [--no-reset]\n       distillcw-cli --demo MINUTES [--my CALL] [--few] [--oracle] [--wpm N] [--calls ALLCALL7.TXT] [--rounds tx|gap[:S]] [--seed N]\n       [--score] [--pitch real|legacy] [--span HZ] [--on-frac F] [--callers N]\n       [--crowd HZ] [--crowd-conf C] [--crowd-once] [--prefer-clear] [--reliable-first] [--no-twice] [--conf-first] [--no-late] [--shortcut CONF]\n       [--thresh DB] [--max-ch N] [--bw HZ] [--close-after S] [--band LO HI] [--filter PITCH WIDTH]   (--score: the copy against the truth)\n       (a simulated pileup worked from the skimmer's copy; --few: a few callers, worked in single mode;\n        --rounds: where the picker starts a round of calls: our transmission's end (tx, default) or\n        the first character after S seconds with none on the band (gap, 1.6 s), as a receive-only decoder)");
+                println!("usage: distillcw-cli FILE.wav [--model M_stream.onnx] [--single HZ | --single-auto] [--no-reset]\n       distillcw-cli --demo MINUTES [--my CALL] [--contest] [--rate PER_MIN] [--few] [--oracle] [--wpm N] [--calls ALLCALL7.TXT] [--rounds tx|gap[:S]] [--seed N]\n       [--score] [--pitch real|legacy] [--span HZ] [--on-frac F] [--callers N]\n       [--crowd HZ] [--crowd-conf C] [--crowd-once] [--prefer-clear] [--reliable-first] [--no-twice] [--conf-first] [--no-late] [--shortcut CONF]\n       [--thresh DB] [--max-ch N] [--bw HZ] [--close-after S] [--band LO HI] [--filter PITCH WIDTH]   (--score: the copy against the truth)\n       (a simulated pileup worked from the skimmer's copy; --few: a few callers, worked in single mode;\n        --rounds: where the picker starts a round of calls: our transmission's end (tx, default) or\n        the first character after S seconds with none on the band (gap, 1.6 s), as a receive-only decoder)");
                 return Ok(());
             }
             _ => wav = Some(a),
@@ -123,7 +129,7 @@ fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             None => vec![],
         };
         eprintln!("callsigns: {}", path.as_ref().map(|p| format!("{} from {}", calls.len(), p.display())).unwrap_or("made up".into()));
-        return run_demo(&model, &my, minutes, reset, oracle, wpm, calls, snp, rounds, seed, score, tune, (legacy_pitch, span, on_frac, callers), crowd, shortcut, theta);
+        return run_demo(&model, &my, contest, rate, minutes, reset, oracle, wpm, calls, snp || contest, rounds, seed, score, tune, (legacy_pitch, span, on_frac, callers), crowd, shortcut, theta);
     }
     let wav = wav.ok_or("no input file (distillcw-cli --help)")?;
     let mut src = WavReader::open(&wav)?;
@@ -160,7 +166,7 @@ fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     Ok(())
 }
 
-fn run_demo(model: &str, my: &str, minutes: f64, reset: Option<f64>, oracle: bool, wpm: f64, calls: Vec<String>, few: bool, rounds: distillcw_core::demo::Rounds, seed: u64, score: bool, tune: Config, pitch: (bool, Option<f64>, Option<f64>, Option<usize>), crowd: distillcw_core::demo::Crowd, shortcut: Option<f32>, theta: Option<f32>) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+fn run_demo(model: &str, my: &str, contest: bool, rate: Option<f64>, minutes: f64, reset: Option<f64>, oracle: bool, wpm: f64, calls: Vec<String>, few: bool, rounds: distillcw_core::demo::Rounds, seed: u64, score: bool, tune: Config, pitch: (bool, Option<f64>, Option<f64>, Option<usize>), crowd: distillcw_core::demo::Crowd, shortcut: Option<f32>, theta: Option<f32>) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     use distillcw_core::demo::Demo;
     use distillcw_core::demo::Pitch;
     let mut p = if pitch.0 { Pitch::legacy() } else if few { Pitch::single() } else { Pitch::pileup() };
@@ -171,7 +177,16 @@ fn run_demo(model: &str, my: &str, minutes: f64, reset: Option<f64>, oracle: boo
     let mut e = Engine::new(Model::load(model)?, Config { reset_after: reset, lo, hi, ..tune });
     // few: a quiet frequency worked with the single decoder
     let max = pitch.3.unwrap_or(if few { 3 } else { 10 });
-    let mut d = if few { Demo::new(seed, my, wpm, 2.0, 4, max, calls, p) } else { Demo::new(seed, my, wpm, 6.0, 60, max, calls, p) };
+    let mut d = if contest {
+        // a run: two stations waiting at the start, then `rate` a minute (default 1)
+        let c = distillcw_core::contest::Contest::from_env();
+        eprintln!("contest: {c:?}");
+        Demo::with_contest(seed, my, wpm, rate.unwrap_or(1.0), 2, max, calls, p, Some(c))
+    } else if few {
+        Demo::new(seed, my, wpm, rate.unwrap_or(2.0), 4, max, calls, p)
+    } else {
+        Demo::new(seed, my, wpm, rate.unwrap_or(6.0), 60, max, calls, p)
+    };
     d.set_rounds(rounds);
     d.op.picker.crowd = crowd;
     d.op.shortcut = shortcut;
@@ -250,9 +265,20 @@ fn run_demo(model: &str, my: &str, minutes: f64, reset: Option<f64>, oracle: boo
     for q in d.op.log.iter().filter(|q| !q.ok) {
         println!("BUST {} logged {:<10} sent {:<10} answered by {:<10} at {:.0} Hz", mmss(q.t), q.call, q.sent, q.answered.as_deref().unwrap_or("-"), q.f);
     }
+    for q in d.op.log.iter().filter(|q| q.ok && !q.exch_ok) {
+        println!("EXCH {} logged {:<10} {:<3} at {:.0} Hz", mmss(q.t), q.call, q.exch, q.f);
+    }
     let s = &d.op.stats;
     println!("{:?}", s);
     println!("picker rounds: {:?}, {} rounds, {} of our transmissions", rounds, d.op.picker.n_rounds, d.op.sends.len());
+    if contest {
+        // a QSO counts with the call and the state both right
+        let valid = s.qsos - s.exch_wrong;
+        println!(
+            "{:.0} valid QSO/h ({} logged right, {} busted, {} wrong state, {} ST?, {} lost on the state) in {:.1} min, {:.1} s wall",
+            valid as f64 * 60.0 / minutes, s.qsos, s.busts, s.exch_wrong, s.st_asks, s.exch_lost, minutes, t0.elapsed().as_secs_f64()
+        );
+    }
     println!("{:.0} QSO/h ({} busted) in {:.1} min, {:.1} s wall", s.qsos as f64 * 60.0 / minutes, s.busts, minutes, t0.elapsed().as_secs_f64());
     Ok(())
 }

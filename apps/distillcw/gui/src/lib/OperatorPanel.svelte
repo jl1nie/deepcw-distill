@@ -29,7 +29,7 @@
     <h2>Operator</h2>
     <span class="me mono">{d.my}</span>
     <span class="muted small">{d.wpm.toFixed(0)} wpm</span>
-    <span class="muted small">{d.kind === 'single' ? 'single decoder' : 'skimmer'}</span>
+    <span class="muted small">{d.contest ? 'contest, single decoder' : d.kind === 'single' ? 'single decoder' : 'skimmer'}</span>
     <span class="state {d.state}">{STATE[d.state]}</span>
     <span class="spacer"></span>
     <span class="big mono" title="QSOs an hour so far">{rate.toFixed(0)}<small> QSO/h</small></span>
@@ -45,6 +45,7 @@
   <div class="stats">
     <div><b>{d.stats.qsos}</b><span>QSOs</span></div>
     <div class:bad={d.stats.busts > 0}><b>{d.stats.busts}</b><span>busted</span></div>
+    {#if d.contest}<div class:bad={d.stats.exch_wrong > 0} title="Logged with the right call but the wrong state: lost in log checking"><b>{d.stats.exch_wrong}</b><span>wrong state</span></div>{/if}
     <div><b>{d.stats.agn}</b><span>AGN?</span></div>
     <div><b>{d.stats.partials}</b><span>partial</span></div>
     <div><b>{d.stats.corrections}</b><span>corrected</span></div>
@@ -55,7 +56,7 @@
       <h3>Log <span class="muted" title={d.calls_from}>{d.calls_from.startsWith('made') ? '(made-up calls)' : '(real calls, ALLCALL7)'}</span></h3>
       <div class="list mono" bind:this={logEl}>
         {#each d.log as q, i (i)}
-          <div class="q" class:bust={!q.ok}><span class="muted">{mmss(q.t)}</span> <b>{q.call}</b> <span class="muted">{q.f.toFixed(0)} Hz</span>{#if !q.ok}<span class="tag">bust</span>{/if}</div>
+          <div class="q" class:bust={!q.ok}><span class="muted">{mmss(q.t)}</span> <b>{q.call}</b> {#if d.contest}<b class:wrongst={!q.exch_ok}>{q.exch}</b> {/if}<span class="muted">{q.f.toFixed(0)} Hz</span>{#if !q.ok}<span class="tag">bust</span>{:else if d.contest && !q.exch_ok}<span class="tag">wrong state</span>{/if}</div>
         {:else}
           <div class="muted">no QSOs yet</div>
         {/each}

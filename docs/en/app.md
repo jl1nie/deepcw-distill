@@ -158,6 +158,12 @@ to practise reading a pileup.
   ±30 Hz); the rest spread over ±650 Hz around 850 Hz.
 - **Single**: a few callers (2 a minute) within ±250 Hz of 700 Hz, worked with the single
   decoder.
+- **Contest**: you run in the ARRL International DX CW contest from Japan. Only W/VE
+  stations call (2 a minute, up to 3 at once), at the speeds and strengths the Reverse Beacon
+  Network shows for them in Japan, and send `5NN` and their state or province. The band has
+  noise that rises and falls, static crashes, a fluttery signal now and then, and another JA
+  station running near you. Worked with the single decoder; the log shows each state, and a
+  QSO with the wrong state is marked. If the state is not copied the app asks `ST?`.
 
 The QSO goes CQ → a caller's call → `CALL 5NN` → its report (`5NN TU`, `R 5NN`, …) →
 `TU` (your call every 3–5 QSOs). If you send a call 1–2 characters off, that station sends
