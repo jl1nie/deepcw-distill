@@ -158,6 +158,8 @@ to practise reading a pileup.
   ±30 Hz); the rest spread over ±650 Hz around 850 Hz.
 - **Single**: a few callers (2 a minute) within ±250 Hz of 700 Hz, worked with the single
   decoder.
+- On every demo's band the noise rises and falls, static crashes, and a caller flutters
+  now and then (one in ten; in the contest, east-coast stations).
 - **Contest**: you run in the ARRL International DX CW contest from Japan. Only W/VE
   stations call (2 a minute, up to 3 at once), at the speeds and strengths the Reverse Beacon
   Network shows for them in Japan, and send `5NN` and their state or province. The band has

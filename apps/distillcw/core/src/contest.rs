@@ -14,8 +14,8 @@
 //!   weak tail is extended under the skimmers' limit.
 //!
 //! What the data do not give, and is assumed here (each a field of `Contest`, so it can be
-//! swept): auroral flutter on the polar path to the east coast, the band noise's level steps
-//! and QRN (as `rigsim`'s), and another JA station running inside our passband now and then.
+//! swept): auroral flutter on the polar path to the east coast and another JA station running
+//! near us now and then. The band's noise steps and QRN are every demo's (`demo::Band`).
 
 use crate::demo::Rng;
 
@@ -80,10 +80,6 @@ pub struct Contest {
     pub snr_shift: f64,
     /// share of east-coast callers (W1-4, W8, VE1-3, VE9, VO) with auroral flutter
     pub flutter: f64,
-    /// band noise steps of up to ±6 dB every 10-60 s (rigsim's `noise_steps`)
-    pub steps: bool,
-    /// QRN crashes a second (rigsim: 0.5-4); 0: none
-    pub qrn: f64,
     /// share of the time another JA station runs inside our passband
     pub qrm: f64,
     /// what we send for our power
@@ -92,12 +88,12 @@ pub struct Contest {
 
 impl Default for Contest {
     fn default() -> Self {
-        Self { snr_shift: 6.0, flutter: 0.2, steps: true, qrn: 1.0, qrm: 0.15, power: "100".into() }
+        Self { snr_shift: 6.0, flutter: 0.2, qrm: 0.15, power: "100".into() }
     }
 }
 
 impl Contest {
-    /// `DISTILLCW_CONTEST="key=value,..."` (snr_shift, flutter, steps, qrn, qrm, power) on top
+    /// `DISTILLCW_CONTEST="key=value,..."` (snr_shift, flutter, qrm, power) on top
     /// of the defaults.
     pub fn from_env() -> Self {
         let mut c = Self::default();
@@ -108,8 +104,6 @@ impl Contest {
                 match k.trim() {
                     "snr_shift" => c.snr_shift = f.unwrap_or(c.snr_shift),
                     "flutter" => c.flutter = f.unwrap_or(c.flutter),
-                    "steps" => c.steps = f.is_some_and(|x| x != 0.0),
-                    "qrn" => c.qrn = f.unwrap_or(c.qrn),
                     "qrm" => c.qrm = f.unwrap_or(c.qrm),
                     "power" => c.power = v.trim().to_string(),
                     _ => {}

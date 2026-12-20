@@ -333,14 +333,14 @@ pub struct Human {
     pub cap: f64,
     pub miss: f64,
     /// a fluttery signal (Doppler over 3 Hz) needs this much more, dB: its elements smear
-    /// into a buzz the ear cannot time (optional 5th value; default 0, as before)
+    /// into a buzz the ear cannot time (optional 5th value; default 6)
     pub flutter: f64,
 }
 
 impl Human {
     fn parse(v: &str) -> Option<Self> {
         let x: Vec<f64> = v.split(',').map(|s| s.trim().parse().ok()).collect::<Option<_>>()?;
-        (x.len() == 4 || x.len() == 5).then(|| Self { t: x[0], sep: x[1], cap: x[2], miss: x[3], flutter: x.get(4).copied().unwrap_or(0.0) })
+        (x.len() == 4 || x.len() == 5).then(|| Self { t: x[0], sep: x[1], cap: x[2], miss: x[3], flutter: x.get(4).copied().unwrap_or(6.0) })
     }
 }
 
@@ -524,12 +524,65 @@ pub struct World {
     hiss_r: Rng,
     /// a contest run (None: the DXpedition pileup / single demo)
     pub contest: Option<Contest>,
-    /// contest band noise and the other run station: their own draws, so that the callers are
-    /// the same whatever these are set to
+    /// the band beyond white noise (every demo)
+    pub band: Band,
+    /// band noise and the other run station: their own draws, so that the callers are the
+    /// same whatever these are set to
     noise: NoiseState,
+    /// which callers flutter (`Band::flutter`), and how: its own draws, as `noise`
+    flutter_r: Rng,
 }
 
-/// The contest's band: noise level steps, QRN and another JA station running near us.
+/// The band as every demo hears it, beyond white noise: the noise's level steps, static
+/// crashes, and callers on a polar path with flutter. Drawn from their own generators, so the
+/// callers (calls, levels, pitches, speeds, timing) are the same with any of it on or off.
+#[derive(Debug, Clone)]
+pub struct Band {
+    /// noise steps of up to ±6 dB every 10-60 s (rigsim's `noise_steps`)
+    pub steps: bool,
+    /// static crashes a second, 2-30 ms at 3-20 times the noise (rigsim: 0.5-4); 0: none
+    pub qrn: f64,
+    /// share of callers with flutter (Doppler 5-15 Hz) in the DXpedition demos; the contest
+    /// has its own (`Contest::flutter`, east-coast callers)
+    pub flutter: f64,
+}
+
+impl Default for Band {
+    fn default() -> Self {
+        Self { steps: true, qrn: 1.0, flutter: 0.1 }
+    }
+}
+
+impl Band {
+    /// White noise only (the demo before 2026-12-21).
+    pub fn quiet() -> Self {
+        Self { steps: false, qrn: 0.0, flutter: 0.0 }
+    }
+
+    /// `DISTILLCW_BAND`: "off" (white noise only), or "key=value,..." (steps, qrn, flutter) on
+    /// top of the defaults.
+    pub fn from_env() -> Self {
+        let mut b = Self::default();
+        if let Ok(v) = std::env::var("DISTILLCW_BAND") {
+            if v.trim() == "off" || v.trim() == "0" {
+                return Self::quiet();
+            }
+            for kv in v.split(',').filter(|s| !s.is_empty()) {
+                let Some((k, v)) = kv.split_once('=') else { continue };
+                let f = v.trim().parse::<f64>().ok();
+                match k.trim() {
+                    "steps" => b.steps = f.is_some_and(|x| x != 0.0),
+                    "qrn" => b.qrn = f.unwrap_or(b.qrn),
+                    "flutter" => b.flutter = f.unwrap_or(b.flutter),
+                    _ => {}
+                }
+            }
+        }
+        b
+    }
+}
+
+/// The band's noise (`Band`) and, in the contest, another JA station running near us.
 struct NoiseState {
     r: Rng,
     /// level now and where it goes, dB; next change, s
@@ -603,6 +656,8 @@ impl World {
         }
         let mut w = Self {
             contest,
+            band: Band::from_env(),
+            flutter_r: Rng::new(seed ^ 0xf1_0773),
             noise: NoiseState {
                 r: Rng::new(seed ^ 0xc0_7e57),
                 db: 0.0,
@@ -634,11 +689,14 @@ impl World {
             iff: None,
             hiss_r: Rng::new(seed ^ 0x5eed_0f41),
         };
-        if let Some(c) = &w.contest {
-            let n = &mut w.noise;
+        {
+            let (b, n) = (&w.band, &mut w.noise);
             n.next_step = n.r.uniform(10.0, 60.0);
-            n.next_qrn = if c.qrn > 0.0 { n.r.exponential(1.0 / c.qrn) } else { f64::INFINITY };
-            n.qrm_next_on = if c.qrm > 0.0 { n.r.exponential(QRM_ON_S * (1.0 - c.qrm) / c.qrm) } else { f64::INFINITY };
+            n.next_qrn = if b.qrn > 0.0 { n.r.exponential(1.0 / b.qrn) } else { f64::INFINITY };
+            n.qrm_next_on = match &w.contest {
+                Some(c) if c.qrm > 0.0 => n.r.exponential(QRM_ON_S * (1.0 - c.qrm) / c.qrm),
+                _ => f64::INFINITY,
+            };
         }
         for _ in 0..backlog {
             let c = w.new_caller(0.0);
@@ -664,13 +722,20 @@ impl World {
         let snr = if u < 0.10 { r.uniform(20.0, 32.0) } else if u < 0.30 { r.uniform(-12.0, -3.0) } else { r.uniform(-3.0, 12.0) };
         let f = self.pitch.draw(r);
         let kp = Keying::caller(r);
-        let fade = if r.random() < 0.3 {
+        let mut fade = if r.random() < 0.3 {
             None
         } else {
             let fd = r.uniform(0.05f64.ln(), 1.0f64.ln()).exp();
             Some(Fading::new(r, fd))
         };
-        Caller { call, f, snr, kp, fade, phase: 2.0 * PI * r.random(), leave: t + r.uniform(900.0, 3600.0), worked: false, correcting: false, qth: String::new() }
+        let c = Caller { call, f, snr, kp, fade: None, phase: 2.0 * PI * r.random(), leave: t + r.uniform(900.0, 3600.0), worked: false, correcting: false, qth: String::new() };
+        // a polar path: flutter instead of the slow fading (its own draws: the rest is the same)
+        let fr = &mut self.flutter_r;
+        if fr.random() < self.band.flutter {
+            let fd = fr.uniform(5.0, 15.0);
+            fade = Some(Fading::new(fr, fd));
+        }
+        Caller { fade, ..c }
     }
 
     /// A W/VE station in the contest: RBN's speeds and levels (`contest`), flutter on the polar
@@ -960,9 +1025,7 @@ impl World {
         }
         let n = i1 - self.pos;
         let mut rx: Vec<f32> = (0..n).map(|_| self.r.normal() as f32).collect();
-        if self.contest.is_some() {
-            self.contest_band(&mut rx, t);
-        }
+        self.band_noise(&mut rx, t);
         let mut side = vec![0.0f32; n];
         // our own transmission mutes the receiver (a rig, an SDR alike) until the break-in
         // delay after it; DISTILLCW_RX_DURING_TX=1: the band is heard all along (only a remote
@@ -1041,15 +1104,15 @@ fn is_qrm(who: &str) -> bool {
 const QRM_ON_S: f64 = 240.0;
 
 impl World {
-    /// The contest's band on this block of noise ending at t: level steps, QRN crashes, and the
-    /// other JA station's overs (put on the air as transmissions).
-    fn contest_band(&mut self, rx: &mut [f32], t: f64) {
-        let c = self.contest.clone().expect("a contest");
+    /// The band (`Band`) on this block of noise ending at t: level steps, QRN crashes; in the
+    /// contest also the other JA station's overs (put on the air as transmissions).
+    fn band_noise(&mut self, rx: &mut [f32], t: f64) {
+        let b = self.band.clone();
         let n = rx.len();
         let t0 = t - n as f64 / FS as f64;
         let nz = &mut self.noise;
         // level steps of up to ±6 dB every 10-60 s, about 0.4 s to move (rigsim's noise_steps)
-        if c.steps {
+        if b.steps {
             if t >= nz.next_step {
                 nz.to_db = (nz.to_db + nz.r.uniform(-6.0, 6.0)).clamp(-6.0, 6.0);
                 nz.next_step = t + nz.r.uniform(10.0, 60.0);
@@ -1091,8 +1154,9 @@ impl World {
                     nz.qrn_tail[m] += v;
                 }
             }
-            nz.next_qrn += nz.r.exponential(1.0 / c.qrn);
+            nz.next_qrn += nz.r.exponential(1.0 / b.qrn);
         }
+        let Some(c) = self.contest.clone() else { return };
         // another JA station running 120-230 Hz off our frequency, strong, now and then
         if t >= nz.qrm_next_on && t > nz.qrm_until {
             nz.qrm_until = t + nz.r.uniform(0.5, 1.5) * QRM_ON_S;

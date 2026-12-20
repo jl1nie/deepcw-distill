@@ -364,6 +364,39 @@ down; stations at 0 dB keying `CQ TEST JA1ABC`), H0b, `distillcw-cli`, skimmer:
 - Model steps follow the channels open: the CLI's time for a file fell 4-180 times (on this
   Mac ONNX Runtime runs the model through CoreML, so the times are for comparison only).
 
+## The DXpedition demos on a band like the contest's (2026-12-21)
+
+The contest's band (below) on the pileup and single demos too (`demo::Band`, on by default;
+`DISTILLCW_BAND=off` gives the demo before it, exactly; or `steps=0|1,qrn=PER_S,flutter=SHARE`):
+the noise steps ±6 dB every 10-60 s, a static crash a second (2-30 ms, 3-20 times the noise),
+and 10% of the callers flutter (Doppler 5-15 Hz) in place of their slow fading. These are
+drawn apart from the callers, so the same seed gives the same callers, levels and timing.
+The human model now copies each character against the noise as it is then, and a fluttery
+signal needs 6 dB more (`DISTILLCW_HUMAN`'s fifth value; default 6). Hypothesis: the band
+costs the human more than the app, which hears every caller's level as the band moves.
+
+10 minutes, paired by seed, QSO/h (busted):
+
+| | Pileup (10, seeds 0-29) | Single (3, seeds 0-59) |
+|---|---|---|
+| Ideal (oracle) | 274.0 | 137.2 |
+| Human T −15, quiet band (as before) | 195.4 | 127.4 |
+| Human T −15 | 191.2 (3) | 122.8 (1) |
+| Human T −12 | 187.6 | 114.1 (1) |
+| Human T −9 | 175.6 | 101.1 (4) |
+| The app (H0b), quiet band | 176.2 | 121.8 (1) |
+| **The app (H0b)** | **174.6** | **119.9** (2) |
+
+- The band costs the human 4 QSO/h in either demo and the app 2: within the noise for both
+  (app, band on − off: −1.6, 95% −8.4 to +5.2; −1.9, −8.0 to +4.2).
+- In the pileup the app is 17 under the base human (−26 to −8) and level with T −9. In single
+  mode it is level with the base human (−3, −10 to +4) and above T −12 (+6, −2 to +14).
+- With the human 3-6 dB less sensitive, as the published copy thresholds suggest (see the
+  contest below), the app equals the human in the pileup and is ahead in single mode.
+- The app's run (`distillcw-cli --features tiny --model models/s3/h0/h0.dcwt`) gives the
+  same output as ORT and runs in parallel; ORT through CoreML on a Mac does not (parallel
+  runs hang or print nothing).
+
 ## A contest run: the ARRL DX CW from Japan (2026-12-21)
 
 `distillcw-cli --demo MIN --contest [--rate PER_MIN]` (app: Demo → Contest; assumptions in
@@ -379,7 +412,8 @@ exchange, where a word of two letters is easy to get wrong.
   2500 Hz (−7 dB): a median of +3 dB. 20% of east coast stations flutter (auroral path, 5-15
   Hz Doppler). A station leaves 20-180 s after it arrives unless we are working it.
 - **The band.** The noise steps ±6 dB every 10-60 s; static crashes of 2-30 ms at 3-20 times
-  the noise, one a second; another JA running 120-230 Hz away at 8-25 dB 15% of the time.
+  the noise, one a second (both `demo::Band`, every demo's since); another JA running 120-230
+  Hz away at 8-25 dB 15% of the time.
 - **The exchange.** Replies vary as on the air (`TU 5NN MA`, `R 5NN MA`, `5NN MA MA`, `599
   MA`, …). The app takes a state with a report (`5NN`, or a garbled one such as `F5NN`), or
   the same state twice; else it sends `ST?` (twice at most, then `AGN?`). A QSO counts when
