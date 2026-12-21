@@ -483,6 +483,9 @@ pub struct Caller {
     worked: bool,
     /// we sent its call wrong this QSO: it answers the right call with "TU" alone
     correcting: bool,
+    /// contest: it answered our partial call with its call and exchange; our exchange then
+    /// gets "TU" or "R" back
+    gave_exch: bool,
     /// contest: the state or province it sends (empty otherwise)
     pub qth: String,
 }
@@ -728,7 +731,7 @@ impl World {
             let fd = r.uniform(0.05f64.ln(), 1.0f64.ln()).exp();
             Some(Fading::new(r, fd))
         };
-        let c = Caller { call, f, snr, kp, fade: None, phase: 2.0 * PI * r.random(), leave: t + r.uniform(900.0, 3600.0), worked: false, correcting: false, qth: String::new() };
+        let c = Caller { call, f, snr, kp, fade: None, phase: 2.0 * PI * r.random(), leave: t + r.uniform(900.0, 3600.0), worked: false, correcting: false, gave_exch: false, qth: String::new() };
         // a polar path: flutter instead of the slow fading (its own draws: the rest is the same)
         let fr = &mut self.flutter_r;
         if fr.random() < self.band.flutter {
@@ -764,7 +767,7 @@ impl World {
             let fd = r.uniform(0.05f64.ln(), 1.0f64.ln()).exp();
             Some(Fading::new(r, fd))
         };
-        Caller { call, f, snr, kp, fade, phase: 2.0 * PI * r.random(), leave: t + r.uniform(20.0, 180.0), worked: false, correcting: false, qth }
+        Caller { call, f, snr, kp, fade, phase: 2.0 * PI * r.random(), leave: t + r.uniform(20.0, 180.0), worked: false, correcting: false, gave_exch: false, qth }
     }
 
     /// The band noise's level at t against the nominal, dB (the contest's steps; else 0).
@@ -866,9 +869,13 @@ impl World {
     fn call_round(&mut self, t_end: f64, frag: Option<&str>) {
         self.update_pool(t_end);
         let mut cand = vec![];
+        // contest: a station takes a partial one character off as its own too (it hears what
+        // we sent and knows its call)
+        let contest = self.contest.is_some();
+        let fits = |call: &str, f: &str| call.contains(f) || (contest && partial_fits(call, f));
         for i in 0..self.pool.len() {
             let p = match frag {
-                Some(f) if self.pool[i].call.contains(f) => 0.9,
+                Some(f) if fits(&self.pool[i].call, f) => 0.9,
                 Some(_) => 0.1,
                 None => 0.85,
             };
@@ -886,7 +893,17 @@ impl World {
             // overs) no one started sooner (0.2 s before; user, 2026-12-19)
             let delay = if self.r.random() < 0.03 { self.r.uniform(2.0, 3.5) } else { self.r.uniform(CALL_MIN_S, 1.5) };
             let call = self.pool[ci].call.clone();
-            let text = self.call_text(&call);
+            let qth = self.pool[ci].qth.clone();
+            // contest: a station whose call our partial fits sends its full call and its
+            // exchange (user, 2026-12-21)
+            let text = match frag {
+                Some(f) if !qth.is_empty() && fits(&call, f) => {
+                    self.pool[ci].gave_exch = true;
+                    self.pool[ci].leave = self.pool[ci].leave.max(t_end + 60.0);
+                    if self.r.random() < 0.3 { format!("{call} 5NN {qth} {qth}") } else { format!("{call} 5NN {qth}") }
+                }
+                _ => self.call_text(&call),
+            };
             self.transmit(ci, &text, t_end + delay);
             self.last_cycle.push((t_end + delay, call));
         }
@@ -911,6 +928,9 @@ impl World {
                 // the contest: its report and state; after correcting us, "TU" or "R" with them
                 if std::mem::take(&mut self.pool[ci].correcting) {
                     if self.r.random() < 0.5 { format!("TU 5NN {qth}") } else { format!("R 5NN {qth}") }
+                } else if std::mem::take(&mut self.pool[ci].gave_exch) {
+                    // it has sent its exchange already: it acknowledges ours
+                    ["TU", "R", "R TU"][self.r.below(3)].to_string()
                 } else if self.r.random() < 0.15 {
                     format!("R {call} 5NN {qth}")
                 } else {
@@ -2074,6 +2094,11 @@ pub struct Operator {
     /// contest: the states copied in this QSO so far (each over's), and "ST?" sent in it
     qso_states: Vec<(String, f32)>,
     st_asks: usize,
+    /// contest: our last transmission was a partial call (the station sends its call and
+    /// exchange: wait for the whole over before answering)
+    asked_partial: bool,
+    /// contest: the station's report came with its call, before we sent ours
+    pre_report: bool,
 }
 
 impl Operator {
@@ -2111,6 +2136,8 @@ impl Operator {
             contest: None,
             qso_states: vec![],
             st_asks: 0,
+            asked_partial: false,
+            pre_report: false,
         }
     }
 
@@ -2244,9 +2271,10 @@ impl Operator {
             Some(Advice::Call(k)) => Some(k.clone()),
             _ => None,
         };
-        if !over && call.is_none() {
+        if !over && (call.is_none() || (self.contest.is_some() && self.asked_partial)) {
             return;
         }
+        let asked_partial = std::mem::take(&mut self.asked_partial);
         if let Some(pick) = call {
             if env_flag("DISTILLCW_PICKLAT") {
                 // when the round's callers' calls ended (truth), against when we answer
@@ -2267,6 +2295,18 @@ impl Operator {
             self.corrected = 0;
             self.qso_states.clear();
             self.st_asks = 0;
+            self.pre_report = false;
+            if self.contest.is_some() && asked_partial {
+                // its answer to our partial: call, report and state; keep them for the QSO
+                let near: Vec<(String, f32, bool)> = self
+                    .heard_words(true)
+                    .iter()
+                    .filter(|k| (k.f - pick.f).abs() <= 30.0 && k.t_end >= listen_from - 0.2)
+                    .map(|k| (k.text.clone(), k.conf, REPORT.contains(&k.text.as_str()) || (k.text.len() >= 2 && k.text.chars().all(|c| "5NESIHT9U".contains(c)) && k.text.chars().any(|c| "5N9".contains(c)))))
+                    .collect();
+                self.pre_report = near.iter().any(|x| x.2);
+                self.qso_states = near.into_iter().filter(|x| contest::STATES.contains(&x.0.as_str())).map(|x| (x.0, x.1)).collect();
+            }
             let msg = self.exch_msg(&pick.text);
             let end = self.send(w, &msg, t);
             (self.answer_kind, self.answering) = w.answer(&pick.text, end);
@@ -2302,6 +2342,7 @@ impl Operator {
         if let Some(Advice::Partial(k)) = advice {
             let frag = k.text;
             self.stats.partials += 1;
+            self.asked_partial = true;
             let end = self.send(w, &format!("{frag}?"), t);
             w.call_round(end, Some(&frag));
         } else {
@@ -2429,6 +2470,7 @@ impl Operator {
         // two-letter word is not enough: noise decodes into "TN" or "ND" now and then.
         let n_state = self.qso_states.iter().chain(&st_now).filter(|x| Some(&x.0) == state.as_ref()).count();
         let report_like = got_exch
+            || self.pre_report
             || heard.iter().any(|k| {
                 let w = k.text.as_str();
                 self.lock_f.is_none_or(|f| (k.f - f).abs() <= 30.0) && w.len() >= 2 && garbled_report(w) && w.chars().any(|c| "5N9".contains(c))
@@ -2443,7 +2485,11 @@ impl Operator {
         let state_conf = self.qso_states.iter().chain(&st_now).filter(|x| Some(&x.0) == state.as_ref()).map(|x| x.1).fold(0.0f32, f32::max);
         let sure = state_conf >= env_f("DISTILLCW_STATE_SURE", STATE_SURE as f64) as f32 && got_exch;
         let confirmed = state.is_some() && (n_state >= 2 || (fits && (report_like || self.st_asks > 0)) || sure);
-        let got_full = if self.contest.is_some() { confirmed || (state.is_some() && self.st_asks >= ST_ASKS) } else { got_exch };
+        // (after its exchange came first, its acknowledgement of ours is still needed)
+        // ("TU", "R": anything else may be its call sent back, correcting ours)
+        let acked = !self.pre_report
+            || heard.iter().any(|k| self.lock_f.is_none_or(|f| (k.f - f).abs() <= 30.0) && ["TU", "R", "RR", "QSL"].contains(&k.text.as_str()));
+        let got_full = if self.contest.is_some() { (confirmed || (state.is_some() && self.st_asks >= ST_ASKS)) && acked } else { got_exch };
         let early = early && corr.is_none();
         // a call-like word near ours came back with the report but could not be read (unsure,
         // or 3 off: "JI4LT 5NN" copied "2I4LT 5NN" after we sent JI4R): send ours again to
@@ -2609,6 +2655,15 @@ impl Operator {
             self.state = State::Calls;
         }
     }
+}
+
+/// A partial call one character off a part of `call` (3 characters or more).
+fn partial_fits(call: &str, frag: &str) -> bool {
+    let (c, f): (Vec<char>, Vec<char>) = (call.chars().collect(), frag.chars().collect());
+    if f.len() < 3 || f.len() > c.len() {
+        return false;
+    }
+    c.windows(f.len()).any(|w| w.iter().zip(&f).filter(|(a, b)| a != b).count() <= 1)
 }
 
 /// Contest: a state copied at least this sure needs no other check (outside the call area).
@@ -2785,6 +2840,7 @@ mod tests {
 
     #[test]
     fn calls_and_fragments() {
+        assert!(partial_fits("AG6QMX", "J6QM") && partial_fits("KU0ZK", "0ZK") && !partial_fits("KU0ZK", "0Z") && !partial_fits("WD0XZV", "KN4"));
         assert!(is_call("JA1ABC", "XX9DX"));
         assert!(is_call("7L2GQD/P", "XX9DX"));
         assert!(!is_call("5NN", "XX9DX"));

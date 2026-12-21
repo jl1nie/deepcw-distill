@@ -518,6 +518,29 @@ minute (busted, wrong state; `ST?`, `AGN?`, wrong picks):
   its confidence is low where the human's ear is not. That is for the model (training on
   contest speeds, static and flutter), or for a list of active calls (the contesters' super
   check partial), which the demo's operator does not use.
+- Held out (seeds 100-129, not used to choose these rules): the app gains nothing (−2.2,
+  95% −8.6 to +4.3) and is 18 under the base human; wrong picks 128 → 63 and `ST?` 241 → 104
+  hold. Rules are chosen on seeds 0-29 and reported on seeds from 100 on since.
+
+### A partial call answered with the call and the exchange (2026-12-21)
+
+In the contest a station answers our partial call (`0ZK?`) with its whole call and its
+exchange (`KU0ZK 5NN IA`), and answers our exchange with `TU` or `R` (user, 2026-12-21). It
+takes a partial one character off a part of its call as its own (`J6QM?` → AG6QMX). Our
+operator waits for that whole over, answers with `KU0ZK 5NN ATT`, keeps the state it heard,
+and logs on `TU`, `R` or `QSL` only: anything else may be its call sent back to correct
+ours. Held-out seeds 100-129, 2 a minute:
+
+| | Before | After |
+|---|---|---|
+| Human T −15 | 104.7 (4 busted) | 99.5 (3) |
+| **The app (H0b)** | **86.3** (7) | **87.7** (9) |
+
+- The app: +1.4 (95% −5.7 to +8.8); the human: −5.2 (−10.3 to −0.3): waiting for the whole
+  reply to a partial costs the one who used to answer at once. App − human: −11.8.
+- A first version took any word after our exchange as the station's acknowledgement: +6.5
+  for the app, with 13 busted QSOs instead of 7 (its call sent back, correcting a call we
+  had cut short, was logged as `TU`).
 
 ## CoreS3: both sides of a QSO, and the caller after our CQ, without a tap (2026-12-19)
 
