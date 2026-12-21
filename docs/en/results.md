@@ -722,8 +722,17 @@ both are turned into SNR in 2500 Hz. Reported less true, median (10-90 %), runne
 | 20-30 dB | +2.7 | -0.1 (-0.8 to +0.4) | +0.1 (-0.7 to +0.7) |
 | 30+ dB | -3.8 | +0.3 (-0.4 to +0.5) | +0.3 (-0.3 to +0.4) |
 
-A caller is on the runner's channel, so his spot carries the runner's SNR; taking the power only
-while he sends would fix that.
+A caller is on the runner's channel, so at first his spot carried the runner's SNR (+15 dB too
+high under +10 dB, the runner's level). Each spot's SNR is now taken over the steps while the
+call was sent, from the decoder's character times (`CharEvent`, `call_snr_db`): from the output
+of the character before it (a character is output at its end, and a slow `J` lasts over a
+second) to its own last one. Of the call's last two copies the earlier is taken: a caller's call
+is copied first from him and then from the runner answering (`JH1XYZ 5NN 10H`), a runner's every
+copy is his own. On the same 1.5 minutes, reported less true, median (10-90 %), callers: under
++10 dB +0.5 (-1.9 to +10.2; before +15.0), 10-20 dB +0.2 (-0.6 to +0.9), 20-30 dB -0.6 (-5.8
+to +0.5), 30+ dB -0.2 (-2.2 to +0.4); runners as before (medians within 0.2 dB). The tails are
+stations in a fade while they sent (a caller sends a second or two; the truth is the unfaded
+level) and callers sending together.
 
 ## CoreS3: both sides of a QSO, and the caller after our CQ, without a tap (2026-12-19)
 

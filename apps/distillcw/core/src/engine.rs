@@ -119,8 +119,9 @@ pub struct Channel {
     pub t0: f64,
     /// (stream time, carrier power) every step, last 30 s
     pub nb_hist: std::collections::VecDeque<(f64, f64)>,
-    /// the channel filter's mean |y|^2 every step (incoherent, `Steer::power`), last 30 s
-    pub pw_hist: std::collections::VecDeque<f64>,
+    /// the channel filter's mean |y|^2 every step (incoherent, `Steer::power`), last 30 s:
+    /// (stream time of the input the step's output ends at, the filter's delay taken off, power)
+    pub pw_hist: std::collections::VecDeque<(f64, f64)>,
 }
 
 impl Channel {
@@ -468,6 +469,7 @@ impl Engine {
             if self.tx.on {
                 // our own transmission is no level of the station's
                 ch.nb_hist.pop_back();
+                ch.pw_hist.pop_back();
             }
         }
         self.cur = 0;
@@ -962,7 +964,7 @@ fn feed(ch: &mut Channel, x: &[f32], t: f64) -> Result<(), Error> {
     }
     ch.level_db = 10.0 * (ch.nb.iter().copied().fold(0.0, f64::max) + 1e-12).log10();
     ch.nb_hist.push_back((t, nb));
-    ch.pw_hist.push_back(ch.st.power);
+    ch.pw_hist.push_back((t - ch.st.delay, ch.st.power));
     while ch.pw_hist.len() > 300 {
         ch.pw_hist.pop_front();
     }

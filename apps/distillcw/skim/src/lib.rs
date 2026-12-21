@@ -25,9 +25,38 @@ pub struct Skimmer {
     fs: f64,
     /// IQ samples since the channels were last read
     since: usize,
+    /// every open channel's characters of the last minute, with the stream time each was decoded
+    /// at (`CharEvent`, `Channel::frame_time`)
+    chars: std::collections::HashMap<(usize, u64), std::collections::VecDeque<(f64, String)>>,
 }
 
-/// A channel's SNR in 2500 Hz, dB, given the band's noise (`Skimmer::band_noise`).
+/// The SNR of the station that sent `call` on this channel: as [`snr_db`], but over the steps
+/// while the call was sent, from the characters' times, so that a caller on a runner's channel
+/// gets his own and not the runner's. Of its last two copies the earlier is taken: a caller's
+/// call is copied first from him and then from the runner answering (`JH1XYZ 5NN 10H`), a
+/// runner's every copy is his own. The span runs from the output of the character before it
+/// (a character is output at its end; a slow `J` lasts over a second) to its own last one.
+/// `None` when the call is not among the characters kept.
+pub fn call_snr_db(ch: &Channel, chars: &std::collections::VecDeque<(f64, String)>, call: &str, noise_var: Option<f64>) -> Option<f64> {
+    let var = noise_var?;
+    // the characters as one string (spaces dropped), each byte with its event's index
+    let mut text = String::new();
+    let mut idx = vec![];
+    for (k, (_, c)) in chars.iter().enumerate().filter(|(_, (_, c))| c.trim() != "") {
+        text += c;
+        idx.extend(std::iter::repeat_n(k, c.len()));
+    }
+    let found: Vec<(usize, usize)> = text.match_indices(call).map(|(i, m)| (idx[i], idx[i + m.len() - 1])).collect();
+    let &(first, last) = found.get(found.len().checked_sub(2).unwrap_or(0))?;
+    let a = if first > 0 { chars[first - 1].0 } else { chars[first].0 - 1.0 };
+    let b = chars[last].0;
+    // a step counts when it lies within the span (it ends at its time and lasts 0.1 s)
+    let peak = ch.pw_hist.iter().filter(|(t, _)| *t - 0.1 >= a - 0.05 && *t <= b + 0.05).map(|x| x.1).fold(0.0, f64::max) - var * ch.noise_gain();
+    (peak > 0.0).then(|| 10.0 * (2.0 * peak / (var * 2500.0 / 1600.0)).log10())
+}
+
+/// A channel's SNR in 2500 Hz, dB, given the band's noise (`Skimmer::band_noise`): the
+/// strongest station heard on it in the last 10 s (the fallback of [`call_snr_db`]).
 ///
 /// The channel filter's mean |y|² every 0.1 s step (`Channel::pw_hist`): a carrier of amplitude
 /// A held down a whole step gives (A/2)² wherever it is in the filter, noise of variance σ²
@@ -42,14 +71,19 @@ pub fn snr_db(ch: &Channel, noise_var: Option<f64>) -> Option<f64> {
     if n < 10 {
         return None;
     }
-    let peak = ch.pw_hist.iter().skip(n.saturating_sub(100)).copied().fold(0.0, f64::max) - var * ch.noise_gain();
+    let peak = ch.pw_hist.iter().skip(n.saturating_sub(100)).map(|x| x.1).fold(0.0, f64::max) - var * ch.noise_gain();
     (peak > 0.0).then(|| 10.0 * (2.0 * peak / (var * 2500.0 / 1600.0)).log10())
 }
 
 impl Skimmer {
     /// IQ at `fs` S/s centred on `centre_hz`; channels opened in `lo_hz..hi_hz`.
     pub fn new(model: Arc<Model>, cfg: Config, fs: u32, centre_hz: f64, lo_hz: f64, hi_hz: f64, threads: usize) -> Result<Self, Error> {
-        Ok(Self { wide: Wide::new(model, cfg, fs, centre_hz, lo_hz, hi_hz)?, spotter: Spotter::new(), threads, fs: fs as f64, since: 0 })
+        let mut wide = Wide::new(model, cfg, fs, centre_hz, lo_hz, hi_hz)?;
+        // every character's time, for the SNR of the station that sent a call
+        for s in wide.subs.iter_mut() {
+            s.engine.record_events = true;
+        }
+        Ok(Self { wide, spotter: Spotter::new(), threads, fs: fs as f64, since: 0, chars: Default::default() })
     }
 
     /// Push IQ; the spots found in what was copied since the last read (every 0.25 s of IQ).
@@ -90,17 +124,31 @@ impl Skimmer {
     fn read(&mut self) -> Vec<Spot> {
         let mut out = vec![];
         let noise = self.band_noise();
+        let mut seen = std::collections::HashSet::new();
         self.spotter.begin();
         for i in 0..self.wide.subs.len() {
             let rf: Vec<f64> = self.wide.subs[i].engine.channels.iter().map(|ch| self.wide.rf(i, ch.f)).collect();
             let s = &mut self.wide.subs[i];
-            for (ch, hz) in s.engine.channels.iter().zip(rf) {
-                out.extend(self.spotter.feed((i, ch.id), hz, snr_db(ch, noise), &ch.lines));
+            for (ch, hz) in s.engine.channels.iter_mut().zip(rf) {
+                let log = self.chars.entry((i, ch.id)).or_default();
+                let ev = ch.dec.events.as_mut().map(std::mem::take).unwrap_or_default();
+                for e in ev {
+                    log.push_back((ch.frame_time(e.frame), e.ch));
+                }
+                while log.len() > 1 && log.back().unwrap().0 - log.front().unwrap().0 > 60.0 {
+                    log.pop_front();
+                }
+                for mut sp in self.spotter.feed((i, ch.id), hz, None, &ch.lines) {
+                    sp.snr_db = call_snr_db(ch, log, &sp.call, noise).or_else(|| snr_db(ch, noise));
+                    out.push(sp);
+                }
+                seen.insert((i, ch.id));
             }
             // closed channels' text was read while they were open
             s.engine.closed.clear();
         }
         self.spotter.end();
+        self.chars.retain(|k, _| seen.contains(k));
         out.sort_by(|a, b| a.t.total_cmp(&b.t));
         out
     }
