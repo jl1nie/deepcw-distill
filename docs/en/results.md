@@ -819,6 +819,39 @@ cores busy on average, against 3.7 now). Without AVX2 (older Atoms such as the J
 would be slower than 0.4.0 (0.8 times). The spots differ by a few a band, as float32 and int8 do
 (a CQ mark, a spot 0.1 kHz off, one or two on only one side).
 
+### Speed on x86: threads, filters, SSSE3 (2026-12-22)
+
+Profiled on the Ryzen 7 3700X ([issue #1](https://github.com/jl1nie/deepcw-distill/issues/1)),
+then changed so that every result stays the same to the bit:
+
+- **Threads.** `Wide::run` gave each thread a fixed share of the 103 sub-bands, and the busy ones
+  sit together (7.010-7.040 MHz): 9 threads kept 3.7 cores busy. Each thread now takes the next
+  sub-band, the costliest of the last round first. `distillcw-skim` takes half the logical CPUs
+  by default and never all of them (`--threads` is held to all but one): a logger on the same PC
+  stalls when every core is busy.
+- **Int8 products.** A row of the weights against four input rows at once (`a` loaded and made
+  |a| once, one horizontal sum for the four). New paths, chosen at run time and each checked at
+  start-up against the plain products: SSSE3 with SSE4.1/4.2 (the Atoms without AVX2: J4125,
+  N5105, N6005) and AVX-VNNI (`vpdpbusd`: the N100; not run here, so the check guards it).
+  `DISTILLCW_SIMD=off|vnni|avx2|ssse3`.
+- **SiLU** after the feed-forward layers in eight (AVX2) or four (SSE4.1) lanes, the same
+  operations as distillcw-tiny's own `exp` (`set_silu`; without it, as on the CoreS3, nothing
+  changes).
+- **Filters.** The channel filter (`Steer`) and the sub-band filter compute eight outputs at
+  once, each with its own sum in its own order (`core/src/fir.rs`).
+
+The same three five-minute bands, 9 threads; the spots are the same line for line as before:
+
+| | 0.4.0 | before | now, SSSE3 | now, AVX2 |
+|---|---|---|---|---|
+| Time | 112-114 s | 62-69 s | 32-33 s | 27.5-27.8 s |
+| CPU time | 206-209 s | 236-253 s | 230-235 s | 195-197 s |
+
+On 3 threads (an N100 has 4 cores) the 1.5 minutes went from 35.5 s to 14.8 s with AVX2, 17.1 s
+with SSSE3 and 45 s with the plain products. Without AVX2 the skimmer is now 3.5 times as fast as
+0.4.0 (SSSE3 forced on this CPU). Built for x86-64-v3 as a whole (AVX2 and FMA everywhere) it
+ran 10% faster again with the same spots; the release stays built for plain x86-64.
+
 ### The apps on int8, without ONNX Runtime
 
 The app, the command line and the web version then left ONNX Runtime too: all run H0b's `.dcwt`

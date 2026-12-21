@@ -174,8 +174,13 @@ digital zero, with no sidetone) and comes back the break-in delay after our last
   that in int8 (the skimmer ran twice as fast). A single-station logger needs no tuning.
 - **A skimmer** runs one decoder per open channel. In int8, the 90 runners of an ALL JA peak
   (176-191 channels open) ran 4.5 times real time on 3 threads of an Apple M5 [The contest's
-  peak]. On x86-64 with AVX2 the int8 products use AVX2 (chosen at run time); an Intel N100
-  should keep real time on 3 threads, but that is not measured.
+  peak]. On x86-64 the int8 products and the SiLU use the best of AVX-VNNI, AVX2 and SSSE3 the
+  CPU has, each checked against the plain ones at start-up (`DISTILLCW_SIMD=off|vnni|avx2|ssse3`).
+  On a Ryzen 7 3700X five minutes of an 80-runner band took 28 s on 9 threads with AVX2, 32 s
+  with SSSE3 [Speed on x86]; an Intel N100 is not measured.
+- **Leave the logger a core.** `distillcw-skim` takes half the logical CPUs by default and
+  never all of them (`--threads`): a logger on the same PC stalls when every core is busy. The
+  C API starts no threads: each receiver runs on the thread that pushes to it.
 - **Never run the model in the audio callback.** Queue the samples and push them from a
   worker; a callback that overruns drops audio (section 3). The skimmer spreads its
   sub-bands over threads; within one `Engine`, channels run in turn.

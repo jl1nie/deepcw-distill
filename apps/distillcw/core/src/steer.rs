@@ -11,6 +11,8 @@ pub struct Steer {
     pub f: f64,
     out_pitch: f64,
     h: Vec<f32>,
+    /// `h` in the order the products are summed (oldest sample first, the taps reversed)
+    taps: crate::fir::Taps,
     hist: Vec<Complex<f32>>,
     ph_in: f64,
     ph_out: f64,
@@ -52,6 +54,7 @@ impl Steer {
         Self {
             f,
             out_pitch,
+            taps: crate::fir::Taps::new((0..taps).map(|k| (k, h[taps - 1 - k] as f32))),
             h: h.into_iter().map(|v| v as f32).collect(),
             hist: vec![Complex::new(0.0, 0.0); taps - 1],
             ph_in: 0.0,
@@ -79,14 +82,8 @@ impl Steer {
             zz.push(Complex::new(c.re as f32, c.im as f32));
         }
         self.ph_in = (self.ph_in + w_in * x.len() as f64).rem_euclid(2.0 * PI);
-        let y: Vec<Complex<f32>> = (0..x.len())
-            .map(|i| {
-                zz[i..i + taps]
-                    .iter()
-                    .zip(self.h.iter().rev())
-                    .fold(Complex::new(0.0f32, 0.0f32), |acc, (a, &b)| acc + a * b)
-            })
-            .collect();
+        let mut y: Vec<Complex<f32>> = Vec::new();
+        self.taps.run(&zz, x.len(), &mut y);
         self.hist = zz[zz.len() - (taps - 1)..].to_vec();
         let mean = y.iter().fold(Complex::new(0.0f32, 0.0f32), |a, b| a + b) / y.len() as f32;
         self.power = y.iter().map(|c| c.norm_sqr() as f64).sum::<f64>() / y.len() as f64;

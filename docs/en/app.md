@@ -277,7 +277,7 @@ and point the logger's telnet cluster at the PC, port 7300. The options:
 | `--gain N` | as it is | the device's gain index, if the server lets this client set it |
 | `--call CALL` | `JL1NIE` | your call, in the spots as `CALL-#` |
 | `--port N` | `7300` | the telnet port; `0` for none |
-| `--threads N` | all cores but one | |
+| `--threads N` | half the logical CPUs | never more than all but one: a logger on the same PC stalls when every core is busy |
 | `--float` | | the model in float32 (int8 by default: twice as fast, the same copy) |
 | `--iq FILE --iq-fs HZ --iq-centre KHZ` | | a recording (raw complex float32) instead of a server; `--realtime` plays it at its own pace |
 

@@ -75,15 +75,24 @@ pub fn snr_db(ch: &Channel, noise_var: Option<f64>) -> Option<f64> {
     (peak > 0.0).then(|| 10.0 * (2.0 * peak / (var * 2500.0 / 1600.0)).log10())
 }
 
+/// The threads to run on: by default half the logical CPUs, and never all of them (a logger on
+/// the same PC stalls when every core is busy): at most all but one.
+pub fn threads(asked: Option<usize>) -> usize {
+    let cpus = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let most = cpus.saturating_sub(1).max(1);
+    asked.unwrap_or(cpus / 2).clamp(1, most)
+}
+
 impl Skimmer {
-    /// IQ at `fs` S/s centred on `centre_hz`; channels opened in `lo_hz..hi_hz`.
+    /// IQ at `fs` S/s centred on `centre_hz`; channels opened in `lo_hz..hi_hz`; `threads` is
+    /// held to [`threads`]' most.
     pub fn new(model: Arc<Model>, cfg: Config, fs: u32, centre_hz: f64, lo_hz: f64, hi_hz: f64, threads: usize) -> Result<Self, Error> {
         let mut wide = Wide::new(model, cfg, fs, centre_hz, lo_hz, hi_hz)?;
         // every character's time, for the SNR of the station that sent a call
         for s in wide.subs.iter_mut() {
             s.engine.record_events = true;
         }
-        Ok(Self { wide, spotter: Spotter::new(), threads, fs: fs as f64, since: 0, chars: Default::default() })
+        Ok(Self { wide, spotter: Spotter::new(), threads: crate::threads(Some(threads)), fs: fs as f64, since: 0, chars: Default::default() })
     }
 
     /// Push IQ; the spots found in what was copied since the last read (every 0.25 s of IQ).

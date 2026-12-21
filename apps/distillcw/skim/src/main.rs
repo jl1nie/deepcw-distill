@@ -2,7 +2,7 @@
 //!
 //!     distillcw-skim --spyserver HOST:PORT [--span 7000 7060] [--centre KHZ] [--gain N]
 //!     distillcw-skim --iq FILE.cf32 [--iq-fs 114000] [--iq-centre 7030] [--realtime]
-//!       [--call JL1NIE] [--port 7300] [--threads N] [--model PATH.dcwt (default: the one built in)]
+//!       [--call JL1NIE] [--port 7300] [--threads N (default: half the CPUs; at most all but one)] [--model PATH.dcwt (default: the one built in)]
 //!       [--float (the model in float32; int8 by default, twice as fast)]
 //!
 //! Spots go to stdout and, in the DX cluster's format, to every logger connected over telnet
@@ -32,7 +32,7 @@ struct Args {
     model: Option<String>,
     /// a .dcwt model in float32 rather than int8
     float: bool,
-    threads: usize,
+    threads: Option<usize>,
 }
 
 fn usage() -> ! {
@@ -54,7 +54,7 @@ fn args() -> Args {
         port: 7300,
         model: None,
         float: false,
-        threads: std::thread::available_parallelism().map_or(4, |n| n.get().saturating_sub(1).max(1)),
+        threads: None,
     };
     let v: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
@@ -77,7 +77,7 @@ fn args() -> Args {
             "--port" => a.port = next(&mut i).parse().unwrap_or_else(|_| usage()),
             "--model" => a.model = Some(next(&mut i)),
             "--float" => a.float = true,
-            "--threads" => a.threads = next(&mut i).parse().unwrap_or_else(|_| usage()),
+            "--threads" => a.threads = Some(next(&mut i).parse().unwrap_or_else(|_| usage())),
             _ => usage(),
         }
         i += 1;
@@ -166,7 +166,7 @@ fn main() -> Result<(), Error> {
 }
 
 fn new_skimmer(a: &Args, model: std::sync::Arc<Model>, fs: u32, centre: f64) -> Result<Skimmer, Error> {
-    let sk = Skimmer::new(model, Config::default(), fs, centre, a.span.0, a.span.1, a.threads)?;
+    let sk = Skimmer::new(model, Config::default(), fs, centre, a.span.0, a.span.1, distillcw_skim::threads(a.threads))?;
     let w = &sk.wide;
     eprintln!(
         "{} S/s at {:.3} MHz: {} sub-bands {:.1} Hz apart, {:.3}-{:.3} MHz, {} threads",
@@ -176,7 +176,7 @@ fn new_skimmer(a: &Args, model: std::sync::Arc<Model>, fs: u32, centre: f64) -> 
         w.plan.spacing,
         (w.subs.first().unwrap().centre_hz - w.plan.spacing / 2.0) / 1e6,
         (w.subs.last().unwrap().centre_hz + w.plan.spacing / 2.0) / 1e6,
-        a.threads
+        distillcw_skim::threads(a.threads)
     );
     Ok(sk)
 }
