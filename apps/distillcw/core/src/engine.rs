@@ -975,7 +975,10 @@ const SIDEBAND_DB: f64 = 10.0;
 /// 1/T (28 Hz at 33 wpm) with a lobe between: a strong station's lobes stand over the detector's
 /// threshold for hundreds of Hz, each a peak, and the channel put on one copies its keying clicks.
 /// The two sides match within 0.2 dB on synthetic 19-30 dB stations; a station of its own 100-250
-/// Hz away stood 9-10 dB over its mirror.
+/// Hz away stood 9-10 dB over its mirror. Near the noise the two sides of a lobe can differ by
+/// more (the cross term of lobe and noise), and a lobe just over the threshold now and then opens
+/// a channel; a tolerance following that spread dropped weak contest callers too (results.md), so
+/// it stays here.
 const SIDEBAND_SYM_DB: f64 = 3.0;
 
 /// Whether the sidelobe rule is on (`DISTILLCW_SIDEBAND=off`: every peak kept, as before

@@ -600,6 +600,24 @@ The demos, rule on against off (seeds 100-129): pileup 169.8 / 170.2 QSO/h (-0.4
 the same); busts 1/0, 1/0 and 9/9. No station there is strong enough over its neighbours for
 the rule to matter much.
 
+Other synthetic bands (seeds 2-5, 30, 30, 30 and 60 stations): other channels 18, 20, 26, 27
+without the rule, 0, 1, 1, 0 with it; the calls missed (one in three of them) were the same
+either way, each a station within 7-18 Hz of a stronger one.
+
+The few left are lobes just over the threshold. A 12 dB station's lobe 95 Hz off was 2 dB over
+the noise on the minute's average and the same on both sides, but in one 1.5 s look it read 4
+dB over its mirror: there a bin's estimate is |S + n|², whose cross term 2 Re(S n*) is no more
+symmetric than the noise, and over 15 segments it spreads by sqrt(N² + 2SN) / (sqrt(15) (S + N)),
+about 1 dB where S = N; of the 4300 peaks judged in that minute some differ by three of those.
+A tolerance following that spread (4 of them, about 5 dB near the noise) left no other channel
+on any of the five bands, but cost the contest demo 2.6 valid QSO/h (-5.1 to -0.1; four seeds
+lost 12-27, one with 15 CQs unanswered while callers were there): a caller is weak too (median
++3 dB), and near a strong signal it read as a lobe. Near the noise one 1.5 s look cannot tell
+a weak station from a lobe, and a longer look comes too late for a caller who sends for 2-3 s;
+a missed caller costs a QSO, a lobe's channel only some nonsense the picker passes over, so the
+tolerance stays 3 dB. Opening such a peak at once and closing it when a longer look finds its
+mirror would remove those too.
+
 ## CoreS3: both sides of a QSO, and the caller after our CQ, without a tap (2026-12-19)
 
 The operator decides the CoreS3's station (design A: no switch mid-QSO), but the user found
