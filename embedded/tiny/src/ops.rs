@@ -28,9 +28,9 @@ const L: usize = 8;
 
 /// [`linear`] for the frames in whole groups of four; returns how many it did. Each weight row
 /// is read once per four frames, and each of the four sums is kept in `L` lanes, which the
-/// compiler maps onto SIMD registers (the four scalar sums of [`dot_plain`] stay scalar, as
-/// floats may not be reordered). The order of the additions differs from `dot_plain`'s, so the
-/// results differ in the last bits.
+/// compiler maps onto SIMD registers (four scalar sums, as before 2026-12-21, stayed scalar, as
+/// floats may not be reordered). The order of the additions is not the device product's, so the
+/// results differ from it in the last bits.
 fn linear4(w: &[f32], b: &[f32], xs: &[f32], rows: usize, din: usize, dout: usize, y: &mut [f32]) -> usize {
     let main = din / L * L;
     let mut t = 0;
@@ -448,25 +448,6 @@ pub fn dot_lanes(a: &[f32], b: &[f32]) -> f32 {
     s
 }
 
-#[inline]
-pub fn dot_plain(a: &[f32], b: &[f32]) -> f32 {
-    // four partial sums: lets the compiler keep several multiply-adds in flight
-    let n = a.len();
-    let (mut s0, mut s1, mut s2, mut s3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
-    let mut i = 0;
-    while i + 4 <= n {
-        s0 += a[i] * b[i];
-        s1 += a[i + 1] * b[i + 1];
-        s2 += a[i + 2] * b[i + 2];
-        s3 += a[i + 3] * b[i + 3];
-        i += 4;
-    }
-    while i < n {
-        s0 += a[i] * b[i];
-        i += 1;
-    }
-    (s0 + s1) + (s2 + s3)
-}
 
 /// LayerNorm over the last axis (eps 1e-5), in place, for `rows` rows of `d`.
 pub fn layer_norm(x: &mut [f32], rows: usize, d: usize, g: &[f32], b: &[f32]) {
