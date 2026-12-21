@@ -764,6 +764,8 @@ name = "distillcw-cli"
 version = "0.3.0"
 dependencies = [
  "distillcw-core",
+ "hound",
+ "num-complex",
 ]
 
 [[package]]

@@ -8,6 +8,8 @@ publish = false
 description = "DistillCW on the command line: decode a WAV file and print each channel's text, or run the demo headless."
 
 [dependencies]
+num-complex = "0.4"
+hound = "3.5"
 distillcw-core = { path = "../core" }
 
 [features]

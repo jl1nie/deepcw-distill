@@ -223,6 +223,7 @@ Changes apply at the next Start.
 ```bash
 cd apps/distillcw
 cargo run --release -p distillcw-cli -- recording.wav       # command line: decode a WAV per station
+cargo run --release -p distillcw-cli -- --iq band.cf32      # every station of a recorded IQ stream (40 m: 114 kS/s at 7.030 MHz)
 cd gui && npm install && npx tauri build                    # the app (Windows: NSIS installer, macOS: dmg)
 npx tauri build --no-bundle                                 # Linux: just the program, target/release/distillcw
 ```

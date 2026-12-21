@@ -545,6 +545,61 @@ ours. Held-out seeds 100-129, 2 a minute:
 - With 2 characters enough (as now): the app 89.4 (8 busted), +1.7 on one character off
   (95% −3.3 to +6.2); the human 99.1 (−0.4). App − human: −9.7 (−17.9 to −0.7).
 
+## The whole 40 m CW band from one IQ stream (2026-12-21)
+
+A receiver serving IQ (a SpyServer's Airspy HF+ at 912 kS/s / 8 = 114 kS/s, centred on 7.030
+MHz) holds 7.000-7.060 MHz, where the RBN's JA skimmers spotted up to 71 calling stations in 10
+minutes of the 2026 ARRL DX CW. `distillcw_core::wide` cuts it into sub-bands with a polyphase
+filter bank (the one of mfsk-core's `iq/pfb.rs`, by the same author, relicensed MIT), 4x
+oversampled: 192 sub-bands 593.75 Hz apart, each at 2375 Hz. Each sub-band goes to 3200 Hz,
+through a sharp filter (flat ±650 Hz, 70 dB down from ±750) and up to 850 Hz as real audio,
+the input of an unchanged `Engine` in skimmer mode: 103 of them for the 60 kHz. Each opens
+channels only in its own 594 Hz, so a station is decoded once; its detector sees 350 Hz past
+that (`Config::look`), so it can tell a strong neighbour's skirts and sidelobes (below) for what
+they are. `distillcw-cli --iq FILE.cf32 [--iq-fs HZ] [--iq-centre HZ] [--iq-span LO HI]
+[--threads N]` reads raw float32 IQ; `cargo run --example synth_iq` writes a synthetic band and
+its truth.
+
+Synthetic 60 s, 30 stations at -3 to +20 dB (in 2500 Hz) and 18-35 wpm calling CQ, every fourth
+within 15 Hz of a sub-band boundary; H0b (tiny), this Mac (M5):
+
+| | Calls copied | Copied twice | Other channels | CPU, one thread |
+|---|---|---|---|---|
+| Sub-bands 1187.5 Hz apart, no sidelobe rule | 30 / 30 | 0 | 30 | 0.80 core |
+| 593.75 Hz apart, sidelobe rule | 30 / 30 | 0 | 1 | 0.45 core |
+
+- Frequencies within 0.2 Hz of the truth. A carrier through the bank shows nothing within 105
+  dB of it. Noise alone costs 0.12 core for the 103 Engines; each channel about 1% of a core
+  (the decoder and its channel). With 8 threads the minute took 8.8 s.
+
+### A strong station's keying sidelobes opened channels
+
+Each strong station had channels 30-200 Hz either side copying nonsense. The cause is the
+spectrum of keying, not the bank: a keyed carrier's spectrum is that of its envelope about the
+carrier, and the envelope is pulses on a grid of the dit length T, so the spectrum is sinc²-like,
+zero every 1/T (28 Hz at 33 wpm) with a lobe between. Each lobe is a local maximum, and a
+station 40 dB over the noise in a 10 Hz bin keeps lobes over the 6 dB threshold for hundreds of
+Hz. The old rule (skirts of a 15 dB stronger peak within 60 Hz) reaches only the first lobe or
+two, and not even the first one always (13.5 dB down for a rectangular pulse): 5-10 dB stations
+had a second channel 31 Hz up. A channel on a lobe copies the station's clicks. The same file
+as plain audio gave the same channels, so it holds for a sound card too.
+
+The envelope is real, so its spectrum is symmetric about the carrier. A peak at least 10 dB
+under a stronger one within 300 Hz, and no more than 3 dB over the spectrum as far on the other
+side, is now taken for its sidelobe (`SIDEBAND_SYM_DB`; `DISTILLCW_SIDEBAND=off` for the old
+behaviour). A station there stands above its mirror; one under it cannot be told from the lobe
+by its spectrum anyway. If the mirror is out of sight (past the Band, or `look`) the peak stays.
+Beside 19-30 dB stations the lobes on the two sides matched within 0.2 dB; stations of their
+own 100-250 Hz away (-2 to +6 dB) stood 9-10 dB over their mirror, and all were still copied.
+Two earlier tries were dropped: the candidate's level at the strong station's edges against
+between them separated the two only after seconds, since a 50 ms window holds an edge of a 33
+wpm station almost always.
+
+The demos, rule on against off (seeds 100-129): pileup 169.8 / 170.2 QSO/h (-0.4, -7.7 to
++6.9), single 121.2 / 120.8 (27 of 30 seeds the same), contest 85.9 / 86.8 valid QSO/h (28
+the same); busts 1/0, 1/0 and 9/9. No station there is strong enough over its neighbours for
+the rule to matter much.
+
 ## CoreS3: both sides of a QSO, and the caller after our CQ, without a tap (2026-12-19)
 
 The operator decides the CoreS3's station (design A: no switch mid-QSO), but the user found

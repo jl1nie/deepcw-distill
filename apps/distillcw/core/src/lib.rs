@@ -12,6 +12,7 @@ pub mod steer;
 pub mod stitch;
 pub mod ui;
 pub mod wav;
+pub mod wide;
 
 /// The model's sample rate.
 pub const FS: usize = 3200;

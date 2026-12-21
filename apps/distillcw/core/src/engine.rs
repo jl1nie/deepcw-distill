@@ -3,7 +3,8 @@
 //! Audio arrives at 3200 Hz in blocks of any size and is processed in 0.1 s steps. The engine
 //! keeps the last 30 s, looks for keyed signals in `lo..hi` every 0.5 s (Welch spectrum, 10 Hz
 //! bins, peaks >= `thresh_db` over the median, skirts of a 15 dB stronger peak within 60 Hz
-//! ignored, a new peak must show up twice), pulls a channel filter onto each one, keeps it
+//! ignored, so are the keying sidelobes of a 10 dB stronger one within 300 Hz (a peak that its
+//! mirror about that one matches, `SIDEBAND_SYM_DB`), a new peak must show up twice), pulls a channel filter onto each one, keeps it
 //! tuned (AFC) and runs one streaming decoder per channel. Channels not seen for
 //! `close_after` s close.
 //!
@@ -180,6 +181,7 @@ pub struct Closed {
     pub text: String,
 }
 
+#[derive(Clone)]
 pub struct Config {
     pub bw: f64,
     pub lo: f64,
@@ -199,6 +201,10 @@ pub struct Config {
     pub reset_after: Option<f64>,
     pub afc: f64,
     pub spec_seconds: f64,
+    /// Where the detector looks for peaks and takes its floor, if wider than `lo..hi`: peaks out
+    /// there count for the rules against skirts and keying sidebands but open no channel (a
+    /// wideband sub-band, `wide`, whose audio reaches past its own band). None: `lo..hi`.
+    pub look: Option<(f64, f64)>,
 }
 
 impl Default for Config {
@@ -215,6 +221,7 @@ impl Default for Config {
             reset_after: Some(4.0),
             afc: 0.3,
             spec_seconds: 6.0,
+            look: None,
         }
     }
 }
@@ -494,7 +501,8 @@ impl Engine {
         }
         p.iter_mut().for_each(|v| *v /= m as f64);
         let df = FS as f64 / seg as f64;
-        let band: Vec<usize> = (0..nb).filter(|&k| k as f64 * df >= self.cfg.lo && k as f64 * df <= self.cfg.hi).collect();
+        let (lo, hi) = self.cfg.look.unwrap_or((self.cfg.lo, self.cfg.hi));
+        let band: Vec<usize> = (0..nb).filter(|&k| k as f64 * df >= lo && k as f64 * df <= hi).collect();
         let floor = median(band.iter().map(|&k| p[k]).collect()) + 1e-20;
         let mut peaks = vec![];
         for &k in &band {
@@ -514,6 +522,36 @@ impl Engine {
             .copied()
             .filter(|&(fk, pk)| !peaks.iter().any(|&(fj, pj)| (fj - fk).abs() <= 60.0 && pj > pk * strong))
             .collect();
+        // keying sidebands of a strong signal (`SIDEBAND_HZ`): a keyed carrier's spectrum is its
+        // envelope's, mirrored about it (the envelope is real), so a peak at least SIDEBAND_DB
+        // under a stronger one no more than SIDEBAND_SYM_DB over the spectrum as far on the
+        // other side is that one's sidelobe; a station there would stand above its mirror
+        let peaks: Vec<(f64, f64)> = if peaks.len() > 1 && sideband_rule() {
+            let under = 10f64.powf(SIDEBAND_DB / 10.0);
+            let sym = 10f64.powf(SIDEBAND_SYM_DB / 10.0);
+            let mirror = |fm: f64| -> Option<f64> {
+                if fm < lo || fm > hi {
+                    return None; // not seen: no verdict
+                }
+                let k = (fm / df).round() as usize;
+                (k.saturating_sub(1)..=(k + 1).min(nb - 1)).map(|i| p[i]).reduce(f64::max)
+            };
+            peaks
+                .iter()
+                .copied()
+                .filter(|&(fk, pk)| {
+                    !peaks.iter().any(|&(fj, pj)| {
+                        (fj - fk).abs() <= SIDEBAND_HZ && pj >= pk * under && mirror(2.0 * fj - fk).is_some_and(|pm| pk <= pm * sym)
+                    })
+                })
+                .collect()
+        } else {
+            peaks
+        };
+        // beyond the band (`look`), peaks only served the rules above; one just outside may still
+        // be a channel's that drifted
+        let (blo, bhi) = (self.cfg.lo - 20.0, self.cfg.hi + 20.0);
+        let peaks: Vec<(f64, f64)> = peaks.into_iter().filter(|&(f, _)| f >= blo && f <= bhi).collect();
         let prev = std::mem::replace(&mut self.prev_peaks, peaks.iter().map(|p| p.0).collect());
         peaks
             .into_iter()
@@ -538,7 +576,7 @@ impl Engine {
                         ch.st.f = ch.f;
                     }
                 }
-                _ if self.channels.len() < self.cfg.max_channels => {
+                _ if self.channels.len() < self.cfg.max_channels && f >= self.cfg.lo && f <= self.cfg.hi => {
                     self.open(f, false)?;
                 }
                 _ => {}
@@ -926,6 +964,25 @@ fn add_text(ch: &mut Channel, s: &str, conf: &[u8], t: f64) {
         l.text += s;
         l.conf.extend_from_slice(conf);
     }
+}
+
+/// A peak this far from a stronger one, Hz, ...
+const SIDEBAND_HZ: f64 = 300.0;
+/// ... at least this much weaker, dB, ...
+const SIDEBAND_DB: f64 = 10.0;
+/// ... and no more than this over the spectrum as far on the other side of it, dB, is its keying
+/// sidelobe. Keyed with dits of length T, a carrier's spectrum is sinc²-like about it, zero every
+/// 1/T (28 Hz at 33 wpm) with a lobe between: a strong station's lobes stand over the detector's
+/// threshold for hundreds of Hz, each a peak, and the channel put on one copies its keying clicks.
+/// The two sides match within 0.2 dB on synthetic 19-30 dB stations; a station of its own 100-250
+/// Hz away stood 9-10 dB over its mirror.
+const SIDEBAND_SYM_DB: f64 = 3.0;
+
+/// Whether the sidelobe rule is on (`DISTILLCW_SIDEBAND=off`: every peak kept, as before
+/// 2026-12-21).
+fn sideband_rule() -> bool {
+    static C: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *C.get_or_init(|| std::env::var("DISTILLCW_SIDEBAND").map_or(true, |v| v != "off"))
 }
 
 fn hanning(n: usize) -> Vec<f64> {

@@ -55,6 +55,9 @@ fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // the demo's call; the app's default is JL1NIE (ui::DEFAULT_MY_CALL), the CLI keeps XX9DX so
     // that the figures in the documents come back
     let mut my = String::from("XX9DX");
+    // wideband: raw interleaved f32 IQ at FS centred on CENTRE, worked between LO and HI (Hz)
+    let mut iq: Option<String> = None;
+    let (mut iq_fs, mut iq_centre, mut iq_span, mut threads) = (114_000u32, 7_030_000f64, (7_000_000f64, 7_060_000f64), 4usize);
     while let Some(a) = args.next() {
         match a.as_str() {
             "--model" => model = args.next(),
@@ -101,6 +104,14 @@ fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             "--seed" => seed = args.next().ok_or("--seed needs a number")?.parse()?,
             "--rounds" => rounds = args.next().ok_or("--rounds needs tx, gap or gap:SECONDS")?.parse()?,
             "--wpm" => wpm = args.next().ok_or("--wpm needs a speed")?.parse::<f64>()?,
+            "--iq" => iq = Some(args.next().ok_or("--iq needs a file")?),
+            "--iq-fs" => iq_fs = args.next().ok_or("--iq-fs needs Hz")?.parse()?,
+            "--iq-centre" => iq_centre = args.next().ok_or("--iq-centre needs Hz")?.parse()?,
+            "--iq-span" => {
+                iq_span.0 = args.next().ok_or("--iq-span needs LO HI")?.parse()?;
+                iq_span.1 = args.next().ok_or("--iq-span needs LO HI")?.parse()?;
+            }
+            "--threads" => threads = args.next().ok_or("--threads needs a number")?.parse()?,
             "--demo" => demo = Some(args.next().ok_or("--demo needs minutes")?.parse::<f64>()?),
             "-h" | "--help" => {
                 println!("usage: distillcw-cli FILE.wav [--model M_stream.onnx] [--single HZ | --single-auto] [--no-reset]\n       distillcw-cli --demo MINUTES [--my CALL] [--contest] [--rate PER_MIN] [--few] [--oracle] [--wpm N] [--calls ALLCALL7.TXT] [--rounds tx|gap[:S]] [--seed N]\n       [--score] [--pitch real|legacy] [--span HZ] [--on-frac F] [--callers N]\n       [--crowd HZ] [--crowd-conf C] [--crowd-once] [--prefer-clear] [--reliable-first] [--no-twice] [--conf-first] [--no-late] [--shortcut CONF]\n       [--thresh DB] [--max-ch N] [--bw HZ] [--close-after S] [--band LO HI] [--filter PITCH WIDTH]   (--score: the copy against the truth)\n       (a simulated pileup worked from the skimmer's copy; --few: a few callers, worked in single mode;\n        --rounds: where the picker starts a round of calls: our transmission's end (tx, default) or\n        the first character after S seconds with none on the band (gap, 1.6 s), as a receive-only decoder)");
@@ -130,6 +141,9 @@ fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         };
         eprintln!("callsigns: {}", path.as_ref().map(|p| format!("{} from {}", calls.len(), p.display())).unwrap_or("made up".into()));
         return run_demo(&model, &my, contest, rate, minutes, reset, oracle, wpm, calls, snp || contest, rounds, seed, score, tune, (legacy_pitch, span, on_frac, callers), crowd, shortcut, theta);
+    }
+    if let Some(path) = iq {
+        return run_iq(&model, &path, iq_fs, iq_centre, iq_span, threads, Config { reset_after: reset, ..tune });
     }
     let wav = wav.ok_or("no input file (distillcw-cli --help)")?;
     let mut src = WavReader::open(&wav)?;
@@ -163,6 +177,70 @@ fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         }
     }
     eprintln!("{:.1} s of audio in {:.2} s ({:.0}x real time)", src.duration, wall, src.duration / wall.max(1e-9));
+    Ok(())
+}
+
+/// Every signal of a recorded IQ stream (raw interleaved little-endian f32), by `distillcw_core::wide`.
+fn run_iq(model: &str, path: &str, fs: u32, centre: f64, span: (f64, f64), threads: usize, cfg: Config) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    use distillcw_core::wide::Wide;
+    use num_complex::Complex32;
+    use std::io::Read;
+    let mut w = Wide::new(Model::load(model)?, cfg, fs, centre, span.0, span.1)?;
+    eprintln!(
+        "{} sub-bands {:.1} Hz apart (M {}, K {}, {:.0} Hz each), {:.3}-{:.3} MHz, {threads} threads",
+        w.subs.len(), w.plan.spacing, w.plan.m, w.plan.k, w.plan.sub_rate,
+        w.subs.first().unwrap().centre_hz / 1e6, w.subs.last().unwrap().centre_hz / 1e6
+    );
+    // DISTILLCW_WIDE_DUMP=HZ: the audio of the sub-band holding HZ, to wide_HZ.wav
+    let dump: Option<f64> = std::env::var("DISTILLCW_WIDE_DUMP").ok().and_then(|v| v.parse().ok());
+    if let Some(hz) = dump {
+        if let Some(s) = w.subs.iter_mut().min_by(|a, b| (a.centre_hz - hz).abs().total_cmp(&(b.centre_hz - hz).abs())) {
+            s.dump = Some(vec![]);
+        }
+    }
+    let mut f = std::io::BufReader::new(std::fs::File::open(path)?);
+    let mut raw = vec![0u8; fs as usize * 8 / 10];
+    let t0 = std::time::Instant::now();
+    let mut n = 0usize;
+    loop {
+        let mut got = 0;
+        while got < raw.len() {
+            let k = f.read(&mut raw[got..])?;
+            if k == 0 {
+                break;
+            }
+            got += k;
+        }
+        let x: Vec<Complex32> = raw[..got - got % 8]
+            .chunks_exact(8)
+            .map(|c| Complex32::new(f32::from_le_bytes(c[..4].try_into().unwrap()), f32::from_le_bytes(c[4..].try_into().unwrap())))
+            .collect();
+        if x.is_empty() {
+            break;
+        }
+        n += x.len();
+        w.push(&x, threads)?;
+        if got < raw.len() {
+            break;
+        }
+    }
+    w.flush(threads)?;
+    let wall = t0.elapsed().as_secs_f64();
+    for (t, hz, text) in w.lines() {
+        println!("{} {:10.1} Hz  {}", mmss(t), hz, text);
+    }
+    for s in w.subs.iter().filter(|s| s.dump.is_some()) {
+        let spec = hound::WavSpec { channels: 1, sample_rate: distillcw_core::FS as u32, bits_per_sample: 32, sample_format: hound::SampleFormat::Float };
+        let name = format!("wide_{:.0}.wav", s.centre_hz);
+        let mut wr = hound::WavWriter::create(&name, spec)?;
+        for v in s.dump.as_ref().unwrap() {
+            wr.write_sample(*v)?;
+        }
+        wr.finalize()?;
+        eprintln!("sub-band at {:.1} Hz (audio {:.0} Hz there) in {name}", s.centre_hz, distillcw_core::wide::AUDIO_CENTRE);
+    }
+    let secs = n as f64 / fs as f64;
+    eprintln!("{secs:.1} s of IQ in {wall:.2} s ({:.1}x real time)", secs / wall.max(1e-9));
     Ok(())
 }
 
