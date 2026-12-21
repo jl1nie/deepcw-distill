@@ -108,7 +108,7 @@ while ((k = dcw_rx_poll(rx, ev, 64)) > 0)
 | `dcw_rx_push`, `dcw_rx_flush`, `dcw_rx_time` | audio in; the end of a recording; the stream clock |
 | `dcw_rx_poll` | the decoded characters, final, oldest first |
 | `dcw_rx_channels` | the open channels: frequency, level, how long the carrier has been off |
-| `dcw_rx_keying` | a channel's carrier: off for how long, and a rough unit |
+| `dcw_rx_keying` | a channel's carrier: off for how long, and the station's unit, learnt from his copy as the S&P operator does (section 6; rough before an over has been copied) |
 | `dcw_rx_peek` | the characters still to come once the carrier is off (section 6) |
 
 - **Errors**: functions return NULL, 0 or -1 as the header says; `dcw_last_error()` gives

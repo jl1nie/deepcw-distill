@@ -104,10 +104,15 @@ size_t dcw_rx_poll(dcw_rx *rx, dcw_char *out, size_t max);
 /* The open channels (up to max into out); returns how many are open. */
 size_t dcw_rx_channels(const dcw_rx *rx, dcw_channel *out, size_t max);
 
-/* The station's keying on channel id, from the last 6 s: how long his carrier has been off
-   and his unit (a dot, 1.2 / wpm s; rough, 0.6-2 times the true one: for a gate, not for
-   his speed). 1 known, 0 not (too few elements or too weak), -1 error. off_s or unit_s may
-   be NULL. */
+/* The station's keying on channel id: how long his carrier has been off and his unit (a
+   dot, 1.2 / wpm s). Once an over of his has been copied (4 characters or more over 1 s or
+   more): his unit from that copy and his carrier at 5 ms (his pitch within 25 Hz, his level
+   within 6 dB), as DistillCW's S&P operator reads it: returns 2. Before that, from the
+   decoder's 15 ms frames, the unit rough (0.6-2 times the true one): returns 1. 0: not known
+   (too few elements, or no keying clear of the noise); -1: error. off_s or unit_s may be
+   NULL. off_s lags the audio pushed by the channel filter's delay (about 45 ms). A word that
+   ends his over (TEST after his call, his call after TEST, TU) is over once
+   off_s >= 1.5 * unit_s. */
 int dcw_rx_keying(const dcw_rx *rx, uint64_t id, double *off_s, double *unit_s);
 /* The peek: what channel id's decoder would still put out if nothing more were sent,
    0.5-1 s before it does (0.12-0.26 s after the station stops). Call it once his carrier

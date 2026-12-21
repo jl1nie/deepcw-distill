@@ -13,6 +13,7 @@ use std::sync::Arc;
 
 use distillcw_core::decoder::Model;
 use distillcw_core::engine::{Config, Engine, Mode, OUT_PITCH, filter_band};
+use distillcw_core::keying::{UnitLearner, carrier};
 use distillcw_core::resample::Resampler;
 
 const BUILTIN: &[u8] = include_bytes!("../../../../models/s3/h0/h0.dcwt");
@@ -85,6 +86,8 @@ pub struct DcwRx {
     pending: std::collections::VecDeque<DcwChar>,
     /// stream times when we could not hear (our own transmissions): characters inside are dropped
     deaf: Vec<(f64, f64)>,
+    /// each channel's unit, learnt from its copy
+    units: std::collections::HashMap<u64, UnitLearner>,
 }
 
 fn text8(s: &str) -> [c_char; 8] {
@@ -112,6 +115,9 @@ impl DcwRx {
                     if self.deaf.iter().any(|&(a, b)| t >= a && t <= b) {
                         continue;
                     }
+                    if let Some(c) = ev.ch.chars().next() {
+                        self.units.entry(ch.id).or_default().push(t, c);
+                    }
                     self.pending.push_back(DcwChar { channel: ch.id, freq: ch.f, t, prob: ev.prob, text: text8(&ev.ch) });
                 }
             } else {
@@ -123,6 +129,8 @@ impl DcwRx {
                 ch.lines.drain(..n - 1);
             }
         }
+        let open: std::collections::HashSet<u64> = e.channels.iter().map(|c| c.id).collect();
+        self.units.retain(|id, _| open.contains(id));
         // a reader that never polls must not grow memory without bound
         while self.pending.len() > 100_000 {
             self.pending.pop_front();
@@ -187,7 +195,7 @@ pub unsafe extern "C" fn dcw_rx_new(model: *const DcwModel, sample_rate: f64) ->
         }
         let mut engine = Engine::new(m.0.clone(), Config::default());
         engine.record_events = true;
-        Ok(Box::into_raw(Box::new(DcwRx { engine, rs: Resampler::new(sample_rate), pending: Default::default(), deaf: vec![] })))
+        Ok(Box::into_raw(Box::new(DcwRx { engine, rs: Resampler::new(sample_rate), pending: Default::default(), deaf: vec![], units: Default::default() })))
     })
 }
 
@@ -355,29 +363,34 @@ pub unsafe extern "C" fn dcw_rx_channels(rx: *const DcwRx, out: *mut DcwChannel,
     })
 }
 
-/// The station's keying on channel `id`, from the decoder's last 6 s: how long his carrier
-/// has been off (`off_s`, at the decoder's 15 ms frames) and his unit (`unit_s`, a dot's
-/// length, 1.2 / wpm; rough, 0.6-2 times the true one: the spectrogram blurs a fast dot). 1 when known,
-/// 0 when not (too few elements, or no keying 6 dB over the noise), -1 on error.
+/// The station's keying on channel `id`: how long his carrier has been off (`off_s`) and his
+/// unit (`unit_s`, a dot's length, 1.2 / wpm). Once an over of his has been copied (4
+/// characters or more over 1 s or more), as the S&P demo reads it: his unit from that copy,
+/// his carrier at 5 ms from the channel filter (his pitch within 25 Hz, his level within 6 dB,
+/// following fading). Before that, from the decoder's 15 ms frames, the unit rough (0.6-2
+/// times the true one). 2: from his copy; 1: rough; 0: not known (too few elements, or no
+/// keying clear of the noise); -1: error. `off_s` is as of the channel filter's output, which
+/// lags the audio pushed by its delay (about 45 ms).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dcw_rx_keying(rx: *const DcwRx, id: u64, off_s: *mut f64, unit_s: *mut f64) -> c_int {
     guard(-1, || {
         let r = unsafe { rx.as_ref() }.ok_or("null receiver")?;
         let ch = r.engine.channels.iter().find(|c| c.id == id).ok_or(format!("no channel {id}"))?;
-        match ch.dec.keying_at(Some(OUT_PITCH)) {
-            Some((off, unit)) => {
-                unsafe {
-                    if let Some(p) = off_s.as_mut() {
-                        *p = off;
-                    }
-                    if let Some(p) = unit_s.as_mut() {
-                        *p = unit;
-                    }
-                }
-                Ok(1)
+        let learnt = r.units.get(&id).and_then(|u| u.unit());
+        let (got, how) = match learnt.and_then(|u| carrier(ch, Some(u))) {
+            Some(k) => (Some(k), 2),
+            None => (ch.dec.keying_at(Some(OUT_PITCH)), 1),
+        };
+        let Some((off, unit)) = got else { return Ok(0) };
+        unsafe {
+            if let Some(p) = off_s.as_mut() {
+                *p = off;
             }
-            None => Ok(0),
+            if let Some(p) = unit_s.as_mut() {
+                *p = unit;
+            }
         }
+        Ok(how)
     })
 }
 
@@ -514,6 +527,35 @@ mod tests {
         assert!(got.iter().all(|e| e.t > 3.0));
         assert!(text(&got).ends_with("JA1ABC") && !text(&got).starts_with("CQ"), "{}", text(&got));
         unsafe { dcw_rx_free(rx) };
+        unsafe { dcw_model_free(m) };
+    }
+
+    /// Once an over is copied, the unit is his (1.2 / wpm) and his carrier's off time true,
+    /// from 15 to 35 wpm.
+    #[test]
+    fn keying_from_the_copy() {
+        let fs = 8000.0;
+        let m = dcw_model_builtin(1);
+        for wpm in [15.0, 25.0, 35.0] {
+            let rx = unsafe { dcw_rx_new(m, fs) };
+            unsafe { dcw_rx_set_tx_detect(rx, 0) };
+            let id = unsafe { dcw_rx_set_single(rx, 700.0) };
+            let x = cw("CQ TEST JA1ABC", wpm, 700.0, fs, 1.0);
+            // twice: the first over teaches his unit; 0.3 s after he stops the second time
+            run(rx, &x, fs);
+            // his last element ends 3 + floor(pad / unit) units before the end
+            let u = 1.2 / wpm;
+            let stop = x.len() - ((3.0 + (1.0 / u).floor()) * (u * fs).floor()) as usize;
+            run(rx, &x[..stop + (0.3 * fs) as usize], fs);
+            let (mut off, mut unit) = (0.0, 0.0);
+            let how = unsafe { dcw_rx_keying(rx, id, &mut off, &mut unit) };
+            eprintln!("{wpm} wpm: how {how}, unit {:.1} ms (true {:.1}), off {off:.3} s", unit * 1e3, 1200.0 / wpm);
+            assert_eq!(how, 2);
+            assert!((unit * wpm / 1.2 - 1.0).abs() < 0.15, "{wpm} wpm: unit {unit}");
+            // the channel filter's output lags the audio by its delay (about 45 ms)
+            assert!((off - 0.255).abs() < 0.025, "{wpm} wpm: off {off}");
+            unsafe { dcw_rx_free(rx) };
+        }
         unsafe { dcw_model_free(m) };
     }
 

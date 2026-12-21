@@ -7,6 +7,7 @@ pub mod contest;
 pub mod decoder;
 pub mod demo;
 pub mod engine;
+pub mod keying;
 pub mod monitor;
 pub mod resample;
 #[cfg(feature = "tiny")]

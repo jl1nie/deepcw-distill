@@ -38,6 +38,7 @@ use crate::contest::{self, Contest};
 use crate::decoder::Error;
 use crate::demo::{Fading, Keying, Pitch, Qso, Rng, Sent, World};
 use crate::engine::Engine;
+use crate::keying::carrier as his_keying;
 
 /// When we call (see the module's doc).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -531,97 +532,6 @@ pub struct Sp {
 }
 
 
-/// The runner's keying told from others' by what an operator hears: his pitch (the channel is
-/// tuned to him: a carrier within `HIS_DF` Hz of it), his strength (within `HIS_DB` of his
-/// level) and his element lengths (runs of a block or two are noise). Over the channel's last
-/// 8 s at 5 ms: (his carrier off for, s; his unit, s), or None until 8 of his elements are heard.
-/// `unit`: his unit as learned from his copied overs (`Sp::learn_unit`); without it, from the
-/// carrier's dahs and dits.
-pub(crate) fn his_keying(ch: &crate::engine::Channel, unit: Option<f64>) -> Option<(f64, f64)> {
-    let n = 8 * crate::FS as usize / crate::steer::FINE;
-    let v: Vec<&(f64, f32, f32)> = ch.fine.iter().rev().take(n).collect::<Vec<_>>().into_iter().rev().collect();
-    if v.len() < 200 {
-        return None;
-    }
-    let mut p: Vec<f32> = v.iter().map(|x| x.1).collect();
-    p.sort_by(f32::total_cmp);
-    let floor = p[p.len() / 5];
-    // his level: the upper half of what is on his pitch and well over the floor
-    let mut mine: Vec<f32> = v.iter().filter(|x| x.1 > floor * 6.3 && x.2.abs() < HIS_DF).map(|x| x.1).collect();
-    if mine.len() < 20 {
-        return None;
-    }
-    mine.sort_by(f32::total_cmp);
-    let global = mine[mine.len() * 3 / 4];
-    // his level where he fades: the same over 1.5 s around each half second, the whole when
-    // that holds too little
-    let seg = crate::FS as usize / crate::steer::FINE / 2;
-    let nseg = v.len().div_ceil(seg);
-    let level: Vec<f32> = (0..nseg)
-        .map(|k| {
-            let (a, b) = ((k.saturating_sub(1)) * seg, ((k + 2) * seg).min(v.len()));
-            let mut m: Vec<f32> = v[a..b].iter().filter(|x| x.1 > floor * 6.3 && x.2.abs() < HIS_DF).map(|x| x.1).collect();
-            if m.len() < 15 {
-                return global;
-            }
-            m.sort_by(f32::total_cmp);
-            m[m.len() * 3 / 4]
-        })
-        .collect();
-    let band = 10f32.powf(HIS_DB / 10.0);
-    // runs of his carrier, a one-block hole in one closed
-    let mut on: Vec<bool> = v
-        .iter()
-        .enumerate()
-        .map(|(i, x)| {
-            let l = level[i / seg];
-            x.2.abs() < HIS_DF && x.1 > (l / band).max(floor * 4.0) && x.1 < l * band
-        })
-        .collect();
-    for i in 1..on.len().saturating_sub(1) {
-        if !on[i] && on[i - 1] && on[i + 1] {
-            on[i] = true;
-        }
-    }
-    let mut runs: Vec<(usize, usize)> = vec![];
-    let mut start = None;
-    for (i, &o) in on.iter().enumerate() {
-        match (o, start) {
-            (true, None) => start = Some(i),
-            (false, Some(s0)) => {
-                runs.push((s0, i));
-                start = None;
-            }
-            _ => {}
-        }
-    }
-    if let Some(s0) = start {
-        runs.push((s0, on.len()));
-    }
-    runs.retain(|r| r.1 - r.0 > 2);
-    if runs.len() < 8 {
-        return None;
-    }
-    let mut len: Vec<usize> = runs.iter().map(|r| r.1 - r.0).collect();
-    len.sort_unstable();
-    // a dah is 2 units longer than a dit however much of each the edges lose; the gap after
-    // the last element is longer by what they lose, so it is taken off too
-    let k = len.len().div_ceil(3);
-    let blk = crate::steer::FINE as f64 / crate::FS as f64;
-    let mean = |x: &[usize]| x.iter().sum::<usize>() as f64 / x.len() as f64;
-    let (dit, dah) = (mean(&len[..k]), mean(&len[len.len() - k..]));
-    let unit = match unit {
-        Some(u) => u / blk,
-        None if dah < 2.0 * dit => return None,
-        None => (dah - dit) / 2.0,
-    };
-    let lost = (unit - dit).max(0.0);
-    let last = runs.last().unwrap().1;
-    let off = if last == on.len() { 0.0 } else { (v[v.len() - 1].0 - v[last - 1].0 - lost * blk).max(0.0) };
-    let unit = unit * blk;
-    Some((off, unit))
-}
-
 /// The machine's pile map: bins of `PILE_BIN` Hz over ±`PILE_HZ` from his pitch.
 const PILE_BIN: f64 = 5.0;
 const PILE_HZ: f64 = 200.0;
@@ -682,8 +592,6 @@ pub(crate) fn last_signal(ch: &crate::engine::Channel) -> f64 {
 }
 
 /// How far from the channel's frequency, Hz, and how far from his level, dB, a carrier is still his.
-const HIS_DF: f32 = 25.0;
-const HIS_DB: f32 = 6.0;
 
 impl Sp {
     pub fn new(seed: u64, my: &str, wpm: f64, when: When) -> Self {
@@ -799,17 +707,8 @@ impl Sp {
             self.units.pop();
         }
         self.unit_over = t0;
-        let text = words.join(" ");
-        let mut units = 0.0;
-        let mut prev = ' ';
-        for (i, c) in text.chars().enumerate() {
-            if i > 0 && c != ' ' {
-                units += if prev == ' ' { 7.0 } else { 3.0 } + crate::demo::char_units(c);
-            }
-            prev = c;
-        }
-        if units > 0.0 {
-            self.units.push((t1 - t0) / units);
+        if let Some(u) = crate::keying::over_unit(&words.join(" "), t0, t1) {
+            self.units.push(u);
         }
     }
 

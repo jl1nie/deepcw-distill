@@ -76,16 +76,15 @@ int main(int argc, char **argv) {
                        (unsigned long long)ev[i].channel, ev[i].freq,
                        ev[i].text[0] == ' ' ? "_" : ev[i].text, ev[i].prob);
 
-        /* once a station has been off 2 of his units (a rough unit: see distillcw.h), show
-           what the peek already has */
+        /* once a station has been off 2 of his units, show what the peek already has */
         size_t nch = dcw_rx_channels(rx, chs, 64);
         for (size_t c = 0; c < nch && c < 64; c++) {
             double off, unit;
-            if (dcw_rx_keying(rx, chs[c].id, &off, &unit) == 1 && off >= 2 * unit && off < 1.0) {
+            if (dcw_rx_keying(rx, chs[c].id, &off, &unit) > 0 && off >= 2 * unit && off < 1.0) {
                 if (peeked[c] == chs[c].id) continue; /* once per pause */
-                peeked[c] = chs[c].id;
                 size_t p = dcw_rx_peek(rx, chs[c].id, ev, 256);
                 if (p > 0) {
+                    peeked[c] = chs[c].id;
                     printf("%8.2f s  ch %2llu  peek (off %.2f s):", dcw_rx_time(rx),
                            (unsigned long long)chs[c].id, off);
                     for (size_t i = 0; i < p; i++) printf(" %s", ev[i].text[0] == ' ' ? "_" : ev[i].text);
