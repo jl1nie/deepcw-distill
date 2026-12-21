@@ -2547,7 +2547,8 @@ impl Operator {
             let msg = if self.corrected > 0 || self.since_id >= self.id_every {
                 self.since_id = 0;
                 self.id_every = 3 + (t * 7.0) as usize % 3; // 3-5, varied without another RNG
-                format!("TU {}", self.my)
+                // contest: "TEST" after our call, so a station tuning by knows it is a contest
+                if self.contest.is_some() { format!("TU {} TEST", self.my) } else { format!("TU {}", self.my) }
             } else {
                 "TU".to_string()
             };
