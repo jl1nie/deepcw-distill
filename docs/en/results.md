@@ -618,6 +618,113 @@ a missed caller costs a QSO, a lobe's channel only some nonsense the picker pass
 tolerance stays 3 dB. Opening such a peak at once and closing it when a longer look finds its
 mirror would remove those too.
 
+## Strong stations taken for our own transmission (2026-12-21)
+
+A station of +20 dB or more, sent through the app as plain audio, came out garbled (`CQ UEST
+2HAY 1H6OAY` for `CQ TEST JH6OAY JH6OAY` at +30 dB), in both modes, and worse the stronger it
+was; at +10 dB it was right. The model was not the cause: the decoder fed the same audio
+directly read it perfectly up to +60 dB and with no noise at all, and so did the channel filter
+(`Steer`) before it, at 50 to 400 Hz. The cause was `Engine::band_floor`, the detector of our
+own transmission. It finds the receiver's passband from the receive spectrum's noise, each bin's
+lower quartile over the last 10 s. A station keying more than a quarter of the time has its own
+level there, so a strong one was the "loudest noise" and the passband only its own bins (at +50
+dB its skirt, ±90 Hz). The floor of that "passband" then fell 40 dB at every gap of its keying,
+which reads as our receiver going quiet, and noise shaped like the receive spectrum, the
+station's carrier included, was filled in over the station.
+
+Each bin's noise is now its 5th percentile (`noise_of`): every CW station pauses between words
+(a word gap holds a whole 0.1 s step at 40 wpm), so at a twentieth a bin is down to the noise
+however strong the station on it. The noise filled in while we send is shaped the same way, so
+it no longer carries the stations' carriers, and the passband is taken after a 100 Hz running
+median, so a carrier that never stops does not stand for it either. The wideband receiver's
+Engines do not look for our transmission at all (`Config::tx_detect = false`): an SDR never goes
+quiet for it.
+
+- One station calling CQ, 0 to +60 dB: right at every level in both modes (from +20 dB wrong
+  before). `tests/single_tx.rs` has it at +30 and +50 dB (it fails before the change).
+- Synthetic 40 m IQ, five bands: stations of +15 dB and more copied 4.4-5.8 whole messages each
+  in a minute, against 3.3-4.7 (measured with the smoothing alone); weaker ones the same.
+- The demos, where our transmission does mute the receiver (seeds 100-129, after against
+  before): pileup +5.0 QSO/h (-1.0 to +11.0), single -2.2 (-9.7 to +5.3), contest +1.1 valid
+  QSO/h (-4.9 to +7.1); busts 0/1, 1/0 and 7/9. The existing tests of the detection (muted,
+  sidetone, AGC) pass.
+
+## A contest skimmer for the whole band (2026-12-21)
+
+`distillcw-skim` (`apps/distillcw/skim`, apart from the QSO app) takes the 40 m band from a
+SpyServer (`--spyserver HOST:PORT`; it picks the lowest rate reaching the span, 114 kS/s on an
+Airspy HF+, and reconnects by itself) or from an IQ file (`--iq`), runs it through the wideband
+receiver above, and reads every channel's text for callsigns. A call is spotted once it has been
+copied the same twice on a channel within 2 minutes (a bust seldom comes out the same twice, and
+a runner repeats his CQ within seconds), marked `CQ` when `CQ` or `TEST` stands around it, and not
+again within 500 Hz for 10 minutes, as RBN does. The spots go to stdout and, in the DX cluster's
+format (`DX de JL1NIE-#:   7012.3  JA1ABC       CW  25 dB  CQ    1234Z`), to every logger
+connected over telnet (port 7300, as CW Skimmer Server): N1MM+, zLog and CTESTWIN read that. The
+SpyServer client (`spyserver.rs`) and the stand-in server (`fake.rs`) come from mfsk-core, by the
+same author, relicensed MIT for DistillCW.
+
+On the five synthetic bands of the section above (30-60 stations calling CQ): 174 of 179
+stations spotted, 1 bust (a +5 dB station 63 Hz from a +19 dB one, read wrong the same way
+twice); the five missed were each within 18-20 Hz of a stronger one. Two kinds of false spot
+were removed on the way: a word run into the call by a short gap (`JH2OXCQ`, split off now),
+and one copy with `CQ` around it taken at once (four busts of one weak station in a minute; two
+copies are needed now).
+
+### A synthetic ALL JA band
+
+`skim/src/scene.rs` makes the 40 m band of the ALL JA contest from RBN's spots of 2026 (JA
+skimmers spotting JA stations on 40 m CW, 12:00 to 12:00 UTC, 41 725 spots) and JARL's 2025
+results: 80 runners at once (RBN: 59 at the median, 90 at most), each for an exponential 20
+minutes on average and then replaced elsewhere; placed by RBN's count per kHz (nearly all in
+7.010-7.040 MHz, a tenth of that below) and kept apart as operators do (the nearest a few hundred
+Hz away); SNR by the busiest skimmer's deciles less 7 dB (median +22 dB in 2500 Hz, +55 dB at
+most); speed median 25 wpm with the demo's keying (jitter, weighted dahs, ramps). A runner calls
+`CQ TEST JA1ABC JA1ABC TEST`, `CQ TEST JA1ABC TEST` or `TEST JA1ABC`; 3 CQs in 10 are answered
+(about 65 QSOs an hour a runner; JARL's top 7 MHz CW entry made 822 in 24 h), sometimes by two
+callers near his frequency; the QSO goes `JH1XYZ` / `JH1XYZ 5NN 10H` / `R 5NN 25M` / `TU`, the
+number matching the call area. `examples/allja_iq` writes it with a truth file (40 times real
+time); `examples/fake_spyserver` serves it live.
+
+Five minutes (521 callers), H0b (tiny), this Mac (M5), 9 threads: 175-184 channels open, 1.75
+times real time (about 2.4 cores).
+
+| | |
+|---|---|
+| Runners on for a minute or more, spotted | 89 / 89 (all SNR bands: <10 dB 7/7, 10-20 30/30, 20-30 40/40, 30+ 12/12) |
+| Callers spotted | 279 of 521 (a caller sending his call once is not spotted) |
+| Spots | 376: 372 right, 4 busts, none on a wrong frequency |
+
+With CQs answered 5 times in 10 (731 callers), 91 of 91 runners were spotted and 15 of 453
+spots were busts, most of them an exchange run into the report (`21P5NN`): no prefix begins with
+two digits, so such a word is not a call now. The four left: two calls cut short (`JM3A`,
+`JL0ZA`), one missing its first letter (`L6AA`), and `CQT1AKL`, a `TEST` broken and run into the
+call. Live, the stand-in server feeding the skimmer kept real time (85-91 channels open in the
+first half minute) and the spots reached a telnet client.
+
+### The SNR in a spot
+
+The first spots' SNR was the channel's strongest 0.1 s step over its lower fifth: against the
+scene's truth it read 23.5 dB high under +10 dB and 3.8 dB low over +30 dB. The lower steps hold
+the noise in about 10 Hz (and only its lower fifth) for a weak station, and the edges of its own
+keying for a strong one. Taking the noise from the sub-band detector's floor (the median of its
+10 Hz bins) and the signal from the strongest step left strong stations 5-8 dB low: a step's
+power was its coherent mean, which a carrier a few Hz off loses (5 Hz costs 4 dB in 0.1 s), and
+a strong station's keying sidelobes raise its own sub-band's median (on a sparse band the same
+reading was within 1.4 dB). Now the signal is the channel filter's incoherent power
+(`Steer::power`, mean |y|²) at its strongest step of the last 10 s less the noise's share, and
+the noise the lower fifth of the 103 sub-bands' floors (an SDR's noise is flat across the band);
+both are turned into SNR in 2500 Hz. Reported less true, median (10-90 %), runners:
+
+| True SNR | Before | Now, 1.5 min recording | Now, live |
+|---|---|---|---|
+| < 10 dB | +23.5 | +0.8 (one station +22) | +1.1 (-0.8 to +4.9) |
+| 10-20 dB | +15.1 | +0.1 (-0.8 to +0.6) | +0.5 (-0.2 to +0.7) |
+| 20-30 dB | +2.7 | -0.1 (-0.8 to +0.4) | +0.1 (-0.7 to +0.7) |
+| 30+ dB | -3.8 | +0.3 (-0.4 to +0.5) | +0.3 (-0.3 to +0.4) |
+
+A caller is on the runner's channel, so his spot carries the runner's SNR; taking the power only
+while he sends would fix that.
+
 ## CoreS3: both sides of a QSO, and the caller after our CQ, without a tap (2026-12-19)
 
 The operator decides the CoreS3's station (design A: no switch mid-QSO), but the user found

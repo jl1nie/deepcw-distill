@@ -321,6 +321,7 @@ impl Wide {
             c_cfg.lo = AUDIO_CENTRE - s / 2.0;
             c_cfg.hi = AUDIO_CENTRE + s / 2.0;
             c_cfg.look = Some((AUDIO_CENTRE - PASS, AUDIO_CENTRE + PASS));
+            c_cfg.tx_detect = false; // an SDR's IQ never goes quiet for our transmission
             subs.push(Sub {
                 b,
                 centre_hz: c,

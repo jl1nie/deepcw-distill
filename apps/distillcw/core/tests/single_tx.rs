@@ -159,3 +159,38 @@ fn strong_station_with_agc_is_copied_as_without_tx_detection() {
     println!("agc: taken for our transmission at {seen:?}\n  with detection:    {with}\n  without detection: {without}");
     assert_eq!(with, without);
 }
+
+/// A strong station calling CQ almost without a pause: its carrier bins' lower quartile was its
+/// own level, so the receive spectrum's loudest "noise" was the station (at +50 dB its skirt,
+/// ±90 Hz), the passband only that, and every gap of its keying a 40 dB drop of the floor, taken
+/// for our transmission and filled with noise over the station (+30 dB was copied as `CQ UEST
+/// 2HAY 1H6OAY`). It must be copied as it is sent, in both modes.
+#[test]
+fn strong_station_is_not_taken_for_our_transmission() {
+    for snr in [30.0f64, 50.0] {
+        let mut r = Rng::new(11);
+        let n = (30.0 * FS) as usize;
+        let mut x: Vec<f32> = (0..n).map(|_| r.normal() as f32).collect();
+        let mut t0 = 1.0;
+        while t0 < 26.0 {
+            let s = keyed(&mut r, "CQ TEST JH6OAY JH6OAY", 33.0, t0);
+            t0 += s.1.len() as f64 / FS + 0.3;
+            // A²/2 over the noise in 2500 Hz (unit variance over FS/2)
+            add_tone(&mut x, &s, 800.0, (2.0 * 10f64.powf(snr / 10.0) * 2500.0 / (FS / 2.0)).sqrt() as f32);
+        }
+        for single in [false, true] {
+            let mut e = Engine::new(model(), Config { lo: 300.0, hi: 1200.0, ..Config::default() });
+            if single {
+                e.set_single(800.0).unwrap();
+            }
+            for b in x.chunks(320) {
+                e.push(b).unwrap();
+            }
+            e.flush().unwrap();
+            let text: String = e.channels.iter().map(|c| c.text_lines().join(" ")).collect::<Vec<_>>().join(" | ");
+            println!("{snr} dB, single {single}: {text}");
+            assert_eq!(e.channels.len(), 1, "one station, one channel");
+            assert!(text.contains("CQ TEST JH6OAY JH6OAY CQ TEST JH6OAY JH6OAY CQ TEST JH6OAY JH6OAY"), "{snr} dB: {text}");
+        }
+    }
+}

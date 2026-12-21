@@ -783,6 +783,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "distillcw-skim"
+version = "0.3.0"
+dependencies = [
+ "distillcw-core",
+ "num-complex",
+]
+
+[[package]]
 name = "distillcw-tiny"
 version = "0.1.0"
 dependencies = [

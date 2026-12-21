@@ -16,9 +16,17 @@ pub struct Steer {
     ph_out: f64,
     /// group delay of the filter, s
     pub delay: f64,
+    /// the mean of |y|^2 over the last `process` call (incoherent: a carrier off the channel's
+    /// frequency within the filter loses nothing, as it does in `process`'s coherent mean)
+    pub power: f64,
 }
 
 impl Steer {
+    /// What white noise of unit variance in the audio gives in `power`: the sum of h^2.
+    pub fn noise_gain(&self) -> f64 {
+        self.h.iter().map(|&v| (v as f64) * (v as f64)).sum()
+    }
+
     pub fn new(f: f64, bw: f64, out_pitch: f64) -> Self {
         let taps = 63.max(((4.0 * FS as f64 / (2.0 * bw)) as usize) | 1);
         let m = (taps - 1) as f64;
@@ -39,6 +47,7 @@ impl Steer {
             ph_in: 0.0,
             ph_out: 0.0,
             delay: m / 2.0 / FS as f64,
+            power: 0.0,
         }
     }
 
@@ -67,6 +76,7 @@ impl Steer {
             .collect();
         self.hist = zz[zz.len() - (taps - 1)..].to_vec();
         let mean = y.iter().fold(Complex::new(0.0f32, 0.0f32), |a, b| a + b) / y.len() as f32;
+        self.power = y.iter().map(|c| c.norm_sqr() as f64).sum::<f64>() / y.len() as f64;
         let nb = mean.norm_sqr() as f64;
         let w_out = 2.0 * PI * self.out_pitch / FS as f64;
         let out = y

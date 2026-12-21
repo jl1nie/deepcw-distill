@@ -148,6 +148,7 @@ Operator 欄には、送信した内容、ここまでの 1 時間あたりの�
 cd apps/distillcw
 cargo run --release -p distillcw-cli -- recording.wav       # コマンドライン：WAV を局ごとにデコード
 cargo run --release -p distillcw-cli -- --iq band.cf32      # 録音した IQ の全局（40 m：7.030 MHz 中心、114 kS/s）
+cargo run --release -p distillcw-skim -- --spyserver HOST:PORT   # コンテスト用スキマー：SpyServer から 40 m 全体、スポットは telnet の 7300 番
 cd gui && npm install && npx tauri build                    # アプリ（Windows：NSIS のインストーラー、macOS：dmg）
 npx tauri build --no-bundle                                 # Linux：プログラムだけ（target/release/distillcw）
 ```

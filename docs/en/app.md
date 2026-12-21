@@ -224,6 +224,7 @@ Changes apply at the next Start.
 cd apps/distillcw
 cargo run --release -p distillcw-cli -- recording.wav       # command line: decode a WAV per station
 cargo run --release -p distillcw-cli -- --iq band.cf32      # every station of a recorded IQ stream (40 m: 114 kS/s at 7.030 MHz)
+cargo run --release -p distillcw-skim -- --spyserver HOST:PORT   # contest skimmer: the whole 40 m band from a SpyServer, spots on telnet port 7300
 cd gui && npm install && npx tauri build                    # the app (Windows: NSIS installer, macOS: dmg)
 npx tauri build --no-bundle                                 # Linux: just the program, target/release/distillcw
 ```

@@ -28,6 +28,22 @@ const SWITCH_SNR_DB: f64 = 6.0;
 const TX_DROP_DB: f64 = 40.0;
 /// ... at every 0.1 s step for this long.
 const TX_MIN_S: f64 = 0.5;
+/// The receive spectrum's noise profile is smoothed over this many Hz (a running median) before
+/// it marks the receiver's passband: wider than a station's 2-3 bins, narrower than a 250 Hz
+/// filter.
+const PASS_SMOOTH_HZ: f64 = 100.0;
+/// A bin's noise in the receive spectrum (the last 10 s of 0.1 s steps): its level at this
+/// quantile, as the mean of the exponential distribution of noise power. Every CW station pauses
+/// between words (a word gap holds a whole 0.1 s step at 40 wpm), so at a twentieth a bin is down
+/// to the noise however strong the station on it; the lower quartile was a station's own level
+/// when it keyed more than a quarter of the time, and a strong one then marked the passband (its
+/// skirt, ±90 Hz at +50 dB) and the noise filled in for our transmission.
+const NOISE_Q: f64 = 0.05;
+
+fn noise_of(mut col: Vec<f32>) -> f32 {
+    col.sort_by(f32::total_cmp);
+    (col[((col.len() as f64 * NOISE_Q) as usize).min(col.len() - 1)] as f64 / (1.0 - NOISE_Q).ln().abs()) as f32
+}
 /// After our transmission, whom to take is decided once the detector's 1.5 s look holds only
 /// what came on after it; nobody by this long after it: keep the station.
 const TX_REARM_S: (f64, f64) = (1.5, 5.0);
@@ -103,9 +119,16 @@ pub struct Channel {
     pub t0: f64,
     /// (stream time, carrier power) every step, last 30 s
     pub nb_hist: std::collections::VecDeque<(f64, f64)>,
+    /// the channel filter's mean |y|^2 every step (incoherent, `Steer::power`), last 30 s
+    pub pw_hist: std::collections::VecDeque<f64>,
 }
 
 impl Channel {
+    /// What white noise of unit variance in the audio gives in `pw_hist`.
+    pub fn noise_gain(&self) -> f64 {
+        self.st.noise_gain()
+    }
+
     /// Stream time of a decoder output frame.
     pub fn frame_time(&self, frame: i64) -> f64 {
         self.t0 + frame as f64 * 0.03 - self.st.delay
@@ -205,6 +228,9 @@ pub struct Config {
     /// there count for the rules against skirts and keying sidebands but open no channel (a
     /// wideband sub-band, `wide`, whose audio reaches past its own band). None: `lo..hi`.
     pub look: Option<(f64, f64)>,
+    /// Watch for our own transmission in the audio (`band_floor`); off for a receiver that never
+    /// mutes (`wide`, a remote SDR).
+    pub tx_detect: bool,
 }
 
 impl Default for Config {
@@ -222,6 +248,7 @@ impl Default for Config {
             afc: 0.3,
             spec_seconds: 6.0,
             look: None,
+            tx_detect: true,
         }
     }
 }
@@ -258,6 +285,10 @@ pub struct Engine {
     n: usize,
     pub channels: Vec<Channel>,
     pub closed: Vec<Closed>,
+    /// The band's noise at the last detection, as the variance of white noise of the same
+    /// density (the median of its 10 Hz bins over the Hann window's sum of squares): a
+    /// carrier's power over this times 2500 / (FS / 2) is its SNR in 2500 Hz.
+    pub noise_var: Option<f64>,
     /// waterfall rows (dB, WF_FFT/2+1 bins of 5 Hz) not yet taken by the display
     pub wf_rows: Vec<Vec<f32>>,
     wf_pending: usize,
@@ -288,8 +319,8 @@ struct Fill {
 }
 
 impl Fill {
-    /// From the receive steps' spectra: each bin's lower quartile (a station keying in the bin
-    /// moves it little) is the noise's |X|^2 there, at -ln 0.75 of its mean.
+    /// From the receive steps' spectra: each bin's noise (`noise_of`: its 5th percentile, which
+    /// a station keying in the bin does not reach) is the noise's |X|^2 there.
     fn from_receive(spec: &std::collections::VecDeque<Vec<f32>>) -> Option<Self> {
         if spec.len() < 10 {
             return None;
@@ -298,9 +329,7 @@ impl Fill {
         let w2: f64 = hanning(seg).iter().map(|w| w * w).sum();
         let mut z = vec![Complex::new(0.0f64, 0.0); seg];
         for k in 0..=seg / 2 {
-            let mut col: Vec<f32> = spec.iter().map(|r| r[k]).collect();
-            col.sort_by(f32::total_cmp);
-            let mean = col[col.len() / 4] as f64 / 0.75f64.ln().abs();
+            let mean = noise_of(spec.iter().map(|r| r[k]).collect()) as f64;
             // white noise of unit variance through h: |X_k|^2 of mean |H_k|^2 sum(w^2)
             let a = (mean / w2).sqrt();
             z[k] = Complex::new(a, 0.0);
@@ -347,6 +376,7 @@ impl Engine {
             n: 0,
             channels: vec![],
             closed: vec![],
+            noise_var: None,
             wf_rows: vec![],
             wf_pending: 0,
             wf_fft: planner.plan_fft_forward(WF_FFT),
@@ -404,7 +434,7 @@ impl Engine {
 
     fn step(&mut self, x: &[f32]) -> Result<(), Error> {
         // the band's floor, every step (the time is the end of this step)
-        let floor = self.band_floor(x, (self.n + x.len()) as f64 / FS as f64);
+        let floor = if self.cfg.tx_detect { self.band_floor(x, (self.n + x.len()) as f64 / FS as f64) } else { None };
         let low = floor.is_some_and(|f| f.1);
         let filled = self.fill_muted(x, low);
         let x: &[f32] = filled.as_deref().unwrap_or(x);
@@ -504,6 +534,7 @@ impl Engine {
         let (lo, hi) = self.cfg.look.unwrap_or((self.cfg.lo, self.cfg.hi));
         let band: Vec<usize> = (0..nb).filter(|&k| k as f64 * df >= lo && k as f64 * df <= hi).collect();
         let floor = median(band.iter().map(|&k| p[k]).collect()) + 1e-20;
+        self.noise_var = Some(floor / win.iter().map(|w| w * w).sum::<f64>());
         let mut peaks = vec![];
         for &k in &band {
             if k == 0 || k + 1 >= nb {
@@ -638,7 +669,7 @@ impl Engine {
         let now: Vec<f32> = (0..=seg / 2).map(|k| z[k].norm_sqr() as f32).collect();
         let tx = &mut self.tx;
         // where the receiver passes the band: the bins of lo..hi within 10 dB of the loudest in
-        // the receive spectrum (each bin's lower quartile: noise, not stations). Out of the IF
+        // the receive spectrum (each bin's noise, `noise_of`: not stations). Out of the IF
         // filter there is only the audio stage's own hiss, which our transmission leaves as it
         // is; only the passband falls silent. Every 10 receive steps.
         let range: Vec<usize> = (1..seg / 2).filter(|&k| k as f64 * df >= self.cfg.lo && k as f64 * df <= self.cfg.hi).collect();
@@ -650,14 +681,20 @@ impl Engine {
             tx.pass = if tx.rx_spec.len() < 10 {
                 range.clone()
             } else {
-                let q = |k: usize| {
-                    let mut col: Vec<f32> = tx.rx_spec.iter().map(|r| r[k]).collect();
-                    col.sort_by(f32::total_cmp);
-                    col[col.len() / 4]
-                };
+                let q = |k: usize| noise_of(tx.rx_spec.iter().map(|r| r[k]).collect());
                 let prof: Vec<f32> = range.iter().map(|&k| q(k)).collect();
-                let top = prof.iter().copied().fold(0.0f32, f32::max);
-                range.iter().zip(&prof).filter(|&(_, &p)| p >= 0.1 * top).map(|(&k, _)| k).collect()
+                // each bin's noise (`noise_of`); then a running median over PASS_SMOOTH_HZ, so
+                // that a carrier that never stops (a birdie) does not stand for the filter either
+                let half = (PASS_SMOOTH_HZ / 2.0 / df).round() as usize;
+                let smooth: Vec<f32> = (0..prof.len())
+                    .map(|i| {
+                        let mut w: Vec<f32> = prof[i.saturating_sub(half)..(i + half + 1).min(prof.len())].to_vec();
+                        w.sort_by(f32::total_cmp);
+                        w[w.len() / 2]
+                    })
+                    .collect();
+                let top = smooth.iter().copied().fold(0.0f32, f32::max);
+                range.iter().zip(&smooth).filter(|&(_, &p)| p >= 0.1 * top).map(|(&k, _)| k).collect()
             };
         }
         // the lower fifth of the passband, not the median: our sidetone's key clicks spread over
@@ -827,6 +864,7 @@ impl Engine {
             nb: Default::default(),
             t0: 0.0,
             nb_hist: Default::default(),
+            pw_hist: Default::default(),
         };
         // catch up on the last 3 s, up to the block being processed (step() feeds that)
         let mut hist = self.recent((3.0 * FS as f64) as usize + self.cur);
@@ -924,6 +962,10 @@ fn feed(ch: &mut Channel, x: &[f32], t: f64) -> Result<(), Error> {
     }
     ch.level_db = 10.0 * (ch.nb.iter().copied().fold(0.0, f64::max) + 1e-12).log10();
     ch.nb_hist.push_back((t, nb));
+    ch.pw_hist.push_back(ch.st.power);
+    while ch.pw_hist.len() > 300 {
+        ch.pw_hist.pop_front();
+    }
     while ch.nb_hist.len() > 300 {
         ch.nb_hist.pop_front();
     }

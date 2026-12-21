@@ -210,7 +210,7 @@ impl Keying {
     }
 
     /// Callers: mostly electronic keyers at 15-25 wpm; a few with jitter, weighted dahs, fast.
-    fn caller(r: &mut Rng) -> Self {
+    pub fn caller(r: &mut Rng) -> Self {
         let u = r.random();
         let wpm = if u < 0.75 { r.uniform(15.0, 25.0) } else if u < 0.95 { r.uniform(12.0, 30.0) } else { r.uniform(30.0, 40.0) };
         let mut k = Self::exact(wpm);
