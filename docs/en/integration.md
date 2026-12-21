@@ -3,12 +3,24 @@
 [日本語](../ja/integration.md)
 
 This guide is for developers who put the decoder into a real-time program of their own: a
-contest logger, a skimmer feeding a logger, a station controller. [model.md](model.md) gives
+contest logger, a skimmer feeding a logger, a station controller. First choose the way in
+(the table below): an existing logger needs no code at all. [model.md](model.md) gives
 the model's contract (the spectrogram, the streaming state, greedy CTC) precisely enough to
 reimplement it. This guide gives the rest: where the delay comes from and how to cut it,
 what to do while you transmit, CPU and threads, how far to trust a copy, and the operating
 rules that turned out to matter in DistillCW's measurements. Each rule has a measurement in
 [results.md](results.md); the section is named in brackets.
+
+## Which way in
+
+| You want | Use | What it takes |
+|---|---|---|
+| Spots of a whole band in the logger you already use (N1MM+, zLog, CTESTWIN and others) | the contest skimmer, `distillcw-skim`: it decodes the band from a SpyServer and serves spots in the DX cluster's format on telnet port 7300 ([app.md, section 11](app.md#11-the-contest-skimmer-command-line)) | no code: point the logger's telnet cluster at it |
+| Decoding inside your own program in C, C++, C#, Delphi, Python (ctypes) or anything that calls C | the C API: `libdistillcw` and `distillcw.h` (section 2) | one library to link; the model is built in |
+| Decoding inside a Rust program | `distillcw-core` (section 1) | a git or path dependency |
+| Only the model, on DSP of your own | the ONNX file and its contract ([model.md](model.md)) | the spectrogram, the streaming state and CTC decoding to write; no channel filter, skimmer or peek unless you write them too |
+
+Sections 3 to 10 apply to every way in but the first.
 
 ## 1. The parts
 
@@ -49,7 +61,69 @@ for block in audio_blocks() {                             // f32, any block size
 skimmer with its telnet server) and `core/src/ui.rs` (what the window is sent) are complete
 programs built on these.
 
-## 2. Time: where the delay comes from
+## 2. The C API
+
+`apps/distillcw/capi` (`distillcw-capi`) puts the receiver of section 1 (`Engine`, with the
+model built in) behind plain C functions. The header is `apps/distillcw/capi/include/distillcw.h`.
+Built libraries for Windows (x64) and macOS (Apple Silicon) are on the
+[releases page](https://github.com/jl1nie/deepcw-distill/releases) from 0.4.2 on
+(`distillcw-capi-*.zip` / `.tar.gz`: the shared and static libraries, the header, the
+example, and the system libraries the static one needs); or build them:
+
+```bash
+cd apps/distillcw
+cargo build --release -p distillcw-capi
+# target/release: libdistillcw.so / .dylib (Windows: distillcw.dll with distillcw.dll.lib),
+# and the static libdistillcw.a (Windows: distillcw.lib); with the static library link the
+# system libraries too (macOS: -lSystem -lc -lm; `cargo rustc --release -p distillcw-capi
+# --crate-type staticlib -- --print native-static-libs` lists them for your platform)
+```
+
+```c
+#include "distillcw.h"
+
+dcw_model *m = dcw_model_builtin(1);          /* H0b in int8 */
+dcw_rx *rx = dcw_rx_new(m, 48000);            /* your sound card's rate */
+dcw_model_free(m);                            /* the receiver keeps its own reference */
+dcw_rx_set_filter(rx, 700, 500);              /* the radio's CW filter: pitch, width */
+/* Skimmer mode by default; or dcw_rx_set_single(rx, 700) for one station */
+
+/* in a worker thread, for every block of audio, without gaps: */
+dcw_rx_push(rx, samples, n);
+dcw_char ev[64];
+size_t k;
+while ((k = dcw_rx_poll(rx, ev, 64)) > 0)
+    for (size_t i = 0; i < k; i++)
+        /* ev[i].channel, .freq (Hz), .t (s of audio pushed), .prob, .text (" " = word gap) */;
+```
+
+| Function | What it does |
+|---|---|
+| `dcw_model_builtin`, `dcw_model_load`, `dcw_model_free` | the model, built in or from a `.dcwt`; int8 or float32 |
+| `dcw_rx_new`, `dcw_rx_free` | a receiver for audio at any rate from 3200 Hz to 384 kHz |
+| `dcw_rx_set_filter` | the radio's IF filter, so stations are looked for only inside it |
+| `dcw_rx_set_skimmer`, `dcw_rx_set_single`, `dcw_rx_set_single_auto` | a channel on every station, one held on a frequency, or the next station to appear |
+| `dcw_rx_set_tx_detect` | our own transmission detected in the audio (default on; off for an SDR) |
+| `dcw_rx_set_deaf` | characters sent while we could not hear are dropped (section 4) |
+| `dcw_rx_push`, `dcw_rx_flush`, `dcw_rx_time` | audio in; the end of a recording; the stream clock |
+| `dcw_rx_poll` | the decoded characters, final, oldest first |
+| `dcw_rx_channels` | the open channels: frequency, level, how long the carrier has been off |
+| `dcw_rx_keying` | a channel's carrier: off for how long, and a rough unit |
+| `dcw_rx_peek` | the characters still to come once the carrier is off (section 6) |
+
+- **Errors**: functions return NULL, 0 or -1 as the header says; `dcw_last_error()` gives
+  the reason (per thread). A panic inside is caught and reported the same way.
+- **Threads**: a model may be shared by receivers on any threads; a receiver must be used
+  from one thread at a time. `dcw_rx_push` runs the model: never in the audio callback.
+- **Memory stays bounded**: the receiver keeps no display data (waterfall, spectrogram,
+  finished lines); characters not polled are kept up to 100,000.
+- **Times** are seconds of audio pushed (`dcw_rx_time`): keep a map to your own clock, and
+  give `dcw_rx_set_deaf` your transmissions in the same time.
+- **The whole example**, `capi/examples/decode_wav.c`, decodes a WAV file and shows the peek;
+  `cargo test -p distillcw-capi` runs the same through the functions (Skimmer and Single,
+  the peek, deaf spans, errors, ten minutes of memory).
+
+## 3. Time: where the delay comes from
 
 - **The chunk.** The model runs once per 0.48 s of audio (32 spectrogram frames) and its top
   layer waits for the next chunk (the look-ahead). A character comes out once the chunk
@@ -58,7 +132,7 @@ programs built on these.
 - **A word is not put out at once.** CTC may put a word's characters up to 0.8 s apart: the
   first letters of a call can be out while its end is still to come. Never take a word as
   complete because a character arrived; wait for the space (class 40), or for the station's
-  carrier to stop (section 5).
+  carrier to stop (section 6).
 - **Timestamps.** `CharEvent::frame` counts 30 ms output frames from the first sample pushed
   into that decoder. Behind `Engine`, `Channel::frame_time(frame)` gives the stream time
   with the channel filter's delay taken off. Keep one stream clock (samples pushed / 3200)
@@ -67,10 +141,10 @@ programs built on these.
   continuous stream. A dropped buffer shifts every later time and cuts a character. If your
   audio stops (the radio's network audio drops out), push zeros for the missing time rather
   than nothing.
-- **The peek** (`StreamingDecoder::peek`, section 5) gives a station's last characters
+- **The peek** (`StreamingDecoder::peek`, section 6) gives a station's last characters
   0.12-0.26 s after he stops instead of 0.5-1 s, without changing the decoder.
 
-## 3. While you transmit
+## 4. While you transmit
 
 On a transceiver the receive audio stops while we send (the IC-705's network audio is
 digital zero, with no sidetone) and comes back the break-in delay after our last element.
@@ -92,9 +166,9 @@ digital zero, with no sidetone) and comes back the break-in delay after our last
   QSOs an hour were busted; marking such words "?" cost more than it saved
   [Our receiver muted while we send].
 - **Nothing is heard while you send.** What you know of the pile is what you heard before
-  your call. Plan around it (section 7).
+  your call. Plan around it (section 8).
 
-## 4. CPU and threads
+## 5. CPU and threads
 
 - **One decoder** needs about 1.5 ms of one desktop core per second of audio in float32, half
   that in int8 (the skimmer ran twice as fast). A single-station logger needs no tuning.
@@ -103,17 +177,17 @@ digital zero, with no sidetone) and comes back the break-in delay after our last
   peak]. On x86-64 with AVX2 the int8 products use AVX2 (chosen at run time); an Intel N100
   should keep real time on 3 threads, but that is not measured.
 - **Never run the model in the audio callback.** Queue the samples and push them from a
-  worker; a callback that overruns drops audio (section 2). The skimmer spreads its
+  worker; a callback that overruns drops audio (section 3). The skimmer spreads its
   sub-bands over threads; within one `Engine`, channels run in turn.
 - **Share one `Model`.** It is read-only; every decoder holds only its own state (167 KB for
   H0b).
 - Do not batch channels into one inference call, and do not skip quiet chunks: both were
   measured and save little [Speed: SIMD lanes, then the model in int8].
 
-## 5. Knowing when a station has stopped
+## 6. Knowing when a station has stopped
 
 A caller who answers a CQ or a runner must act when the other station's over ends, and the
-copy alone comes too late (section 2). What works:
+copy alone comes too late (section 3). What works:
 
 - **Read his carrier, not the clock.** A fixed gate does not fit every speed: one unit is
   0.1 s at 12 wpm and 30 ms at 40. DistillCW judges his carrier at 5 ms from the channel
@@ -139,7 +213,7 @@ copy alone comes too late (section 2). What works:
 With the peek DistillCW called 0.26 s after a runner stopped (median), as fast as a human
 model that sends 0.1-0.3 s after the word it expected; without it 0.94 s.
 
-## 6. Trusting a copy
+## 7. Trusting a copy
 
 - **Confidence.** Each character has its probability (`CharEvent::prob`, `Line::conf` in
   percent). DistillCW's picker answers a call only when every character is at least 70%
@@ -169,15 +243,15 @@ model that sends 0.1-0.3 s after the word it expected; without it 0.94 s.
   acknowledgement nearly doubled the busted QSOs [A partial call answered with the call and
   the exchange].
 
-## 7. Search and pounce
+## 8. Search and pounce
 
 Measured in DistillCW's S&P demo (ARRL DX from Japan, a W/VE runner at a time, 0-5 other JA
 callers spread ±150 Hz) against a human model and an oracle under the same conditions
 [Search and pounce]. The decoder with the peek reaches 52 QSO/h against the human model's
 60; without the peek 27. What made the difference, largest first:
 
-1. **The peek** (section 5): 1.9 times the QSOs.
-2. **Read your own call loosely, and keep waiting while there is signal** (section 6):
+1. **The peek** (section 6): 1.9 times the QSOs.
+2. **Read your own call loosely, and keep waiting while there is signal** (section 7):
    answers given up on fell from 50 to 17.
 3. **Call 1.5 units after a word that ends his over**, not after a fixed wait: the others
    are 0.1-0.3 s behind him.
@@ -207,7 +281,7 @@ The human model hears only what the receiver heard, as the machine does; but it 
 and its copy is that of a skilled operator (to −15 dB in 2500 Hz at 20 wpm). The remaining
 gap is mostly weak runners (−9 dB and under) whose call the decoder does not read.
 
-## 8. Running (CQ)
+## 9. Running (CQ)
 
 From the pileup and contest demos [Pileup demo; A contest run].
 
@@ -222,7 +296,7 @@ From the pileup and contest demos [Pileup demo; A contest run].
 - **What is left is the copy of calls with another caller within 60 Hz.** Every picker rule
   trades a wrong call for an `AGN?`; to do better the decoder must read those better.
 
-## 9. Checking your program
+## 10. Checking your program
 
 - **Same text as the reference.** `cargo run --release -p distillcw-core --example
   decode_wav -- h0.dcwt recording.wav` decodes one station; your decoder should give the same

@@ -760,6 +760,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "distillcw-capi"
+version = "0.4.1"
+dependencies = [
+ "distillcw-core",
+]
+
+[[package]]
 name = "distillcw-cli"
 version = "0.4.1"
 dependencies = [

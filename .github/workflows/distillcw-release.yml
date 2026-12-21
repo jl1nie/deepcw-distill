@@ -9,6 +9,9 @@
 #   distillcw-skim-<version>-windows-x64.zip, -macos-aarch64.tar.gz
 #                                       the contest skimmer (command line) and the stand-in
 #                                       SpyServer with a synthetic ALL JA band to try it
+#   distillcw-capi-<version>-windows-x64.zip, -macos-aarch64.tar.gz
+#                                       the C API: the receiver as a library (shared and
+#                                       static), its header and an example, for loggers
 # Run it by hand (Actions > DistillCW release > Run workflow) to get the same files as
 # workflow artifacts, without a release.
 name: DistillCW release
@@ -70,22 +73,40 @@ jobs:
       - name: Build the contest skimmer
         run: cargo build --release -p distillcw-skim --bins
 
+      - name: Build and test the C API
+        shell: bash
+        run: |
+          cargo test --release -p distillcw-capi
+          cargo build --release -p distillcw-capi
+          # the system libraries a program linking the static library needs
+          cargo rustc --release -p distillcw-capi --crate-type staticlib -- --print native-static-libs 2>&1 \
+            | sed -n 's/.*native-static-libs: //p' > native-libs.txt
+          cat native-libs.txt
+          if [ "${{ matrix.name }}" = macos ]; then
+            cc -O2 -Wall -Icapi/include capi/examples/decode_wav.c -Ltarget/release -ldistillcw -o /tmp/decode_wav
+          fi
+
       - name: Collect the files
         shell: bash
         run: |
           mkdir -p ../../dist-release
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
-          mkdir -p skim-pack
+          mkdir -p skim-pack capi-pack
           cp ../../LICENSE skim-pack/ 2>/dev/null || true
+          cp ../../LICENSE capi/README.md capi/include/distillcw.h capi/examples/decode_wav.c native-libs.txt capi-pack/
           if [ "${{ matrix.name }}" = macos ]; then
             cp target/release/bundle/dmg/*.dmg ../../dist-release/
             cp target/release/distillcw-skim target/release/distillcw-fake-spyserver skim-pack/
             tar -czf ../../dist-release/distillcw-skim-$version-macos-aarch64.tar.gz -C skim-pack .
+            cp target/release/libdistillcw.dylib target/release/libdistillcw.a capi-pack/
+            tar -czf ../../dist-release/distillcw-capi-$version-macos-aarch64.tar.gz -C capi-pack .
           else
             cp target/release/distillcw.exe ../../dist-release/DistillCW.exe
             cp target/release/bundle/nsis/*-setup.exe ../../dist-release/
             cp target/release/distillcw-skim.exe target/release/distillcw-fake-spyserver.exe skim-pack/
             (cd skim-pack && 7z a ../../../dist-release/distillcw-skim-$version-windows-x64.zip .)
+            cp target/release/distillcw.dll target/release/distillcw.dll.lib target/release/distillcw.lib capi-pack/
+            (cd capi-pack && 7z a ../../../dist-release/distillcw-capi-$version-windows-x64.zip .)
           fi
           ls -la ../../dist-release
 
@@ -132,6 +153,8 @@ jobs:
           ```
 
           On macOS remove the quarantine flag first: `xattr -d com.apple.quarantine distillcw-skim distillcw-fake-spyserver`.
+
+          **C API (for logger developers)**: `distillcw-capi-*.zip` / `.tar.gz` holds the receiver as a library (`distillcw.dll` / `libdistillcw.dylib`, and static), `distillcw.h` and an example: audio in, decoded characters out for every station or one, the model built in. Callable from C, C++, C#, Delphi, Python and anything with a C interface. Guide: [docs/en/integration.md](https://github.com/jl1nie/deepcw-distill/blob/main/docs/en/integration.md).
           EOF
           )
           gh release view "$tag" >/dev/null 2>&1 \
