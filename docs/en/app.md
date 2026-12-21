@@ -275,14 +275,15 @@ and point the logger's telnet cluster at the PC, port 7300. The options:
 | `--call CALL` | `JL1NIE` | your call, in the spots as `CALL-#` |
 | `--port N` | `7300` | the telnet port; `0` for none |
 | `--threads N` | all cores but one | |
+| `--float` | | the model in float32 (int8 by default: twice as fast, the same copy) |
 | `--iq FILE --iq-fs HZ --iq-centre KHZ` | | a recording (raw complex float32) instead of a server; `--realtime` plays it at its own pace |
 
 A call is spotted once it has been copied the same twice on a channel within 2 minutes (a bust
 seldom comes out the same twice), marked `CQ` when `CQ` or `TEST` was sent with it, and not again
 within 500 Hz for 10 minutes. The SNR is in 2500 Hz, taken while the station sent its call.
 A caller sending his call only once is not spotted. Every 10 s it shows how fast it runs against
-real time; under 1.0x it cannot keep up (a busy contest band needs about 2.5 cores of an Apple
-M-series, 175-185 channels).
+real time; under 1.0x it cannot keep up (a busy contest band, 175-185 channels, needs about one
+core of an Apple M-series).
 
 **Try it without a radio**: `distillcw-fake-spyserver` is a stand-in SpyServer with a synthetic
 ALL JA contest on 40 m (80 stations calling CQ and their callers, as many, as strong and as fast

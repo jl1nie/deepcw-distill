@@ -3,6 +3,7 @@
 //!     distillcw-skim --spyserver HOST:PORT [--span 7000 7060] [--centre KHZ] [--gain N]
 //!     distillcw-skim --iq FILE.cf32 [--iq-fs 114000] [--iq-centre 7030] [--realtime]
 //!       [--call JL1NIE] [--port 7300] [--threads N] [--model PATH (default: the one built in)]
+//!       [--float (the model in float32; int8 by default, twice as fast)]
 //!
 //! Spots go to stdout and, in the DX cluster's format, to every logger connected over telnet
 //! (`--port`, 0 for none). Frequencies are in kHz on the command line.
@@ -29,6 +30,8 @@ struct Args {
     port: u16,
     /// a model file; none: the one built in
     model: Option<String>,
+    /// a .dcwt model in float32 rather than int8
+    float: bool,
     threads: usize,
 }
 
@@ -50,6 +53,7 @@ fn args() -> Args {
         call: "JL1NIE".into(),
         port: 7300,
         model: None,
+        float: false,
         threads: std::thread::available_parallelism().map_or(4, |n| n.get().saturating_sub(1).max(1)),
     };
     let v: Vec<String> = std::env::args().skip(1).collect();
@@ -72,6 +76,7 @@ fn args() -> Args {
             "--call" => a.call = next(&mut i).to_uppercase(),
             "--port" => a.port = next(&mut i).parse().unwrap_or_else(|_| usage()),
             "--model" => a.model = Some(next(&mut i)),
+            "--float" => a.float = true,
             "--threads" => a.threads = next(&mut i).parse().unwrap_or_else(|_| usage()),
             _ => usage(),
         }
@@ -84,16 +89,22 @@ fn args() -> Args {
 }
 
 /// The model built in: the app's (H0b), as ONNX for ONNX Runtime, or the same checkpoint as a
-/// `.dcwt` for the pure-Rust build (`--no-default-features --features tiny`).
-fn builtin_model() -> Result<std::sync::Arc<Model>, Error> {
+/// `.dcwt` for the pure-Rust build (`--no-default-features --features tiny`), there in int8
+/// unless `float`.
+fn builtin_model(float: bool) -> Result<std::sync::Arc<Model>, Error> {
     #[cfg(feature = "ort")]
     {
+        let _ = float;
         Model::from_memory(include_bytes!("../../models/model_stream.onnx"), include_bytes!("../../models/model_stream.onnx.json"))
     }
     #[cfg(not(feature = "ort"))]
     {
-        Model::from_dcwt(include_bytes!("../../../../models/s3/h0/h0.dcwt"))
+        dcwt(include_bytes!("../../../../models/s3/h0/h0.dcwt"), float)
     }
+}
+
+fn dcwt(blob: &[u8], float: bool) -> Result<std::sync::Arc<Model>, Error> {
+    if float { Model::from_dcwt(blob) } else { Model::from_dcwt_int8(blob) }
 }
 
 struct Out {
@@ -144,8 +155,9 @@ impl Status {
 fn main() -> Result<(), Error> {
     let a = args();
     let model = match &a.model {
+        Some(p) if p.ends_with(".dcwt") => dcwt(&std::fs::read(p).map_err(|e| format!("{p}: {e}"))?, a.float)?,
         Some(p) => Model::load(p)?,
-        None => builtin_model()?,
+        None => builtin_model(a.float)?,
     };
     let cluster = if a.port == 0 {
         None

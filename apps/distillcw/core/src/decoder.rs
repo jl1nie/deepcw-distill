@@ -160,6 +160,20 @@ impl Model {
     /// lives as long as the program (its weights are read in place from a copy kept for good).
     #[cfg(feature = "tiny")]
     pub fn from_dcwt(blob: &[u8]) -> Result<Arc<Self>, Error> {
+        Self::dcwt(blob, false)
+    }
+
+    /// As [`Model::from_dcwt`], with every weight and the attention in int8, as the CoreS3 runs
+    /// it: twice as fast on a PC. H0b copies synthetic CW alike down to -12 dB; on five minutes of
+    /// the synthetic ALL JA band the contest skimmer spotted the same runners, one caller fewer
+    /// and one bust more of 376 spots (`docs/en/results.md`).
+    #[cfg(feature = "tiny")]
+    pub fn from_dcwt_int8(blob: &[u8]) -> Result<Arc<Self>, Error> {
+        Self::dcwt(blob, true)
+    }
+
+    #[cfg(feature = "tiny")]
+    fn dcwt(blob: &[u8], int8: bool) -> Result<Arc<Self>, Error> {
         use distillcw_tiny::{blob::Blob, CHARS, BLANK, N42};
         // a 16-aligned copy that is never freed
         let words: &'static mut [u128] = Box::leak(vec![0u128; blob.len().div_ceil(16)].into_boxed_slice());
@@ -169,7 +183,11 @@ impl Model {
             std::slice::from_raw_parts(words.as_ptr() as *const u8, blob.len())
         };
         let b = Blob::parse(bytes).map_err(|e| format!("dcwt: {e:?}"))?;
-        let m = distillcw_tiny::model::Model::new(&b).map_err(|e| format!("dcwt: {e:?}"))?;
+        let mut m = distillcw_tiny::model::Model::new(&b).map_err(|e| format!("dcwt: {e:?}"))?;
+        if int8 {
+            m.quantize(distillcw_tiny::model::Quant::All);
+            m.quantize_attention();
+        }
         let c = m.cfg;
         if c.freq_bins != BINS {
             return Err(format!("dcwt: {} frequency bins, not {BINS}", c.freq_bins).into());
@@ -194,6 +212,11 @@ impl Model {
     #[cfg(not(feature = "tiny"))]
     pub fn from_dcwt(_blob: &[u8]) -> Result<Arc<Self>, Error> {
         Err("this build has no distillcw-tiny backend: give a *_stream.onnx model".into())
+    }
+
+    #[cfg(not(feature = "tiny"))]
+    pub fn from_dcwt_int8(_blob: &[u8]) -> Result<Arc<Self>, Error> {
+        Self::from_dcwt(_blob)
     }
 
     /// A fresh (zero) state for one channel.

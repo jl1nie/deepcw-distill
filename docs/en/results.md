@@ -734,6 +734,37 @@ to +0.5), 30+ dB -0.2 (-2.2 to +0.4); runners as before (medians within 0.2 dB).
 stations in a fade while they sent (a caller sends a second or two; the truth is the unfaded
 level) and callers sending together.
 
+### Speed: SIMD lanes, then the model in int8
+
+A profile of the skimmer (one thread, the 1.5 minutes above) put 88% of its time in the model
+(distillcw-tiny in float32), 81% in `ops::linear`, whose dot product kept four scalar sums that
+the compiler may not reorder into SIMD lanes. With no device product installed (a PC, the
+browser) `linear` now takes four frames at a time in eight lanes and the other products eight
+lanes; the decoder's noise level, a sort of 6 s of frames every chunk, is a selection
+(`select_nth_unstable`, the same value). 110 s became 43.7 s on one thread, 56.4 s 22.7 s on
+four, with the same 141 spots. (A tile of four outputs by four frames was not vectorised and ran
+2x slower. Batching every channel into one ONNX Runtime call would save under a fifth of a model
+step, a tenth of a millisecond on this Mac, and was not done; ONNX Runtime was slow here for
+another reason: its one session sits behind a lock, so the channels' steps ran one at a time.
+Skipping chunks with no signal would save little: 2% of a busy band's chunks have nothing over 3
+in the decoder's input, and a channel nobody sends on is closed.)
+
+The skimmer then runs the model in int8 by default (`--float` for float32), as the CoreS3 does:
+every weight and the attention (`Quant::All`, `quantize_attention`). On synthetic CW H0b copies
+the same text in int8 from 30 to 0 dB and errs alike below (0.44%, 5.8% and 27% at -6, -10 and
+-12 dB in both). Three five-minute ALL JA bands (seeds 2-4), H0b:
+
+| | float32 | int8 |
+|---|---|---|
+| Runners on 60 s or more, spotted | 258 of 260 | 258 of 260 |
+| Callers spotted | 790 of 1612 | 790 of 1612 |
+| Busted calls | 17 of 1079 spots | 16 of 1078 spots |
+| Time, 9 threads | 62-75 s | 31-34 s |
+
+Twice as fast for the same copy: the five minutes take 31-34 s on 9 threads (9 times real time),
+the 1.5 minutes 12 s on 4 threads (7.5 times). In int8 a third of the time is the int8 products
+(plain Rust, not yet SIMD), 14% the channel filters.
+
 ## CoreS3: both sides of a QSO, and the caller after our CQ, without a tap (2026-12-19)
 
 The operator decides the CoreS3's station (design A: no switch mid-QSO), but the user found
