@@ -10,9 +10,6 @@ description = "DistillCW's contest skimmer: a whole CW band from a SpyServer (or
 
 [dependencies]
 num-complex = "0.4"
-distillcw-core = { path = "../core", default-features = false }
-
-[features]
-default = ["ort"]
-ort = ["distillcw-core/ort"]
-tiny = ["distillcw-core/tiny"]
+# pure Rust: the model by distillcw-tiny (int8), no ONNX Runtime. With ORT the channels' steps
+# queued on its one session (results.md, "Speed").
+distillcw-core = { path = "../core", default-features = false, features = ["tiny"] }

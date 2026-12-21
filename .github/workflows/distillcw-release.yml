@@ -66,9 +66,9 @@ jobs:
             npx tauri build --bundles nsis
           fi
 
-      # pure Rust (the model as .dcwt, built in): the build every skimmer figure was measured on
+      # pure Rust (the model as .dcwt, built in, run in int8)
       - name: Build the contest skimmer
-        run: cargo build --release -p distillcw-skim --no-default-features --features tiny --bins
+        run: cargo build --release -p distillcw-skim --bins
 
       - name: Collect the files
         shell: bash

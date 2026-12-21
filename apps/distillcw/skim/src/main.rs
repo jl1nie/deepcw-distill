@@ -2,7 +2,7 @@
 //!
 //!     distillcw-skim --spyserver HOST:PORT [--span 7000 7060] [--centre KHZ] [--gain N]
 //!     distillcw-skim --iq FILE.cf32 [--iq-fs 114000] [--iq-centre 7030] [--realtime]
-//!       [--call JL1NIE] [--port 7300] [--threads N] [--model PATH (default: the one built in)]
+//!       [--call JL1NIE] [--port 7300] [--threads N] [--model PATH.dcwt (default: the one built in)]
 //!       [--float (the model in float32; int8 by default, twice as fast)]
 //!
 //! Spots go to stdout and, in the DX cluster's format, to every logger connected over telnet
@@ -88,19 +88,10 @@ fn args() -> Args {
     a
 }
 
-/// The model built in: the app's (H0b), as ONNX for ONNX Runtime, or the same checkpoint as a
-/// `.dcwt` for the pure-Rust build (`--no-default-features --features tiny`), there in int8
-/// unless `float`.
+/// The model built in: the app's (H0b) as a `.dcwt`, run by distillcw-tiny in int8 unless
+/// `float`.
 fn builtin_model(float: bool) -> Result<std::sync::Arc<Model>, Error> {
-    #[cfg(feature = "ort")]
-    {
-        let _ = float;
-        Model::from_memory(include_bytes!("../../models/model_stream.onnx"), include_bytes!("../../models/model_stream.onnx.json"))
-    }
-    #[cfg(not(feature = "ort"))]
-    {
-        dcwt(include_bytes!("../../../../models/s3/h0/h0.dcwt"), float)
-    }
+    dcwt(include_bytes!("../../../../models/s3/h0/h0.dcwt"), float)
 }
 
 fn dcwt(blob: &[u8], float: bool) -> Result<std::sync::Arc<Model>, Error> {
@@ -155,8 +146,7 @@ impl Status {
 fn main() -> Result<(), Error> {
     let a = args();
     let model = match &a.model {
-        Some(p) if p.ends_with(".dcwt") => dcwt(&std::fs::read(p).map_err(|e| format!("{p}: {e}"))?, a.float)?,
-        Some(p) => Model::load(p)?,
+        Some(p) => dcwt(&std::fs::read(p).map_err(|e| format!("{p}: {e}"))?, a.float)?,
         None => builtin_model(a.float)?,
     };
     let cluster = if a.port == 0 {
