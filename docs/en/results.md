@@ -852,6 +852,12 @@ with SSSE3 and 45 s with the plain products. Without AVX2 the skimmer is now 3.5
 0.4.0 (SSSE3 forced on this CPU). Built for x86-64-v3 as a whole (AVX2 and FMA everywhere) it
 ran 10% faster again with the same spots; the release stays built for plain x86-64.
 
+The channel filter's two mixers then turned a phasor each sample instead of calling `sin` and
+`cos` (restarted from the exact phase every block, so within about 1e-13), and its buffers and
+the noise estimate's are kept between calls. These are not bit-exact, but the spots of the three
+bands stayed the same line for line (runners 259 of 261, callers 792 of 1612, 19 busted of 1083
+spots), and 9 threads took 27.0-27.4 s: 1.5% less.
+
 ### The apps on int8, without ONNX Runtime
 
 The app, the command line and the web version then left ONNX Runtime too: all run H0b's `.dcwt`

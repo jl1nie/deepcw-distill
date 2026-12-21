@@ -28,6 +28,17 @@ pub struct Steer {
     /// the last `FINE` outputs, and the block being summed (samples, power, phasor)
     y_hist: Vec<Complex<f32>>,
     acc: (usize, f32, Complex<f32>),
+    /// the filter's output of the last call (kept for its allocation)
+    y: Vec<Complex<f32>>,
+}
+
+/// `e^{j·(ph + w)}, e^{j·2(ph + w)}...`: a phasor turned by `e^{j·w}` each sample. Started
+/// from `sin`/`cos` of the exact phase at every block, so the error of the products (about
+/// 1e-16 a step in f64) stays near 1e-13 over a block; a `sin`/`cos` per sample cost more than
+/// the rest of the mixing.
+fn rotator(ph: f64, w: f64) -> (Complex<f64>, Complex<f64>) {
+    let p = ph + w;
+    (Complex::new(p.cos(), p.sin()), Complex::new(w.cos(), w.sin()))
 }
 
 /// Samples in a `fine` block: 5 ms at 3200 Hz, offsets to ±160 Hz unambiguous.
@@ -64,6 +75,7 @@ impl Steer {
             fine: vec![],
             y_hist: vec![Complex::new(0.0, 0.0); FINE],
             acc: (0, 0.0, Complex::new(0.0, 0.0)),
+            y: vec![],
         }
     }
 
@@ -76,15 +88,19 @@ impl Steer {
         let mut zz = std::mem::take(&mut self.hist);
         zz.reserve(x.len());
         let w_in = 2.0 * PI * self.f / FS as f64;
-        for (i, &v) in x.iter().enumerate() {
-            let ph = self.ph_in + w_in * (i + 1) as f64;
-            let c = Complex::new(ph.cos(), -ph.sin()) * v as f64;
+        // e^{-j·ph} at ph = ph_in + w_in·(i + 1)
+        let (mut r, step) = rotator(-self.ph_in, -w_in);
+        for &v in x {
+            let c = r * v as f64;
             zz.push(Complex::new(c.re as f32, c.im as f32));
+            r *= step;
         }
         self.ph_in = (self.ph_in + w_in * x.len() as f64).rem_euclid(2.0 * PI);
-        let mut y: Vec<Complex<f32>> = Vec::new();
+        let mut y = std::mem::take(&mut self.y);
+        y.clear();
         self.taps.run(&zz, x.len(), &mut y);
-        self.hist = zz[zz.len() - (taps - 1)..].to_vec();
+        zz.drain(..zz.len() - (taps - 1));
+        self.hist = zz;
         let mean = y.iter().fold(Complex::new(0.0f32, 0.0f32), |a, b| a + b) / y.len() as f32;
         self.power = y.iter().map(|c| c.norm_sqr() as f64).sum::<f64>() / y.len() as f64;
         self.fine.clear();
@@ -99,19 +115,27 @@ impl Steer {
             }
         }
         // y_hist[i] holds the output FINE before the next call's i-th
-        let mut h: Vec<Complex<f32>> = self.y_hist.iter().chain(y.iter()).copied().collect();
-        self.y_hist = h.split_off(h.len() - FINE);
+        if y.len() >= FINE {
+            self.y_hist.copy_from_slice(&y[y.len() - FINE..]);
+        } else {
+            self.y_hist.rotate_left(y.len());
+            let k = FINE - y.len();
+            self.y_hist[k..].copy_from_slice(&y);
+        }
         let nb = mean.norm_sqr() as f64;
         let w_out = 2.0 * PI * self.out_pitch / FS as f64;
+        // Re(y · e^{j·ph}) at ph = ph_out + w_out·(i + 1)
+        let (mut r, step) = rotator(self.ph_out, w_out);
         let out = y
             .iter()
-            .enumerate()
-            .map(|(i, c)| {
-                let ph = self.ph_out + w_out * (i + 1) as f64;
-                (c.re as f64 * ph.cos() - c.im as f64 * ph.sin()) as f32
+            .map(|c| {
+                let v = (c.re as f64 * r.re - c.im as f64 * r.im) as f32;
+                r *= step;
+                v
             })
             .collect();
         self.ph_out = (self.ph_out + w_out * x.len() as f64).rem_euclid(2.0 * PI);
+        self.y = y;
         (out, nb)
     }
 }
