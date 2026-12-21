@@ -16,6 +16,7 @@ trusting a copy, run and S&P): https://github.com/jl1nie/deepcw-distill/blob/mai
 | static library | `distillcw.lib` | `libdistillcw.a` |
 | system libraries the static one needs | `native-libs.txt` | `native-libs.txt` |
 | header, example | `distillcw.h`, `decode_wav.c` | the same |
+| for CPUs with AVX2 and FMA (x86-64-v3) | `x86-64-v3/`: the same three, 10% faster; they do not start on older CPUs, so load them only when `IsProcessorFeaturePresent(PF_AVX2_INSTRUCTIONS_AVAILABLE)` | (arm64) |
 
 ## Build the example
 

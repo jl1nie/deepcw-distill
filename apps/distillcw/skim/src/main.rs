@@ -143,13 +143,63 @@ impl Status {
     }
 }
 
+/// The release ships this program twice on x86-64: built for plain x86-64 and, beside it as
+/// `distillcw-skim-v3`, for x86-64-v3 (AVX2 and FMA everywhere: 10% faster, the same spots).
+/// The plain one hands over to the other when the CPU has every x86-64-v3 feature, with the
+/// same arguments (`DISTILLCW_V3=off` stays here).
+#[cfg(target_arch = "x86_64")]
+fn hand_over_to_v3() {
+    if cfg!(target_feature = "avx2") || std::env::var("DISTILLCW_V3").is_ok_and(|v| v == "off") {
+        return; // this is the v3 build, or asked not to
+    }
+    let v3 = ["avx", "avx2", "bmi1", "bmi2", "f16c", "fma", "lzcnt", "movbe", "xsave"];
+    let has = |f: &str| match f {
+        "avx" => std::is_x86_feature_detected!("avx"),
+        "avx2" => std::is_x86_feature_detected!("avx2"),
+        "bmi1" => std::is_x86_feature_detected!("bmi1"),
+        "bmi2" => std::is_x86_feature_detected!("bmi2"),
+        "f16c" => std::is_x86_feature_detected!("f16c"),
+        "fma" => std::is_x86_feature_detected!("fma"),
+        "lzcnt" => std::is_x86_feature_detected!("lzcnt"),
+        "movbe" => std::is_x86_feature_detected!("movbe"),
+        "xsave" => std::is_x86_feature_detected!("xsave"),
+        _ => false,
+    };
+    if !v3.iter().all(|f| has(f)) {
+        return;
+    }
+    let Ok(me) = std::env::current_exe() else { return };
+    let name = if cfg!(windows) { "distillcw-skim-v3.exe" } else { "distillcw-skim-v3" };
+    let other = me.with_file_name(name);
+    if !other.is_file() {
+        return;
+    }
+    let mut cmd = std::process::Command::new(&other);
+    cmd.args(std::env::args_os().skip(1));
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        let e = cmd.exec(); // returns only on failure
+        eprintln!("{}: {e}; going on here", other.display());
+    }
+    #[cfg(not(unix))]
+    match cmd.status() {
+        // Ctrl-C reaches both (one console); the plain one only waits
+        Ok(st) => std::process::exit(st.code().unwrap_or(1)),
+        Err(e) => eprintln!("{}: {e}; going on here", other.display()),
+    }
+}
+
 fn main() -> Result<(), Error> {
+    #[cfg(target_arch = "x86_64")]
+    hand_over_to_v3();
     let a = args();
     let model = match &a.model {
         Some(p) => dcwt(&std::fs::read(p).map_err(|e| format!("{p}: {e}"))?, a.float)?,
         None => builtin_model(a.float)?,
     };
-    eprintln!("model: {}", if a.float { "float32".to_string() } else { format!("int8, {} products", distillcw_core::simd::name()) });
+    let build = if cfg!(target_feature = "avx2") { ", x86-64-v3 build" } else { "" };
+    eprintln!("model: {}{build}", if a.float { "float32".to_string() } else { format!("int8, {} products", distillcw_core::simd::name()) });
     let cluster = if a.port == 0 {
         None
     } else {

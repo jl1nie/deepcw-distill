@@ -8,10 +8,15 @@
 #   DistillCW_<version>_aarch64.dmg     macOS, Apple Silicon (ad-hoc signed, not notarized)
 #   distillcw-skim-<version>-windows-x64.zip, -macos-aarch64.tar.gz
 #                                       the contest skimmer (command line) and the stand-in
-#                                       SpyServer with a synthetic ALL JA band to try it
+#                                       SpyServer with a synthetic ALL JA band to try it; on
+#                                       Windows also distillcw-skim-v3.exe, built for x86-64-v3,
+#                                       which distillcw-skim.exe hands over to on a CPU with it
 #   distillcw-capi-<version>-windows-x64.zip, -macos-aarch64.tar.gz
 #                                       the C API: the receiver as a library (shared and
-#                                       static), its header and an example, for loggers
+#                                       static), its header and an example, for loggers; on
+#                                       Windows a second build for x86-64-v3 in x86-64-v3/
+# The app (installer, DistillCW.exe) is built for plain x86-64 only: it needs 1-2% of a core,
+# and its int8 products pick the CPU's own SIMD at run time anyway.
 # Run it by hand (Actions > DistillCW release > Run workflow) to get the same files as
 # workflow artifacts, without a release.
 name: DistillCW release
@@ -73,6 +78,18 @@ jobs:
       - name: Build the contest skimmer
         run: cargo build --release -p distillcw-skim --bins
 
+      # The skimmer and the C API again for x86-64-v3 (AVX2 and FMA everywhere, 10% faster,
+      # the same results): Windows only (the Mac build is arm64). The runner's CPU has it.
+      - name: Build and test for x86-64-v3 (skimmer, C API)
+        if: matrix.name == 'windows'
+        shell: bash
+        env:
+          RUSTFLAGS: -C target-cpu=x86-64-v3
+        run: |
+          cargo test --release -p distillcw-core -p distillcw-capi --target-dir target-v3
+          cargo build --release -p distillcw-skim --bin distillcw-skim --target-dir target-v3
+          cargo build --release -p distillcw-capi --target-dir target-v3
+
       - name: Build and test the C API
         shell: bash
         run: |
@@ -104,8 +121,11 @@ jobs:
             cp target/release/distillcw.exe ../../dist-release/DistillCW.exe
             cp target/release/bundle/nsis/*-setup.exe ../../dist-release/
             cp target/release/distillcw-skim.exe target/release/distillcw-fake-spyserver.exe skim-pack/
+            cp target-v3/release/distillcw-skim.exe skim-pack/distillcw-skim-v3.exe
             (cd skim-pack && 7z a ../../../dist-release/distillcw-skim-$version-windows-x64.zip .)
             cp target/release/distillcw.dll target/release/distillcw.dll.lib target/release/distillcw.lib capi-pack/
+            mkdir -p capi-pack/x86-64-v3
+            cp target-v3/release/distillcw.dll target-v3/release/distillcw.dll.lib target-v3/release/distillcw.lib capi-pack/x86-64-v3/
             (cd capi-pack && 7z a ../../../dist-release/distillcw-capi-$version-windows-x64.zip .)
           fi
           ls -la ../../dist-release
@@ -152,9 +172,9 @@ jobs:
           distillcw-skim --spyserver HOST:PORT --call YOURCALL   # your own SpyServer
           ```
 
-          On macOS remove the quarantine flag first: `xattr -d com.apple.quarantine distillcw-skim distillcw-fake-spyserver`.
+          On macOS remove the quarantine flag first: `xattr -d com.apple.quarantine distillcw-skim distillcw-fake-spyserver`. On Windows keep `distillcw-skim-v3.exe` beside `distillcw-skim.exe`: on a CPU with AVX2 and FMA (x86-64-v3) it is used instead, 10% faster.
 
-          **C API (for logger developers)**: `distillcw-capi-*.zip` / `.tar.gz` holds the receiver as a library (`distillcw.dll` / `libdistillcw.dylib`, and static), `distillcw.h` and an example: audio in, decoded characters out for every station or one, the model built in. Callable from C, C++, C#, Delphi, Python and anything with a C interface. Guide: [docs/en/integration.md](https://github.com/jl1nie/deepcw-distill/blob/main/docs/en/integration.md).
+          **C API (for logger developers)**: `distillcw-capi-*.zip` / `.tar.gz` holds the receiver as a library (`distillcw.dll` / `libdistillcw.dylib`, and static), `distillcw.h` and an example: audio in, decoded characters out for every station or one, the model built in. Callable from C, C++, C#, Delphi, Python and anything with a C interface. On Windows, `x86-64-v3/` holds the same library built for CPUs with AVX2 and FMA (10% faster; it does not start on older ones): load it when the CPU has them. Guide: [docs/en/integration.md](https://github.com/jl1nie/deepcw-distill/blob/main/docs/en/integration.md).
           EOF
           )
           gh release view "$tag" >/dev/null 2>&1 \

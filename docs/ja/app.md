@@ -173,7 +173,7 @@ npx vite preview --mode web   # http://localhost:4173/ で開く
 DX de JL1NIE-#:   7012.3  JA1ABC       CW  25 dB  CQ                 1234Z
 ```
 
-リリースページから `distillcw-skim-<版>-windows-x64.zip` か `-macos-aarch64.tar.gz` を取って展開します（macOS では一度 `xattr -d com.apple.quarantine distillcw-skim distillcw-fake-spyserver` を実行してください）。あとはターミナルで
+リリースページから `distillcw-skim-<版>-windows-x64.zip` か `-macos-aarch64.tar.gz` を取って展開します（macOS では一度 `xattr -d com.apple.quarantine distillcw-skim distillcw-fake-spyserver` を実行してください。Windows では `distillcw-skim-v3.exe` を `distillcw-skim.exe` と同じフォルダに置いたままにします。AVX2 と FMA のある CPU では、こちらが代わりに動き、1 割速くなります）。あとはターミナルで
 
 ```
 distillcw-skim --spyserver HOST:PORT --call 自局のコール

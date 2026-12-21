@@ -50,7 +50,7 @@ for block in audio_blocks() {                             // f32、ブロック�
 
 ## 2. C API
 
-`apps/distillcw/capi`（`distillcw-capi`）は、1 節の受信機（モデル内蔵の `Engine`）を普通の C の関数で使えるようにしたものです。ヘッダーは `apps/distillcw/capi/include/distillcw.h` です。0.4.2 以降は、Windows（x64）と macOS（Apple Silicon）用にビルドしたものを [リリースのページ](https://github.com/jl1nie/deepcw-distill/releases) に置きます（`distillcw-capi-*.zip` / `.tar.gz`：共有ライブラリと静的ライブラリ、ヘッダー、例、静的ライブラリに要るシステムのライブラリ）。自分でビルドするなら：
+`apps/distillcw/capi`（`distillcw-capi`）は、1 節の受信機（モデル内蔵の `Engine`）を普通の C の関数で使えるようにしたものです。ヘッダーは `apps/distillcw/capi/include/distillcw.h` です。0.4.2 以降は、Windows（x64）と macOS（Apple Silicon）用にビルドしたものを [リリースのページ](https://github.com/jl1nie/deepcw-distill/releases) に置きます（`distillcw-capi-*.zip` / `.tar.gz`：共有ライブラリと静的ライブラリ、ヘッダー、例、静的ライブラリに要るシステムのライブラリ。Windows では `x86-64-v3/` に、AVX2 と FMA のある CPU 向けにビルドした同じライブラリがあります。1 割速く、それより古い CPU では動きません。`IsProcessorFeaturePresent(PF_AVX2_INSTRUCTIONS_AVAILABLE)` が真のときに読み込んでください）。自分でビルドするなら：
 
 ```bash
 cd apps/distillcw

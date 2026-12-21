@@ -261,7 +261,8 @@ DX de JL1NIE-#:   7012.3  JA1ABC       CW  25 dB  CQ                 1234Z
 
 Download `distillcw-skim-<version>-windows-x64.zip` or `-macos-aarch64.tar.gz` from the release
 page and unpack it (on macOS run `xattr -d com.apple.quarantine distillcw-skim
-distillcw-fake-spyserver` once). Then, in a terminal:
+distillcw-fake-spyserver` once; on Windows keep `distillcw-skim-v3.exe` beside
+`distillcw-skim.exe`: on a CPU with AVX2 and FMA it takes over, 10% faster). Then, in a terminal:
 
 ```
 distillcw-skim --spyserver HOST:PORT --call YOURCALL

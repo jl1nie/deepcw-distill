@@ -68,7 +68,10 @@ model built in) behind plain C functions. The header is `apps/distillcw/capi/inc
 Built libraries for Windows (x64) and macOS (Apple Silicon) are on the
 [releases page](https://github.com/jl1nie/deepcw-distill/releases) from 0.4.2 on
 (`distillcw-capi-*.zip` / `.tar.gz`: the shared and static libraries, the header, the
-example, and the system libraries the static one needs); or build them:
+example, and the system libraries the static one needs; on Windows `x86-64-v3/` holds the
+same libraries built for CPUs with AVX2 and FMA, 10% faster, which do not start on older ones:
+load them when `IsProcessorFeaturePresent(PF_AVX2_INSTRUCTIONS_AVAILABLE)` says so); or build
+them:
 
 ```bash
 cd apps/distillcw
