@@ -453,28 +453,35 @@ exchange, where a word of two letters is easy to get wrong.
 
 ### The state checked against the call area (2026-12-21)
 
-We now send our power in cut numbers (`5NN ATT`). A state is taken only when it is in the
-list of states and provinces and either fits the call's area (`contest::fits_call`: W1 →
-New England, VE3 → ON, …) with the report or after `ST?`, or comes twice (a station living
-outside its area: a tenth of them here). Else `ST?`, three times at most; then the state
-copied most often is logged. A state word is no longer read as a fragment of the call
-(before, `CA CA CA` after `ST?` made the operator send the call again). Hypothesis: the
-wrong states go, for a few more `ST?`. Same runs as above, 2 a minute (busted, wrong state):
+We now send our power in cut numbers (`5NN ATT`) and, when we give our call, `TU JL1NIE
+TEST`. The states are the ARRL DX rules' multipliers (v2.0, 2024-01-04, 5.2.3): the 48
+contiguous states, DC, and the Canadian provinces and territories plus Labrador (LB, VO2,
+counted apart from NL, VO1); Alaska and Hawaii count as DXCC entities. A state is taken only
+when it is in that list and either fits the call's area (`contest::fits_call`: W1 → New
+England, W3 → PA, DE, MD, DC, VE1 → NS or NB, VO2 → LB, …) with the report or after `ST?`,
+or comes twice (a station living outside its area: a tenth of them here). Else `ST?`, three
+times at most; then the state copied most often is logged. A state word is no longer read as
+a fragment of the call (before, `CA CA CA` after `ST?` made the operator send the call
+again). Hypothesis: the wrong states go, for a few more `ST?`.
 
-| | Before | Checked |
+2 a minute, 20 minutes; before: seeds 0-9 as above; checked: seeds 0-29 (busted, wrong
+state):
+
+| | Before (10 seeds) | Checked (30 seeds) |
 |---|---|---|
-| Ideal (oracle) | 112.2 | 111.3 |
-| Human T −15 | 92.4 (1, 1) | 95.7 (2, 0) |
-| Human T −12 | 88.8 (1, 0) | 89.4 (3, 0) |
-| Human T −9 | 78.0 (0, 1) | 70.8 (4, 1) |
-| **The app (H0b)** | **82.5** (4, 5) | **98.1** (1, 1) |
+| Ideal (oracle) | 112.2 | 113.5 |
+| Human T −15 | 92.4 (1, 1) | 96.4 (4, 0) |
+| Human T −12 | 88.8 (1, 0) | 93.2 (6, 0) |
+| Human T −9 | 78.0 (0, 1) | 80.4 (2, 1) |
+| **The app (H0b)** | **82.5** (4, 5) | **85.0** (4, 2) |
 
-- The app's wrong states 5 → 1, with 50 `ST?` in 200 minutes (30 before). The one left is
-  `DE` from a W3, which fits the call area (W3 is PA, DE, MD): the check cannot catch a
-  wrong state of the right area. The app is now 2 above the base human (95% −5 to +11), 9
-  above T −12 and 27 above T −9.
-- The fix that counts is the second: a station answering `ST?` with its state alone was sent
-  the call again, a whole over lost.
+- The app's wrong states 5 in 10 seeds → 2 in 30, with 177 `ST?` in 600 minutes. The two
+  left fit the check: `MT` from a 7 (MT is a 7 state) and `MS` heard twice from a 0.
+- The app is 11 under the base human (95% −18 to −4), 8 under T −12 and level with T −9.
+  Ten seeds are too few for this: with the same rules they gave the app +2 against the base
+  human before the list changed, and −12 after (the callers drawn differently).
+- What the app loses is the exchange, not the call: 448 `AGN?` against the human's 559, but
+  177 `ST?` against 137 and 119 wrong picks against 24.
 
 ## CoreS3: both sides of a QSO, and the caller after our CQ, without a tap (2026-12-19)
 

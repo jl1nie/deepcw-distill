@@ -19,21 +19,28 @@
 
 use crate::demo::Rng;
 
-/// States and provinces (ARRL DX: the 48 contiguous states and the Canadian provinces and
-/// territories; DC counts as Maryland).
+/// The multipliers W/VE stations send, as the ARRL DX rules (v2.0, 2024-01-04, 5.2.3) count
+/// them: the 48 contiguous states (Alaska and Hawaii count as DXCC entities), the District of
+/// Columbia (DC), and the Canadian provinces and territories plus Labrador (LB: VO2 counts apart
+/// from VO1, NL, "by reason of tradition"). Abbreviations as the ARRL Contest Multipliers List;
+/// Canada: NB (VE1, VE9), NS (VE1), QC (VE2), ON (VE3), MB (VE4), SK (VE5), AB (VE6), BC (VE7),
+/// NT (VE8), NL (VO1), LB (VO2), NU (VY0), YT (VY1), PE (VY2). The US ones (with DC) come first.
 pub const STATES: &[&str] = &[
-    "CT", "ME", "MA", "NH", "RI", "VT", "NY", "NJ", "PA", "DE", "MD", "AL", "FL", "GA", "KY", "NC", "SC", "TN", "VA", "AR",
-    "LA", "MS", "NM", "OK", "TX", "CA", "AZ", "ID", "MT", "NV", "OR", "UT", "WA", "WY", "MI", "OH", "WV", "IL", "IN", "WI",
-    "CO", "IA", "KS", "MN", "MO", "NE", "ND", "SD", "NS", "QC", "ON", "MB", "SK", "AB", "BC", "NT", "NB", "NL", "YT", "PE",
-    "NU",
+    "CT", "ME", "MA", "NH", "RI", "VT", "NY", "NJ", "PA", "DE", "MD", "DC", "AL", "FL", "GA", "KY", "NC", "SC", "TN", "VA",
+    "AR", "LA", "MS", "NM", "OK", "TX", "CA", "AZ", "ID", "MT", "NV", "OR", "UT", "WA", "WY", "MI", "OH", "WV", "IL", "IN",
+    "WI", "CO", "IA", "KS", "MN", "MO", "NE", "ND", "SD", "NB", "NS", "QC", "ON", "MB", "SK", "AB", "BC", "NT", "NL", "LB",
+    "NU", "YT", "PE",
 ];
+
+/// How many of `STATES` are US (the 48 states and DC).
+const US_N: usize = 49;
 
 /// The states of each US call area (index = the digit).
 const AREAS: [&[&str]; 10] = [
     &["CO", "IA", "KS", "MN", "MO", "NE", "ND", "SD"],
     &["CT", "ME", "MA", "NH", "RI", "VT"],
     &["NY", "NJ"],
-    &["PA", "DE", "MD"],
+    &["PA", "DE", "MD", "DC"],
     &["AL", "FL", "GA", "KY", "NC", "SC", "TN", "VA"],
     &["AR", "LA", "MS", "NM", "OK", "TX"],
     &["CA"],
@@ -143,9 +150,14 @@ pub fn is_wve(call: &str) -> bool {
 
 /// A made-up W/VE call.
 pub fn wve_call(r: &mut Rng) -> String {
-    const PRE: &[&str] = &["K", "W", "N", "K", "W", "N", "AA", "AB", "AC", "AD", "AE", "AF", "AG", "AI", "AJ", "AK", "KA", "KB", "KC", "KD", "KE", "KF", "KG", "KI", "KJ", "KK", "KN", "KO", "KQ", "KR", "KS", "KT", "KU", "KV", "KW", "KX", "KY", "KZ", "NA", "NB", "NC", "ND", "NE", "NF", "NG", "NI", "NJ", "NK", "NM", "NN", "NO", "NQ", "NR", "NS", "NT", "NU", "NV", "NW", "NX", "NY", "NZ", "WA", "WB", "WD", "WG", "WJ", "WK", "WO", "WQ", "WR", "WS", "WT", "WU", "WV", "WW", "WX", "WY", "WZ", "VE", "VE", "VA"];
+    const PRE: &[&str] = &["K", "W", "N", "K", "W", "N", "AA", "AB", "AC", "AD", "AE", "AF", "AG", "AI", "AJ", "AK", "KA", "KB", "KC", "KD", "KE", "KF", "KG", "KI", "KJ", "KK", "KN", "KO", "KQ", "KR", "KS", "KT", "KU", "KV", "KW", "KX", "KY", "KZ", "NA", "NB", "NC", "ND", "NE", "NF", "NG", "NI", "NJ", "NK", "NM", "NN", "NO", "NQ", "NR", "NS", "NT", "NU", "NV", "NW", "NX", "NY", "NZ", "WA", "WB", "WD", "WG", "WJ", "WK", "WO", "WQ", "WR", "WS", "WT", "WU", "WV", "WW", "WX", "WY", "WZ", "VE", "VE", "VA", "VO", "VY"];
     let pre = PRE[r.below(PRE.len())];
-    let digit = if pre.starts_with('V') { [1, 2, 3, 3, 3, 4, 5, 6, 7, 7, 9][r.below(11)] } else { r.below(10) };
+    let digit = match pre {
+        "VO" => 1 + r.below(2),
+        "VY" => r.below(3),
+        p if p.starts_with('V') => [1, 2, 3, 3, 3, 4, 5, 6, 7, 7, 8, 9][r.below(12)],
+        _ => r.below(10),
+    };
     let n = if pre.len() == 1 { 2 + r.below(2) } else { 1 + r.below(3) };
     let suffix: String = (0..n).map(|_| (b'A' + r.below(26) as u8) as char).collect();
     format!("{pre}{digit}{suffix}")
@@ -158,12 +170,14 @@ pub fn state_of(r: &mut Rng, call: &str) -> String {
     let digit = call.chars().find(|c| c.is_ascii_digit()).and_then(|c| c.to_digit(10)).unwrap_or(0) as usize;
     let ve = call.starts_with("VE") || call.starts_with("VA") || call.starts_with("VO") || call.starts_with("VY");
     if moved {
-        let n = if ve { STATES.len() } else { 48 };
+        let n = if ve { STATES.len() } else { US_N };
         return STATES[r.below(n)].into();
     }
     if ve {
         let s = match (&call[..2], digit) {
+            ("VO", 2) => "LB",
             ("VO", _) => "NL",
+            (_, 1) if r.random() < 0.3 => "NB",
             ("VY", 1) => "YT",
             ("VY", 2) => "PE",
             ("VY", 0) => "NU",
@@ -191,7 +205,12 @@ pub fn fits_call(call: &str, state: &str) -> bool {
     let Some(digit) = call.chars().find(|c| c.is_ascii_digit()).and_then(|c| c.to_digit(10)) else { return false };
     let ve = ["VE", "VA", "VO", "VY"].iter().any(|p| call.starts_with(p));
     if ve {
+        // VE1 is New Brunswick or Nova Scotia
+        if digit == 1 && !call.starts_with("VO") && !call.starts_with("VY") && state == "NB" {
+            return true;
+        }
         let s = match (&call[..2], digit) {
+            ("VO", 2) => "LB",
             ("VO", _) => "NL",
             ("VY", 1) => "YT",
             ("VY", 2) => "PE",
@@ -234,6 +253,13 @@ mod tests {
         assert!(fits_call("VE3XX", "ON"));
         assert!(!fits_call("VE3XX", "QC"));
         assert!(fits_call("VO1AA", "NL"));
+        assert!(fits_call("VO2AA", "LB"));
+        assert!(!fits_call("VO2AA", "NL"));
+        assert!(fits_call("W3LPL", "DC"));
+        assert!(fits_call("VE1AA", "NB") && fits_call("VE1AA", "NS") && fits_call("VE9AA", "NB"));
+        assert!(fits_call("VY2AA", "PE") && fits_call("VY0AA", "NU") && fits_call("VY1AA", "YT") && fits_call("VE8AA", "NT"));
+        assert_eq!(STATES.len(), US_N + 14);
+        assert!(STATES[..US_N].contains(&"DC") && !STATES[..US_N].contains(&"NB"));
         assert!(!fits_call("JA1ABC", "CA"));
     }
 
