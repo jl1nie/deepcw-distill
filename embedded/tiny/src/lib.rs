@@ -34,7 +34,7 @@ pub const CHARS: &[u8; 41] = b",./0123456789?ABCDEFGHIJKLMNOPQRSTUVWXYZ ";
 pub const BLANK: usize = 41;
 pub const N42: usize = 42;
 
-pub use ops::{dot_i8_plain, set_dot, set_dot_i8, clear_dot_i8_rows, set_dot_i8_rows, set_par2, set_silu, silu, DotRows, Par2};
+pub use ops::{dot_i8_plain, set_dot, set_dot_i8, clear_dot_i8_rows, set_dot_i8_rows, set_par2, set_silu, set_exp, set_sigmoid, silu, sigmoid, DotRows, Par2};
 
 /// The dot product the model's matrix multiplies use (for device benchmarks).
 /// For device benchmarks only.

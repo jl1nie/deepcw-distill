@@ -430,9 +430,37 @@ pub fn set_silu(f: fn(&mut [f32])) {
     SILU.store(f as usize, core::sync::atomic::Ordering::Relaxed);
 }
 
-fn silu_fn() -> Option<fn(&mut [f32])> {
-    let f = SILU.load(core::sync::atomic::Ordering::Relaxed);
-    // SAFETY: only set_silu stores here, from a `fn(&mut [f32])`
+pub(crate) fn silu_fn() -> Option<fn(&mut [f32])> {
+    hook(&SILU)
+}
+
+/// `exp` and `sigmoid` over a slice, as a host can install them ([`set_exp`], [`set_sigmoid`]).
+static EXP: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+static SIGMOID: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// Use `f` for the attention's softmax: `v = exp(v)` for every value, with the same results as
+/// [`exp`]. Without it the model takes `exp` value by value, as before.
+pub fn set_exp(f: fn(&mut [f32])) {
+    EXP.store(f as usize, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// Use `f` for the convolution module's GLU: `v = sigmoid(v)` for every value, with the same
+/// results as [`sigmoid`].
+pub fn set_sigmoid(f: fn(&mut [f32])) {
+    SIGMOID.store(f as usize, core::sync::atomic::Ordering::Relaxed);
+}
+
+pub(crate) fn exp_fn() -> Option<fn(&mut [f32])> {
+    hook(&EXP)
+}
+
+pub(crate) fn sigmoid_fn() -> Option<fn(&mut [f32])> {
+    hook(&SIGMOID)
+}
+
+fn hook(h: &core::sync::atomic::AtomicUsize) -> Option<fn(&mut [f32])> {
+    let f = h.load(core::sync::atomic::Ordering::Relaxed);
+    // SAFETY: only set_silu, set_exp and set_sigmoid store in these, from a `fn(&mut [f32])`
     (f != 0).then(|| unsafe { core::mem::transmute::<usize, fn(&mut [f32])>(f) })
 }
 

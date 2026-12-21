@@ -10,7 +10,7 @@ use alloc::vec::Vec;
 use libm::{cosf, expf, logf, sinf, sqrtf};
 
 use crate::blob::{Blob, Config, Error};
-use crate::ops::{as_f32, as_i8, as_i8_mut, dot, dot_i8_rows, exp, layer_norm, layer_norm_to, linear, log_softmax, par2, quantize_row, round_i8, absmax, sigmoid, silu, QLin, Shared, A16, A16q};
+use crate::ops::{as_f32, as_i8, as_i8_mut, dot, dot_i8_rows, exp, exp_fn, sigmoid_fn, silu_fn, layer_norm, layer_norm_to, linear, log_softmax, par2, quantize_row, round_i8, absmax, sigmoid, silu, QLin, Shared, A16, A16q};
 use crate::prof::{self, Part};
 use crate::{BLANK, N42};
 
@@ -581,6 +581,8 @@ impl<'a> Model<'a> {
         let nk = l + kv_new.len() * rows;
         debug_assert_eq!(kv_valid.len(), nk);
         let scale = 1.0 / sqrtf(dh as f32);
+        // a host's exp over a row of scores, or the plain one value by value
+        let exp_hook = exp_fn();
         let t0 = prof::now();
         // per head: keys [nk][dp] and values transposed [dh][nkp], on 16-byte boundaries and
         // padded with zeros, so the dot products run on whole aligned blocks of 4
@@ -658,9 +660,20 @@ impl<'a> Model<'a> {
                     }
                 }
                 let mut z = 0.0f32;
-                for s in 0..nk {
-                    sc[s] = if kv_valid[s] > 0.5 { exp(sc[s] - m) } else { 0.0 };
-                    z += sc[s];
+                if let Some(ex) = exp_hook {
+                    // -inf for an empty slot: exp gives 0, as below
+                    for s in 0..nk {
+                        sc[s] = if kv_valid[s] > 0.5 { sc[s] - m } else { f32::NEG_INFINITY };
+                    }
+                    ex(&mut sc[..nk]);
+                    for &v in &sc[..nk] {
+                        z += v;
+                    }
+                } else {
+                    for s in 0..nk {
+                        sc[s] = if kv_valid[s] > 0.5 { exp(sc[s] - m) } else { 0.0 };
+                        z += sc[s];
+                    }
                 }
                 let iz = 1.0 / z;
                 for v in sc[..nk].iter_mut() {
@@ -737,6 +750,8 @@ impl<'a> Model<'a> {
         let nk = l + nn;
         debug_assert_eq!(kv_valid.len(), nk);
         let scale = 1.0 / sqrtf(dh as f32);
+        // a host's exp over a row of scores, or the plain one value by value
+        let exp_hook = exp_fn();
         let t0 = prof::now();
         let (rc, rs) = self.rope_at(base);
         let rot = |src: &[f32], off: usize, dst: &mut [f32]| {
@@ -838,9 +853,20 @@ impl<'a> Model<'a> {
                     }
                 }
                 let mut z = 0.0f32;
-                for s in 0..nk {
-                    sc[s] = if kv_valid[s] > 0.5 { exp(sc[s] - m) } else { 0.0 };
-                    z += sc[s];
+                if let Some(ex) = exp_hook {
+                    // -inf for an empty slot: exp gives 0, as below
+                    for s in 0..nk {
+                        sc[s] = if kv_valid[s] > 0.5 { sc[s] - m } else { f32::NEG_INFINITY };
+                    }
+                    ex(&mut sc[..nk]);
+                    for &v in &sc[..nk] {
+                        z += v;
+                    }
+                } else {
+                    for s in 0..nk {
+                        sc[s] = if kv_valid[s] > 0.5 { exp(sc[s] - m) } else { 0.0 };
+                        z += sc[s];
+                    }
                 }
                 // weights times each value row's scale, in cache-slot order, then int8 with one
                 // scale for the query
@@ -937,9 +963,19 @@ impl<'a> Model<'a> {
             gin[ch * w..ch * w + hl].copy_from_slice(&hist[ch * hl..(ch + 1) * hl]);
         }
         let half = d / 2;
+        // a host's sigmoid and SiLU over whole buffers, or the plain ones in the jobs
+        let (sig_hook, silu_hook) = (sigmoid_fn(), silu_fn());
+        let mut gate = if sig_hook.is_some() { vec![0.0f32; cn * d] } else { vec![] };
         for (bi, x) in xs.iter().enumerate() {
             layer_norm_to(x, &mut y, cn, d, m.norm.g, m.norm.b);
             m.pw_in.run(&y, cn, &mut p);
+            if let Some(f) = sig_hook {
+                for t in 0..cn {
+                    gate[t * d..(t + 1) * d].copy_from_slice(&p[t * 2 * d + d..(t + 1) * 2 * d]);
+                }
+                f(&mut gate);
+            }
+            let gate = &gate;
             // the channels split between the two jobs (gin is made here: see par2)
             let (gp, p) = (Shared(gin.as_mut_ptr()), &p);
             par2(&move |job| {
@@ -947,7 +983,8 @@ impl<'a> Model<'a> {
                 for ch in c0..c1 {
                     for t in 0..cn {
                         // SAFETY: channel ch's row of gin; the jobs take disjoint channels
-                        unsafe { *gp.get().add(ch * w + hl + bi * cn + t) = p[t * 2 * d + ch] * sigmoid(p[t * 2 * d + d + ch]) };
+                        let g = if sig_hook.is_some() { gate[t * d + ch] } else { sigmoid(p[t * 2 * d + d + ch]) };
+                        unsafe { *gp.get().add(ch * w + hl + bi * cn + t) = p[t * 2 * d + ch] * g };
                     }
                 }
             });
@@ -976,10 +1013,13 @@ impl<'a> Model<'a> {
                     }
                     for (t, &a) in acc.iter().enumerate() {
                         // SAFETY: y[t·d + ch]; the jobs take disjoint channels (y is made here)
-                        unsafe { *yp.get().add(t * d + ch) = silu(a) };
+                        unsafe { *yp.get().add(t * d + ch) = if silu_hook.is_some() { a } else { silu(a) } };
                     }
                 }
             });
+        }
+        if let Some(f) = silu_hook {
+            f(&mut y);
         }
         prof::add(Part::Depthwise, t0);
         let mut o = vec![0.0f32; cn * d];

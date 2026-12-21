@@ -858,6 +858,14 @@ the noise estimate's are kept between calls. These are not bit-exact, but the sp
 bands stayed the same line for line (runners 259 of 261, callers 792 of 1612, 19 busted of 1083
 spots), and 9 threads took 27.0-27.4 s: 1.5% less.
 
+Last, the other `exp`s: the attention's softmax (`set_exp`), the convolution module's GLU
+(`set_sigmoid`) and the SiLU after its depthwise convolution (`set_silu` again) run over whole
+slices in AVX2 or SSE4.1, with tiny's own `exp` (the same results to the bit over a million
+float bit patterns; without the hooks, as on the CoreS3, the code runs as before). The three
+bands, 9 threads, the same spots line for line: 25.7-26.1 s with AVX2 (CPU 179-180 s), 30.2-30.4
+s with SSSE3 (217-218 s). The polyphase filter bank on the calling thread is about 1% of the
+CPU, so it was left as it is.
+
 ### The apps on int8, without ONNX Runtime
 
 The app, the command line and the web version then left ONNX Runtime too: all run H0b's `.dcwt`

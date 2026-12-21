@@ -21,6 +21,8 @@ struct Kit {
     dot: fn(&[i8], &[i8]) -> i32,
     rows: distillcw_tiny::DotRows,
     silu: Option<fn(&mut [f32])>,
+    /// exp and sigmoid over a slice (the softmax, the GLU); with `silu` or neither
+    exp_sig: Option<(fn(&mut [f32]), fn(&mut [f32]))>,
 }
 
 /// The candidates in order of preference, those this CPU has. `DISTILLCW_SIMD` picks one:
@@ -34,9 +36,10 @@ fn candidates() -> Vec<Kit> {
     }
     #[cfg(target_arch = "x86_64")]
     {
-        let vnni = Kit { name: "AVX-VNNI", dot: vnni::dot, rows: vnni::rows, silu: Some(avx2::silu) };
-        let avx2 = Kit { name: "AVX2", dot: avx2::dot, rows: avx2::rows, silu: Some(avx2::silu) };
-        let sse = Kit { name: "SSSE3", dot: sse::dot, rows: sse::rows, silu: Some(sse::silu) };
+        let ex2 = Some((avx2::exp as fn(&mut [f32]), avx2::sigmoid as fn(&mut [f32])));
+        let vnni = Kit { name: "AVX-VNNI", dot: vnni::dot, rows: vnni::rows, silu: Some(avx2::silu), exp_sig: ex2 };
+        let avx2 = Kit { name: "AVX2", dot: avx2::dot, rows: avx2::rows, silu: Some(avx2::silu), exp_sig: ex2 };
+        let sse = Kit { name: "SSSE3", dot: sse::dot, rows: sse::rows, silu: Some(sse::silu), exp_sig: Some((sse::exp, sse::sigmoid)) };
         match asked.as_str() {
             "vnni" if vnni::available() => v.push(vnni),
             "avx2" => v.push(avx2),
@@ -75,16 +78,18 @@ fn checks(k: &Kit) -> bool {
     (k.rows)(&a[..n], &b, stride, &mut out);
     let rows_ok = out.iter().enumerate().all(|(t, &o)| o == distillcw_tiny::dot_i8_plain(&a[..n], &b[t * stride..t * stride + n]));
     let dot_ok = [0usize, 5, 16, 37, 64, 129].iter().all(|&m| (k.dot)(&a[..m], &b[..m]) == distillcw_tiny::dot_i8_plain(&a[..m], &b[..m]));
-    let silu_ok = k.silu.is_none_or(|f| {
-        let v: Vec<f32> = (-400..400).map(|i| i as f32 * 0.237).chain([f32::NAN, 1e30, -1e30, 88.5, -87.5]).collect();
+    let same = |f: fn(&mut [f32]), g: fn(f32) -> f32| {
+        let v: Vec<f32> = (-400..400).map(|i| i as f32 * 0.237).chain([f32::NAN, f32::NEG_INFINITY, f32::INFINITY, 1e30, -1e30, 88.5, -87.5]).collect();
         let mut w = v.clone();
         f(&mut w);
         v.iter().zip(&w).all(|(a, b)| {
-            let e = distillcw_tiny::silu(*a);
+            let e = g(*a);
             e.to_bits() == b.to_bits() || (e.is_nan() && b.is_nan())
         })
-    });
-    rows_ok && dot_ok && silu_ok
+    };
+    let silu_ok = k.silu.is_none_or(|f| same(f, distillcw_tiny::silu));
+    let es_ok = k.exp_sig.is_none_or(|(e, sg)| same(e, distillcw_tiny::bench_exp) && same(sg, distillcw_tiny::sigmoid));
+    rows_ok && dot_ok && silu_ok && es_ok
 }
 
 static CHOSEN: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
@@ -99,6 +104,10 @@ pub fn install() {
                 distillcw_tiny::set_dot_i8_rows(k.rows);
                 if let Some(f) = k.silu {
                     distillcw_tiny::set_silu(f);
+                }
+                if let Some((e, sg)) = k.exp_sig {
+                    distillcw_tiny::set_exp(e);
+                    distillcw_tiny::set_sigmoid(sg);
                 }
                 return k.name;
             }
@@ -208,6 +217,40 @@ pub mod avx2 {
         }
         for x in &mut v[n..] {
             *x = distillcw_tiny::silu(*x);
+        }
+    }
+
+    /// `v = exp(v)` for every value (distillcw-tiny's `exp`, eight at a time).
+    pub fn exp(v: &mut [f32]) {
+        // SAFETY: as `dot`
+        unsafe { map8(v, |x| exp8(x), distillcw_tiny::bench_exp) }
+    }
+
+    /// `v = 1 / (1 + exp(-v))` for every value (distillcw-tiny's `sigmoid`).
+    pub fn sigmoid(v: &mut [f32]) {
+        // SAFETY: as `dot`
+        unsafe {
+            map8(
+                v,
+                |x| {
+                    let one = _mm256_set1_ps(1.0);
+                    _mm256_div_ps(one, _mm256_add_ps(one, exp8(_mm256_sub_ps(_mm256_setzero_ps(), x))))
+                },
+                distillcw_tiny::sigmoid,
+            )
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn map8(v: &mut [f32], f: impl Fn(__m256) -> __m256, tail: fn(f32) -> f32) {
+        let n = v.len() / 8 * 8;
+        for c in v[..n].chunks_exact_mut(8) {
+            // SAFETY: 8 floats
+            unsafe { _mm256_storeu_ps(c.as_mut_ptr(), f(_mm256_loadu_ps(c.as_ptr()))) };
+        }
+        for x in &mut v[n..] {
+            *x = tail(*x);
         }
     }
 
@@ -445,6 +488,40 @@ pub mod sse {
         }
     }
 
+    /// `v = exp(v)` for every value (as `avx2::exp`).
+    pub fn exp(v: &mut [f32]) {
+        // SAFETY: as `dot`
+        unsafe { map4(v, |x| exp4(x), distillcw_tiny::bench_exp) }
+    }
+
+    /// `v = sigmoid(v)` for every value (as `avx2::sigmoid`).
+    pub fn sigmoid(v: &mut [f32]) {
+        // SAFETY: as `dot`
+        unsafe {
+            map4(
+                v,
+                |x| {
+                    let one = _mm_set1_ps(1.0);
+                    _mm_div_ps(one, _mm_add_ps(one, exp4(_mm_sub_ps(_mm_setzero_ps(), x))))
+                },
+                distillcw_tiny::sigmoid,
+            )
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "ssse3,sse4.1,sse4.2")]
+    unsafe fn map4(v: &mut [f32], f: impl Fn(__m128) -> __m128, tail: fn(f32) -> f32) {
+        let n = v.len() / 4 * 4;
+        for c in v[..n].chunks_exact_mut(4) {
+            // SAFETY: 4 floats
+            unsafe { _mm_storeu_ps(c.as_mut_ptr(), f(_mm_loadu_ps(c.as_ptr()))) };
+        }
+        for x in &mut v[n..] {
+            *x = tail(*x);
+        }
+    }
+
     /// distillcw-tiny's `ops::exp` in four lanes (as `avx2::exp8`).
     #[inline]
     #[target_feature(enable = "ssse3,sse4.1,sse4.2")]
@@ -643,7 +720,7 @@ pub mod vnni {
                 eprintln!("skip: no AVX-VNNI");
                 return;
             }
-            let k = super::super::Kit { name: "AVX-VNNI", dot: super::dot, rows: super::rows, silu: None };
+            let k = super::super::Kit { name: "AVX-VNNI", dot: super::dot, rows: super::rows, silu: None, exp_sig: None };
             assert!(super::super::checks(&k));
         }
     }
@@ -657,6 +734,24 @@ mod tests {
         assert!(["AVX-VNNI", "AVX2", "SSSE3", "plain"].contains(&super::name()));
         for k in super::candidates() {
             assert!(super::checks(&k), "{}", k.name);
+        }
+    }
+
+    #[test]
+    fn exp_and_sigmoid_same_as_tiny_everywhere() {
+        let mut v: Vec<f32> = (-20000..20000).map(|i| i as f32 * 0.0123).collect();
+        v.extend((0..(1u64 << 32)).step_by(4099).map(|b| f32::from_bits(b as u32)));
+        v.extend([f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0, -0.0, 87.3, -87.3, 88.7, -88.7]);
+        for k in super::candidates() {
+            let Some((e, sg)) = k.exp_sig else { continue };
+            for (f, g, what) in [(e, distillcw_tiny::bench_exp as fn(f32) -> f32, "exp"), (sg, distillcw_tiny::sigmoid, "sigmoid")] {
+                let mut w = v.clone();
+                f(&mut w);
+                for (a, b) in v.iter().zip(&w) {
+                    let r = g(*a);
+                    assert!(r.to_bits() == b.to_bits() || (r.is_nan() && b.is_nan()), "{} {what}({a:e}): {r:e} vs {b:e}", k.name);
+                }
+            }
         }
     }
 }
