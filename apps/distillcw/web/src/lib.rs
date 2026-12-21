@@ -74,6 +74,7 @@ pub struct Session {
     pos: Option<(f64, f64)>,
     /// demo: what the monitor plays (band and sidetone, 3200 Hz), taken by `take_monitor`
     mon: Vec<f32>,
+    mix: distillcw_core::monitor::Monitor,
 }
 
 #[wasm_bindgen]
@@ -107,7 +108,14 @@ impl Session {
             e.set_single_auto();
         }
         let rate = if demo.is_some() { distillcw_core::FS as f64 } else { rate };
-        Ok(Session { e, demo, recv: Receive::default(), snaps: Snapshots::default(), rs: Resampler::new(rate), pos: None, mon: vec![] })
+        Ok(Session { e, demo, recv: Receive::default(), snaps: Snapshots::default(), rs: Resampler::new(rate),
+            pos: None,
+            mon: vec![],
+            // receiver noise has unit power: a listening level 12 dB above the desktop app's for
+            // a phone's speaker, the strong stations held under the AGC's ceiling; our sidetone
+            // (the band is muted meanwhile) about 10 dB under the strongest stations
+            mix: distillcw_core::monitor::Monitor::new(0.16, 0.15),
+        })
     }
 
     /// Demo: one block of the band, decoded and acted on; returns its length (s). With
@@ -116,10 +124,8 @@ impl Session {
         let Some(d) = self.demo.as_mut() else { return Err(err("not a demo")) };
         let (x, side) = d.audio();
         if monitor {
-            // receiver noise has unit power: bring it down to a listening level, 12 dB above the
-            // desktop app's for a phone's speaker (the page limits the strong stations); our
-            // sidetone (the band is muted meanwhile) about 10 dB under the strongest stations
-            self.mon.extend(x.iter().zip(&side).map(|(a, b)| 0.16 * a + 0.15 * b));
+            let m = self.mix.mix(&x, &side);
+            self.mon.extend(m);
         }
         self.e.push(&self.rs.process(&x)).map_err(err)?;
         d.listen(&mut self.e).map_err(err)?;

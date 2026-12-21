@@ -278,6 +278,8 @@ fn worker(app: &AppHandle, mut e: Engine, input: Input, rx: mpsc::Receiver<Cmd>,
     // monitor: a WAV file is heard at 1x (a sound card is already heard by its owner)
     // the demo is heard too: the band plus our own sidetone
     let mut out = if wav.is_some() || demo.is_some() { player::Player::open(output) } else { None };
+    // the demo's band at a listening level, its strong stations under the AGC's ceiling
+    let mut mix = distillcw_core::monitor::Monitor::new(0.04, 0.12);
     let mut snaps = Snapshots::default();
     let (mut t_wall, mut t_audio) = (Instant::now(), 0.0f64);
     let mut last_emit = Instant::now() - Duration::from_secs(1);
@@ -316,8 +318,7 @@ fn worker(app: &AppHandle, mut e: Engine, input: Input, rx: mpsc::Receiver<Cmd>,
                 t_audio += x.len() as f64 / rate as f64;
                 if speed == 1.0 {
                     if let Some(p) = out.as_mut() {
-                        // receiver noise has unit power: bring it down to a listening level
-                        let mon: Vec<f32> = x.iter().zip(&side).map(|(a, b)| 0.04 * a + 0.12 * b).collect();
+                        let mon = mix.mix(&x, &side);
                         p.push(&mon, rate as f64);
                     }
                 }

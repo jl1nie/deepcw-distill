@@ -3,8 +3,9 @@
 let ctx: AudioContext | null = null;
 let gain: GainNode | null = null;
 let volume = 0.5;
-// a limiter on the monitor: the demo is played 12 dB louder than in the desktop app
-// (web/src/lib.rs) for a phone's speaker, and its strongest stations must not clip
+// The demo is played 12 dB louder than in the desktop app (web/src/lib.rs) for a phone's speaker;
+// its strong stations are held under full scale there (core's monitor::Monitor, an AGC looking
+// 5 ms ahead). A DynamicsCompressor here let each onset through and added make-up gain: it clipped.
 
 /** The audio context; made (or resumed) from a click, as browsers require. */
 export async function audioContext(): Promise<AudioContext> {
@@ -12,14 +13,7 @@ export async function audioContext(): Promise<AudioContext> {
     ctx = new AudioContext();
     gain = ctx.createGain();
     gain.gain.value = volume;
-    const lim = ctx.createDynamicsCompressor();
-    lim.threshold.value = -6;
-    lim.knee.value = 3;
-    lim.ratio.value = 20;
-    lim.attack.value = 0.002;
-    lim.release.value = 0.15;
-    gain.connect(lim);
-    lim.connect(ctx.destination);
+    gain.connect(ctx.destination);
   }
   if (ctx.state === 'suspended') await ctx.resume();
   return ctx;
