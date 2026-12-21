@@ -61,6 +61,7 @@ were measured, and what was tried on the way: [docs/en/results.md](docs/en/resul
 | Skim a whole contest band from a SpyServer | [The contest skimmer](docs/en/app.md#11-the-contest-skimmer-command-line): spots to your logger over telnet; a stand-in server with a synthetic ALL JA band to try it |
 | Decode CW on an M5Stack CoreS3, with no PC | [The CoreS3 guide](docs/en/cores3.md): write the firmware, set up Wi-Fi and the IC-705, use it |
 | Decode CW in your own program | [Using the model](docs/en/model.md): the I/O contract, the spectrogram, the streaming state, the reset some models need, examples in Python and Rust |
+| Build the decoder into a logger or another real-time program | [Integration](docs/en/integration.md): where the delay comes from and the peek, transmitting, CPU and threads, trusting a copy, what mattered in run and S&P |
 | Train the model further | [Training](docs/en/training.md): setup, the recipes (st96la_c; H0b and S1b, with what was tried and dropped), flags, how a model is judged |
 
 ### Quick start

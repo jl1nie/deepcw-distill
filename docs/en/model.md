@@ -11,10 +11,14 @@ described here precisely enough to reimplement, and two reference implementation
 | Reference | Language | What it covers |
 |---|---|---|
 | `scripts/stream_decode.py` | Python (numpy + onnxruntime only, 200 lines) | One station, streaming |
-| `apps/distillcw/core` (`distillcw-core`) | Rust (ort, onnxruntime linked statically) | The same decoder, plus resampling, channel filters, a skimmer and the picker |
+| `apps/distillcw/core` (`distillcw-core`) | Rust (pure Rust by default: the `.dcwt` form, float32 or int8; ONNX with the optional `ort` feature) | The same decoder, plus resampling, channel filters, a skimmer, the picker and the peek |
 
 Both give the same output; `cargo test -p distillcw-core` checks the Rust port against the
 Python one.
+
+Putting the decoder into a real-time program (a logger, a skimmer): delay, transmitting,
+CPU, how far to trust a copy, and the operating rules that mattered are in
+[integration.md](integration.md).
 
 ## 1. Which file
 
@@ -182,7 +186,8 @@ distillcw-core = { git = "https://github.com/jl1nie/deepcw-distill", branch = "m
 ```rust
 use distillcw_core::{decoder::{Model, StreamingDecoder}, resample::Resampler, wav::WavReader};
 
-let model = Model::load("h0b_stream.onnx")?;             // or Model::from_memory(onnx_bytes, json_bytes)
+let model = Model::load("h0.dcwt")?;                     // models/s3/h0/h0.dcwt (H0b); Model::load_as(path, false): int8
+                                                          // an .onnx needs the `ort` feature
 let reset = model.meta.needs_idle_reset().then_some(4.0); // None for H0b, 4 s for st96la_c
 let mut dec = StreamingDecoder::new(model, reset);
 dec.events = Some(vec![]);                                // optional: each character's time and probability
@@ -203,7 +208,7 @@ The whole program is `apps/distillcw/core/examples/decode_wav.rs`:
 
 ```bash
 cd apps/distillcw
-cargo run --release -p distillcw-core --example decode_wav -- models/model_stream.onnx recording.wav
+cargo run --release -p distillcw-core --example decode_wav -- ../../models/s3/h0/h0.dcwt recording.wav
 ```
 
 One `Model` can be shared by any number of decoders (`Arc`). For a whole band, use

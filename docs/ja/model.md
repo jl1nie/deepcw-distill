@@ -1,15 +1,17 @@
 # 自分のプログラムでモデルを使う
 
-[English](../en/model.md) ・ この文書は英語版（原本）の翻訳です（2026-12-18 の版）。
+[English](../en/model.md) ・ この文書は英語版（原本）の翻訳です（2026-12-22 の版）。
 
 蒸留したモデル（DistillCW 0.2.0 が使う H0b。または 0.1.0 の st96la_c）を使って、自分のソフトウェアで CW をデコードしたい開発者向けの説明です。モデルは普通の ONNX ファイルなので、ONNX Runtime が動く環境（Python、C/C++、C#、Rust、Java、JavaScript）ならどこでも使えます。モデルの外でしなければならない処理、つまりスペクトログラムの計算、雑音レベルの推定、ストリーミングの状態の受け渡し、CTC のデコードについて、作り直せるだけの詳しさで説明します。参照実装が 2 つあります。
 
 | 参照実装 | 言語 | 範囲 |
 |---|---|---|
 | `scripts/stream_decode.py` | Python（numpy と onnxruntime だけ、200 行） | 1 局のストリーミングデコード |
-| `apps/distillcw/core`（`distillcw-core`） | Rust（ort、onnxruntime を静的リンク） | 同じデコーダーに加え、リサンプリング、チャネルフィルター、スキマー、ピッカー |
+| `apps/distillcw/core`（`distillcw-core`） | Rust（既定は純 Rust：`.dcwt` 形式を float32 か int8 で。ONNX は任意の `ort` 機能で） | 同じデコーダーに加え、リサンプリング、チャネルフィルター、スキマー、ピッカー、仮の推論 |
 
 2 つの出力は同じです。`cargo test -p distillcw-core` で、Rust 版が Python 版と一致することを確かめられます。
+
+デコーダーをリアルタイムのプログラム（ロガー、スキマー）に組み込むときの遅延、送信中の扱い、CPU、コピーをどこまで信じるか、効いた運用の規則は [integration.md](integration.md) にあります。
 
 ## 1. どのファイルを使うか
 
@@ -130,7 +132,8 @@ distillcw-core = { git = "https://github.com/jl1nie/deepcw-distill", branch = "m
 ```rust
 use distillcw_core::{decoder::{Model, StreamingDecoder}, resample::Resampler, wav::WavReader};
 
-let model = Model::load("h0b_stream.onnx")?;             // または Model::from_memory(onnx のバイト列, json のバイト列)
+let model = Model::load("h0.dcwt")?;                     // models/s3/h0/h0.dcwt（H0b）。Model::load_as(path, false) で int8
+                                                          // .onnx には `ort` 機能が要ります
 let reset = model.meta.needs_idle_reset().then_some(4.0); // H0b は None、st96la_c は 4 秒
 let mut dec = StreamingDecoder::new(model, reset);
 dec.events = Some(vec![]);                                // 任意：文字ごとの時刻と確率を記録
@@ -151,7 +154,7 @@ for e in dec.events.take().unwrap_or_default() {
 
 ```bash
 cd apps/distillcw
-cargo run --release -p distillcw-core --example decode_wav -- models/model_stream.onnx recording.wav
+cargo run --release -p distillcw-core --example decode_wav -- ../../models/s3/h0/h0.dcwt recording.wav
 ```
 
 1 つの `Model` を、いくつのデコーダーで共有しても構いません（`Arc`）。帯域全体を扱うには `engine::Engine` を使います。信号を見つけ、それぞれにチャネルフィルターを置いて追従させ、チャネルごとにデコーダーを動かします（使い方は `apps/distillcw/cli/src/main.rs` を参照）。
