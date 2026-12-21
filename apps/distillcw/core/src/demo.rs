@@ -338,7 +338,7 @@ pub struct Human {
 }
 
 impl Human {
-    fn parse(v: &str) -> Option<Self> {
+    pub(crate) fn parse(v: &str) -> Option<Self> {
         let x: Vec<f64> = v.split(',').map(|s| s.trim().parse().ok()).collect::<Option<_>>()?;
         (x.len() == 4 || x.len() == 5).then(|| Self { t: x[0], sep: x[1], cap: x[2], miss: x[3], flutter: x.get(4).copied().unwrap_or(6.0) })
     }
@@ -423,6 +423,24 @@ impl Tx {
 }
 
 impl World {
+    /// `who`'s latest transmission begun in (after, t], as a human copies it (`Human`): each word
+    /// ended by t (None: lost) with its end; the transmission's end and its dit.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn heard_by(&self, h: &Human, who: &str, t: f64, after: f64) -> Option<(Vec<(Option<String>, f64)>, f64, f64)> {
+        let tx = self.txs.iter().rev().find(|x| x.who == who && x.t0 > after && x.t0 <= t)?;
+        let words: Vec<(Option<String>, f64)> = tx
+            .text
+            .split_whitespace()
+            .zip(&tx.word_ends)
+            .filter(|(_, e)| **e <= t)
+            .map(|(w, &e)| {
+                let k = Token { text: w.into(), t_first: tx.t0, t_end: e, conf: 1.0, f: tx.f, level: tx.snr, ch: None, open: false };
+                (self.hear(h, k).map(|k| k.text), e)
+            })
+            .collect();
+        Some((words, tx.t1, 1.2 / tx.wpm))
+    }
+
     /// What a human copies of the oracle's word `k` (see `Human`).
     fn hear(&self, h: &Human, k: Token) -> Option<Token> {
         let tx = self.txs.iter().find(|x| !x.who.is_empty() && x.t0 == k.t_first && (x.f - k.f).abs() < 1e-9 && x.word_ends.contains(&k.t_end))?;

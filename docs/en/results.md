@@ -845,30 +845,34 @@ s + SNR/6 dB) (assumptions, the user's choice: early and strong both count). We 
 from the band map, call when we judge his over has ended, answer `5NN ATT`, and move on after
 a QSO, 3 losses or 45 s, 5-10 s to the next runner. The modes differ only in when we call:
 
-- `human`: his over's true end plus 0.2-0.6 s (as the rivals; it never misses an end);
+- `oracle`: his over's true end plus 0.2-0.6 s (as the rivals; it never misses an end);
+- `human`: a human's ear (the contest demo's base human: T -15 dB, 40 Hz and 6 dB, MISS 0.3)
+  copies his words, judged by the rules below with his carrier's silence and speed known
+  exactly, then 0.2-0.6 s to react; his answers are read by ear too;
 - `confirmed`: the decoder's final copy shows his over ended (it ends in his call, TEST or TU,
   his call read with one character wrong taken as his; 2 units of his silence after TEST
   following his call, after his call following TEST, or after the word his overs ended with
-  before; else 8 units, past a word gap), within 1 s of his silence (later he is answering);
+  before (CQs and overs after a QSO apart: `TU W1XX TEST` follows `CQ TEST W1XX`); else 8
+  units, past a word gap), within 1 s of his silence (later he is answering);
 - `peek`: the same on the copy completed by the peek.
 
 30 minutes x 6 seeds each:
 
 | | QSO/h | chances | calls | won | delay (median) | calls while he was not listening |
 |---|---|---|---|---|---|---|
-| human | 44.7 | 436 | 499 | 29% | 0.47 s | 0 |
-| confirmed | 23.7 | 534 | 245 | 30% | 0.52 s | 5 |
-| peek | **33.7** | 495 | 361 | 31% | 0.33 s | 8 |
+| oracle | 44.7 | 436 | 499 | 29% | 0.47 s | 0 |
+| human (ear) | 44.0 | 549 | 479 | 29% | 0.62 s | 0 |
+| confirmed | 27.0 | 536 | 224 | 38% | 0.57 s | 5 |
+| peek | **37.0** | 498 | 334 | 36% | 0.35 s | 4 |
 
-The peek takes 73% of the chances against 46% without it, and 1.4x the QSOs. Without it most
-ends are read too late to call (the delay is that of the calls made). `human` knows every end
-and calls each time: the peek misses 27% of the ends, mostly weak runners (0 dB and under) whose
-call or TEST is misread, and rivals' calls run into his over. Won per call is the same in
-every mode (29-31%); that the early call does not show there is not yet explained (the calls
-too late to win are not made, and the weights may count for little). On the way: before the
-word his overs end with was learnt, and before another's `TU 5NN ATT` was waited out after he
-answered another, the decoder modes called mid-CQ or into others' exchanges (44 calls off turn
-in 30 minutes x 6).
+The peek calls on 67% of the chances against 42% without it, and makes 1.37x the QSOs. Without
+it most ends are read too late to call (the delays are those of the calls made). Against the
+human's ear it is the earlier caller (0.35 s against 0.62 s, and more of its calls won: 36%
+against 29%) but calls on fewer chances (67% against 87%): weak runners (0 dB and under) whose
+call or TEST the decoder misreads, and rivals' calls run into his over. Before the word his
+overs end with was learnt, and before another's `TU 5NN ATT` was waited out after he answered
+another, the decoder modes called mid-CQ or into others' exchanges (44 calls off turn in 30
+minutes x 6); a single end word for CQs and TU overs had them call inside `TU W1XX TEST`.
 
 ## CoreS3: both sides of a QSO, and the caller after our CQ, without a tap (2026-12-19)
 

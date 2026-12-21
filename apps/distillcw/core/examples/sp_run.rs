@@ -1,6 +1,6 @@
 //! The contest demo in search and pounce (`sp`): QSOs an hour and calls won, by when we call.
 //!
-//!     cargo run --release -p distillcw-core --example sp_run -- [MINUTES] [SEEDS] [human,confirmed,peek]
+//!     cargo run --release -p distillcw-core --example sp_run -- [MINUTES] [SEEDS] [oracle,human,confirmed,peek]
 use distillcw_core::decoder::Model;
 use distillcw_core::demo::Pitch;
 use distillcw_core::engine::{Config, Engine};
@@ -11,7 +11,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let a: Vec<String> = std::env::args().collect();
     let minutes: f64 = a.get(1).map_or(20.0, |v| v.parse().unwrap());
     let seeds: u64 = a.get(2).map_or(3, |v| v.parse().unwrap());
-    let modes: Vec<When> = a.get(3).map_or("human,confirmed,peek", |v| v.as_str()).split(',').map(|m| m.parse().unwrap()).collect();
+    let modes: Vec<When> = a.get(3).map_or("oracle,human,confirmed,peek", |v| v.as_str()).split(',').map(|m| m.parse().unwrap()).collect();
     let model = Model::from_dcwt_int8(include_bytes!("../../../../models/s3/h0/h0.dcwt"))?;
     let band = Pitch::single().band();
     println!("{minutes} min x {seeds} seeds each");
