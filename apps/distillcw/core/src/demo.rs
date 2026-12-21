@@ -1710,6 +1710,9 @@ pub struct Picker {
     pub crowd: Crowd,
     /// call-like words of the previous round (a station that called then and calls again)
     prev: Vec<Token>,
+    /// only calls that can be calling us are answered (contest: W/VE only, `contest::is_wve`;
+    /// a call outside that is a miscopy, or another run station); None: any call
+    pub valid: Option<fn(&str) -> bool>,
 }
 
 impl Picker {
@@ -1720,7 +1723,7 @@ impl Picker {
     pub const THETA_SINGLE: f32 = 0.5;
 
     pub fn new(my: &str, rounds: Rounds) -> Self {
-        Self { my: my.into(), theta: 0.9, strong_db: 15.0, rounds, from: 0.0, n_rounds: 0, words: vec![], pending: vec![], last_char: -1e9, held: None, crowd: Crowd::off(), prev: vec![] }
+        Self { my: my.into(), theta: 0.9, strong_db: 15.0, rounds, from: 0.0, n_rounds: 0, words: vec![], pending: vec![], last_char: -1e9, held: None, crowd: Crowd::off(), prev: vec![], valid: None }
     }
 
     fn begin(&mut self, t: f64) {
@@ -1831,7 +1834,7 @@ impl Picker {
     /// Calls copied well enough to answer.
     pub fn calls(&self, all: bool) -> Vec<Token> {
         let mut best: HashMap<&str, (&Token, usize)> = HashMap::new();
-        for k in self.heard(all).into_iter().filter(|k| is_call(&k.text, &self.my)) {
+        for k in self.heard(all).into_iter().filter(|k| is_call(&k.text, &self.my) && self.valid.is_none_or(|v| v(&k.text))) {
             let b = best.entry(&k.text).or_insert((k, 0));
             b.1 += 1;
             if k.conf > b.0.conf {
@@ -2435,7 +2438,11 @@ impl Operator {
         // station living outside its call area). Else "ST?", three times at most; then the
         // state copied most often is logged, if there is one.
         let fits = state.as_deref().is_some_and(|s| contest::fits_call(&self.sent, s));
-        let confirmed = state.is_some() && (n_state >= 2 || (fits && (report_like || self.st_asks > 0)));
+        // a state outside the call's area copied surely with the report itself ("5NN NY" from a
+        // W4) is taken too: a moved station, not a miscopy
+        let state_conf = self.qso_states.iter().chain(&st_now).filter(|x| Some(&x.0) == state.as_ref()).map(|x| x.1).fold(0.0f32, f32::max);
+        let sure = state_conf >= env_f("DISTILLCW_STATE_SURE", STATE_SURE as f64) as f32 && got_exch;
+        let confirmed = state.is_some() && (n_state >= 2 || (fits && (report_like || self.st_asks > 0)) || sure);
         let got_full = if self.contest.is_some() { confirmed || (state.is_some() && self.st_asks >= ST_ASKS) } else { got_exch };
         let early = early && corr.is_none();
         // a call-like word near ours came back with the report but could not be read (unsure,
@@ -2604,6 +2611,9 @@ impl Operator {
     }
 }
 
+/// Contest: a state copied at least this sure needs no other check (outside the call area).
+const STATE_SURE: f32 = 0.9;
+
 /// Contest: "ST?" sent at most this many times in a QSO.
 const ST_ASKS: usize = 3;
 
@@ -2639,6 +2649,9 @@ impl Demo {
     #[allow(clippy::too_many_arguments)]
     pub fn with_contest(seed: u64, my: &str, wpm: f64, rate: f64, backlog: usize, max_callers: usize, calls: Vec<String>, pitch: Pitch, contest: Option<Contest>) -> Self {
         let mut op = Operator::new(my, wpm);
+        if contest.is_some() {
+            op.picker.valid = Some(contest::is_wve);
+        }
         op.contest = contest.clone();
         let mut ears = Listener::default();
         ears.extra = op.extra_words();

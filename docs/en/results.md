@@ -483,6 +483,42 @@ state):
 - What the app loses is the exchange, not the call: 448 `AGN?` against the human's 559, but
   177 `ST?` against 137 and 119 wrong picks against 24.
 
+### Why the app miscopies and asks again (2026-12-21)
+
+The 121 wrong picks of those runs (`DISTILLCW_PICKTRACE`), against the caller's call: one
+letter wrong 49, other errors 47, the end of the call cut off 14 (picked 0.3-0.7 s before
+the station stopped), the first letter lost 11. Median confidence 68-81%, so most were
+guesses; 67 of them (55%) were no W/VE call at all (`R3PDP`, `5A4M`, `JN2XYJ`), and a few
+were the other JA runner's `CQ TEST 7K5EU`. Of the 176 `ST?`, about a third followed a
+clean state from a station outside its call area (`5NN NY` from a W4), which the rule above
+asks twice; the rest a state garbled or lost.
+
+Changes: in the contest the picker answers only calls that can be calling us
+(`Picker::valid` = `contest::is_wve`); a state copied 90% sure or more with a clean `5NN`
+is taken even outside the call area (`STATE_SURE`, `DISTILLCW_STATE_SURE`). 30 seeds, 2 a
+minute (busted, wrong state; `ST?`, `AGN?`, wrong picks):
+
+| | Before | After |
+|---|---|---|
+| Ideal (oracle) | 113.5 | 108.3 |
+| Human T −15 | 96.4 (4, 0; 137, 559, 24) | 95.7 (1, 2; 67, 543, 17) |
+| Human T −12 | 93.2 | 90.4 |
+| **The app (H0b)** | **85.0** (4, 2; 177, 448, 119) | **86.7** (4, 5; 108, 379, 81) |
+| App, no sure state | | 83.8 (5, 5; 158, 415, 85) |
+| App, picker θ 0.7 / 0.85 (0.5) | | 80.6 / 80.7 (`AGN?` 580 / 914; wrong picks 62 / 33) |
+| App, `DISTILLCW_WAIT_OPEN=1` | | 86.5 |
+
+- Wrong picks fall a third and `ST?` 40%, but the app gains only 2 and stays 9 under the
+  base human (95% −15 to −2): the human's rules changed alike.
+- Asking more instead of guessing loses: a stricter picker trades each wrong pick saved for
+  about four `AGN?`. A wrong call costs the station one over to correct it; `AGN?` costs a
+  whole round. Waiting for the station to stop before answering a cut-off call changes
+  nothing.
+- What remains is the decoder's copy of weak, fast calls (median +3 dB in 2500 Hz, 29 wpm):
+  its confidence is low where the human's ear is not. That is for the model (training on
+  contest speeds, static and flutter), or for a list of active calls (the contesters' super
+  check partial), which the demo's operator does not use.
+
 ## CoreS3: both sides of a QSO, and the caller after our CQ, without a tap (2026-12-19)
 
 The operator decides the CoreS3's station (design A: no switch mid-QSO), but the user found
