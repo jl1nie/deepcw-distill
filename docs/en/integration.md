@@ -256,7 +256,9 @@ model that sends 0.1-0.3 s after the word it expected; without it 0.94 s.
 Measured in DistillCW's S&P demo (ARRL DX from Japan, a W/VE runner at a time, 0-5 other JA
 callers spread ±150 Hz) against a human model and an oracle under the same conditions
 [Search and pounce]. The decoder with the peek reaches 52 QSO/h against the human model's
-60; without the peek 27. What made the difference, largest first:
+60; without the peek 27. The demo does not search: each runner starts a CQ just after we tune
+to him (as if a skimmer had shown where he calls CQ), so these rates are for the pounce, an
+upper bound for S&P on the air. What made the difference, largest first:
 
 1. **The peek** (section 6): 1.9 times the QSOs.
 2. **Read your own call loosely, and keep waiting while there is signal** (section 7):

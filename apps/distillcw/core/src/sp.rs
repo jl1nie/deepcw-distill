@@ -31,6 +31,12 @@
 //! We send `5NN ATT` (100 W in cut numbers) when he sends our call and a state, `AGN?` once
 //! when the state is missing; a QSO counts when he had answered us and the state we logged is
 //! his. We move on once his TU after a QSO has been heard, after 3 calls lost or 45 s, and take 5-10 s to find the next runner.
+//!
+//! The search is not simulated: when our 5-10 s of tuning end, the next runner is put on our
+//! pitch and starts his first CQ 0.5-3 s later (`Runner::new`, `Phase::Invite`), as if a
+//! skimmer had shown where he calls CQ and we tuned there as he began. We never arrive in the
+//! middle of his QSO or his CQ, nor after he has moved: QSO/h here are for the pounce, an upper
+//! bound for S&P on the air (results.md, Search and pounce). Every `When` arrives alike.
 
 use std::str::FromStr;
 

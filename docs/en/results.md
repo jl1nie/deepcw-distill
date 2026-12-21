@@ -908,6 +908,15 @@ runners' levels and speeds; a CQ style each: `CQ TEST W1XX`, `TEST W1XX`, `W1XX 
 stations waiting for him (more now and then), each calling with probability 0.8.
 
 Conditions (each a choice of the user's or set on his correction):
+- **We arrive as his CQ begins: the search itself is not simulated.** When our tuning ends (a
+  fixed 5-10 s after the last runner), a new runner is put on our pitch (±20 Hz) and starts
+  his first CQ 0.5-3 s later; his call is known (the band map). We never land in the middle of
+  his QSO with another, in the middle of his CQ, or on a frequency he has left. It stands for
+  a skimmer or band map that shows where a runner is calling CQ, and our tuning there as he
+  starts one. A real search costs more (a spot comes after his call has been copied, his
+  CQ-QSO cycle is under way when we arrive, he may have moved), so the QSO/h below are for the
+  pounce, an upper bound for S&P on the air; the human model, the oracle and the decoder all
+  arrive alike, so the comparison between them stands.
 - **Everyone hears the end as a human does.** A caller who expects the word that ends the over
   (TEST after the call, the call after TEST) sends 0.1-0.3 s after its last element, ready as
   it comes; past a word gap (10 units) when nothing says the over ends. The rivals, our human
