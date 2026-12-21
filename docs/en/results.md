@@ -765,6 +765,26 @@ Twice as fast for the same copy: the five minutes take 31-34 s on 9 threads (9 t
 the 1.5 minutes 12 s on 4 threads (7.5 times). In int8 a third of the time is the int8 products
 (plain Rust, not yet SIMD), 14% the channel filters.
 
+### The contest's peak: 90 runners
+
+RBN saw 59 runners at once on 40 m CW at the median of the 2026 contest, 76 at the 90th
+percentile and 90 at most; the scene's default is 80. With 90 (`allja_iq OUT 5 SEED 90`, the
+same seeds 2-4), int8, five minutes each:
+
+| | 80 runners | 90 runners |
+|---|---|---|
+| Runners on 60 s or more, spotted | 258 of 260 | 293 of 295 |
+| Callers spotted | 790 of 1612 (49%) | 820 of 1737 (47%) |
+| Busted calls | 16 of 1078 spots | 13 of 1142 spots (5, 7, 1 by seed) |
+| Channels open at most | 175-185 | 176-191 |
+| Time, 9 threads | 31-34 s | 34-38 s |
+
+The busts are of the kinds above: a call cut short (`JR1E`, `J1DSS`), its first letter lost
+(`J0SGV`), `TEST` run into it (`TJL8YP`), another prefix (`K7VNN`, `K9JMX`). On 3 threads the
+peak band ran at 4.5 times real time on this Mac (4.7 times in its busiest last minute), with the
+same spots as on 9. An Intel N100 core is perhaps a third to two fifths of an M5 core, which
+would leave the default 3 threads there 1.5-1.9 times real time at the peak: not measured.
+
 ### The apps on int8, without ONNX Runtime
 
 The app, the command line and the web version then left ONNX Runtime too: all run H0b's `.dcwt`
