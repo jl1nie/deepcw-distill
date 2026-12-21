@@ -32,7 +32,23 @@ enum Source {
     Wav { path: String, speed: f64 },
     Device { name: Option<String> },
     /// few: a few callers worked with the single decoder, else a pileup worked by the skimmer
-    Demo { seed: u64, rate: f64, wpm: f64, speed: f64, #[serde(default)] few: bool, #[serde(default)] contest: bool, #[serde(default)] my: String },
+    Demo {
+        seed: u64,
+        rate: f64,
+        wpm: f64,
+        speed: f64,
+        #[serde(default)]
+        few: bool,
+        #[serde(default)]
+        contest: bool,
+        #[serde(default)]
+        my: String,
+        /// the contest in search and pounce, calling on the decoder's peek or not
+        #[serde(default)]
+        snp: bool,
+        #[serde(default)]
+        peek: bool,
+    },
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -85,9 +101,10 @@ fn model(_app: &AppHandle, state: &AppState) -> Result<Arc<Model>, String> {
 #[tauri::command]
 fn autostart_wav() -> Option<String> {
     // DISTILLCW_DEMO=1 starts the pileup demo, =single the few-caller single-mode demo,
-    // =contest the contest run
+    // =contest the contest run, =snp / =snp-confirmed the contest in search and pounce with the
+    // decoder's peek on / off
     if let Some(v) = std::env::var_os("DISTILLCW_DEMO") {
-        return Some(if v == "single" || v == "contest" { v.to_string_lossy().into_owned() } else { "demo".into() });
+        return Some(if ["single", "contest", "snp", "snp-confirmed"].iter().any(|k| v == *k) { v.to_string_lossy().into_owned() } else { "demo".into() });
     }
     std::env::var("DISTILLCW_WAV").ok().filter(|s| !s.is_empty())
 }
@@ -202,7 +219,8 @@ impl Input {
                 Input::Wav { r: WavReader::open(path).map_err(|e| format!("{path}: {e}"))?, speed: *speed }
             }
             Source::Device { name } => Input::Device { name: name.clone() },
-            Source::Demo { seed, rate, wpm, speed, few, contest, my } => {
+            Source::Demo { seed, wpm, speed, snp: true, peek, my, .. } => Input::Demo { d: DemoRun::snp(*seed, *wpm, my, *peek), speed: *speed },
+            Source::Demo { seed, rate, wpm, speed, few, contest, my, .. } => {
                 // real callsigns from JTDX's ALLCALL7.TXT when it is installed
                 let path = find_allcall7();
                 let calls = path.as_ref().and_then(|p| load_callsigns(p).ok()).unwrap_or_default();

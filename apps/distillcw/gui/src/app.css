@@ -37,6 +37,7 @@ button.icon.on { border-color: var(--accent); color: var(--accent); }
 .seg button { border: none; border-radius: 0; padding: 4px 12px; }
 .seg button + button { border-left: 1px solid var(--line); }
 .seg button.on { background: var(--accent); color: var(--accent-text); }
+.chk { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; color: var(--muted); cursor: pointer; }
 .mono { font-family: ui-monospace, 'Cascadia Mono', Menlo, Consolas, monospace; }
 .muted { color: var(--muted); }
 h2 { font-size: 13px; font-weight: 600; margin: 0; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); }

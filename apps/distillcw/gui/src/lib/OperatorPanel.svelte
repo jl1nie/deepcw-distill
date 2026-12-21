@@ -7,7 +7,11 @@
   let { d, t, channels }: { d: DemoDto; t: number; channels: { f: number }[] } = $props();
 
   const rate = $derived(t > 30 ? (d.stats.qsos * 3600) / t : 0);
-  const STATE: Record<DemoDto['state'], string> = { idle: 'idle', calls: 'listening for calls', exchange: 'exchange' };
+  const STATE: Record<DemoDto['state'], string> = {
+    idle: 'idle', calls: 'listening for calls', exchange: 'exchange',
+    tuning: 'tuning to the next runner', hunt: 'waiting for his CQ to end', calling: 'called: his answer?', logged: 'logged',
+  };
+  const sp = $derived(d.snp);
   let logEl = $state<HTMLDivElement>();
   $effect(() => {
     void d.log.length;
@@ -29,7 +33,8 @@
     <h2>Operator</h2>
     <span class="me mono">{d.my}</span>
     <span class="muted small">{d.wpm.toFixed(0)} wpm</span>
-    <span class="muted small">{d.contest ? 'contest, single decoder' : d.kind === 'single' ? 'single decoder' : 'skimmer'}</span>
+    <span class="muted small">{sp ? `S&P, ${sp.peek ? 'peek on' : 'peek off'}` : d.contest ? 'contest, single decoder' : d.kind === 'single' ? 'single decoder' : 'skimmer'}</span>
+    {#if sp}<span class="mono" title="The W/VE runner we are on">{sp.runner ?? '—'}</span>{/if}
     <span class="state {d.state}">{STATE[d.state]}</span>
     <span class="spacer"></span>
     <span class="big mono" title="QSOs an hour so far">{rate.toFixed(0)}<small> QSO/h</small></span>
@@ -42,6 +47,16 @@
       <span class="muted">—</span>
     {/if}
   </div>
+  {#if sp}
+  <div class="stats">
+    <div><b>{d.stats.qsos}</b><span>QSOs</span></div>
+    <div class:bad={d.stats.busts > 0} title="Logged although he had answered another"><b>{d.stats.busts}</b><span>busted</span></div>
+    <div class:bad={d.stats.exch_wrong > 0} title="Logged with the wrong state: lost in log checking"><b>{d.stats.exch_wrong}</b><span>wrong state</span></div>
+    <div title="His CQs ending while we waited for one / our calls"><b>{sp.calls}/{sp.chances}</b><span>called</span></div>
+    <div title="Calls he answered"><b>{sp.calls ? Math.round((100 * sp.won) / sp.calls) : 0}%</b><span>won</span></div>
+    <div title="Our call's start after his CQ's true end (median)"><b>{sp.delay == null ? '—' : sp.delay.toFixed(2)}</b><span>s to call</span></div>
+  </div>
+  {:else}
   <div class="stats">
     <div><b>{d.stats.qsos}</b><span>QSOs</span></div>
     <div class:bad={d.stats.busts > 0}><b>{d.stats.busts}</b><span>busted</span></div>
@@ -51,9 +66,10 @@
     <div><b>{d.stats.corrections}</b><span>corrected</span></div>
     <div><b>{d.waiting}</b><span>waiting</span></div>
   </div>
+  {/if}
   <div class="cols">
     <div class="col">
-      <h3>Log <span class="muted" title={d.calls_from}>{d.calls_from.startsWith('made') ? '(made-up calls)' : '(real calls, ALLCALL7)'}</span></h3>
+      <h3>Log <span class="muted" title={d.calls_from}>{d.calls_from.startsWith('made') ? '(made-up calls)' : '(real calls, ALLCALL7)'}</span>{#if sp}<span class="muted"> · {d.waiting} JA calling him</span>{/if}</h3>
       <div class="list mono" bind:this={logEl}>
         {#each d.log as q, i (i)}
           <div class="q" class:bust={!q.ok}><span class="muted">{mmss(q.t)}</span> <b>{q.call}</b> {#if d.contest}<b class:wrongst={!q.exch_ok}>{q.exch}</b> {/if}<span class="muted">{q.f.toFixed(0)} Hz</span>{#if !q.ok}<span class="tag">bust</span>{:else if d.contest && !q.exch_ok}<span class="tag">wrong state</span>{/if}</div>
@@ -86,7 +102,8 @@
   .me { font-weight: 700; color: var(--tx); }
   .state { font-size: 11px; padding: 1px 8px; border-radius: 10px; background: var(--alt); color: var(--muted); }
   .state.exchange { background: #3b2d0f; color: var(--tx); }
-  .state.calls { background: #12301f; color: var(--pin); }
+  .state.calls, .state.hunt { background: #12301f; color: var(--pin); }
+  .state.calling { background: #3b2d0f; color: var(--tx); }
   .spacer { flex: 1; }
   .big { font-size: 20px; font-weight: 700; }
   .big small { font-size: 11px; color: var(--muted); font-weight: 400; }

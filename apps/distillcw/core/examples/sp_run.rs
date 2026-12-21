@@ -16,6 +16,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let band = Pitch::single().band();
     println!("{minutes} min x {seeds} seeds each");
     println!("{:>10} {:>6} {:>6} {:>6} {:>7} {:>6} {:>6} {:>8} {:>10} {:>9}", "when", "QSO/h", "QSOs", "busts", "chances", "calls", "won", "won %", "delay p50", "off-turn");
+    let mut lines = vec![];
     for when in modes {
         let (mut q, mut b, mut c, mut wn, mut off, mut d, mut t, mut ch) = (0, 0, 0, 0, 0, vec![], 0.0, 0);
         for seed in 0..seeds {
@@ -33,6 +34,8 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             c += s.calls;
             wn += s.wins;
             off += s.off_turn;
+            lines.push((s.exch_wrong, s.agn, s.no_state, s.missed_answer));
+            eprintln!("{when:?} seed {seed}: time tuning/hunting/calling/logged {:.0}/{:.0}/{:.0}/{:.0} s", s.time_in[0], s.time_in[1], s.time_in[2], s.time_in[3]);
             ch += s.chances;
             d.extend(s.delays.iter().copied());
             t += sp.t();
@@ -52,6 +55,9 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             med,
             off
         );
+        let sum = |f: fn(&(usize, usize, usize, usize)) -> usize| lines.iter().map(f).sum::<usize>();
+        println!("{:>10} after a win: wrong state {}, AGN? {}, no state after AGN? {}, answer not read {}", "", sum(|x| x.0), sum(|x| x.1), sum(|x| x.2), sum(|x| x.3) - sum(|x| x.2));
+        lines.clear();
     }
     Ok(())
 }

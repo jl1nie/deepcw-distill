@@ -10,6 +10,7 @@ use serde::Serialize;
 use crate::decoder::Error;
 use crate::demo::{edit_distance, Demo, Listener, PickAdvice, PickView, Picker, Pitch, Qso, Rounds, Sent, State, Stats};
 use crate::engine::{Closed, Engine, Line, Mode, WF_FFT};
+use crate::sp::{Sp, When};
 use crate::FS;
 
 #[derive(Serialize, Clone)]
@@ -95,6 +96,23 @@ pub struct DemoDto {
     pub band: (f64, f64),
     /// the engine channel of that station (it may have closed since)
     pub working_ch: Option<u64>,
+    /// search and pounce (kind "snp")
+    pub snp: Option<SnpDto>,
+}
+
+/// The search-and-pounce demo's own figures.
+#[derive(Serialize, Clone)]
+pub struct SnpDto {
+    /// we call on the decoder's copy completed by its peek (else on its final copy)
+    pub peek: bool,
+    /// the runner we are on (None: tuning to the next)
+    pub runner: Option<String>,
+    /// his inviting overs ending while we waited for one; our calls; calls he answered
+    pub chances: usize,
+    pub calls: usize,
+    pub won: usize,
+    /// our call's start after his over's true end, median, s
+    pub delay: Option<f64>,
 }
 
 /// The picker as measured best (2026-12-13): the earliest of the sure, clear and unambiguous
@@ -124,9 +142,19 @@ pub struct DemoRun {
     pub contest: bool,
     /// where the callsigns come from
     pub calls_from: String,
+    /// the contest in search and pounce instead (`crate::sp`): `d` is then unused
+    pub sp: Option<Box<Sp>>,
 }
 
 impl DemoRun {
+    /// The contest in search and pounce: we call W/VE runners (`crate::sp`); `peek`: on the
+    /// decoder's copy completed by its peek, else on its final copy.
+    pub fn snp(seed: u64, wpm: f64, my: &str, peek: bool) -> Self {
+        let mut r = Self::new(seed, 0.0, wpm, true, true, my, vec![], "made-up calls".into());
+        r.sp = Some(Box::new(Sp::new(seed, &my_call(my), wpm, if peek { When::Peek } else { When::Confirmed })));
+        r
+    }
+
     /// `calls`: real callsigns (empty: made-up ones), `calls_from` says where they came from.
     /// few: a quiet frequency, a few callers at a time, worked with the single decoder; else a
     /// pileup worked by the skimmer.
@@ -138,11 +166,11 @@ impl DemoRun {
         let few = few || contest;
         let mut r = if contest {
             let c = Some(crate::contest::Contest::default());
-            DemoRun { d: Box::new(Demo::with_contest(seed, &my, wpm, rate, 2, 3, calls, Pitch::single(), c)), few, contest, calls_from }
+            DemoRun { d: Box::new(Demo::with_contest(seed, &my, wpm, rate, 2, 3, calls, Pitch::single(), c)), few, contest, calls_from, sp: None }
         } else if few {
-            DemoRun { d: Box::new(Demo::new(seed, &my, wpm, rate, 4, 3, calls, Pitch::single())), few, contest, calls_from }
+            DemoRun { d: Box::new(Demo::new(seed, &my, wpm, rate, 4, 3, calls, Pitch::single())), few, contest, calls_from, sp: None }
         } else {
-            DemoRun { d: Box::new(Demo::new(seed, &my, wpm, rate, 60, 10, calls, Pitch::pileup())), few, contest, calls_from }
+            DemoRun { d: Box::new(Demo::new(seed, &my, wpm, rate, 60, 10, calls, Pitch::pileup())), few, contest, calls_from, sp: None }
         };
         r.d.op.picker.crowd = picker_rule();
         r.d.op.picker.theta = if few { Picker::THETA_SINGLE } else { Picker::THETA_PILEUP };
@@ -156,15 +184,65 @@ impl DemoRun {
 
     /// The next block of band audio (3200 Hz) and our own sidetone.
     pub fn audio(&mut self) -> (Vec<f32>, Vec<f32>) {
-        self.d.audio()
+        match self.sp.as_mut() {
+            Some(sp) => sp.audio(),
+            None => self.d.audio(),
+        }
     }
 
     /// The operator reads what the engine copied and acts on it.
     pub fn listen(&mut self, e: &mut Engine) -> Result<(), Error> {
-        self.d.listen(e)
+        match self.sp.as_mut() {
+            Some(sp) => sp.listen(e),
+            None => self.d.listen(e),
+        }
+    }
+
+    fn snp_dto(&self, sp: &Sp, e: Option<&Engine>) -> DemoDto {
+        let t = sp.t();
+        let tail = |n: usize, len: usize| len.saturating_sub(n);
+        let s = &sp.stats;
+        let stats = Stats { qsos: s.qsos, busts: s.busts, exch_wrong: s.exch_wrong, ..Stats::default() };
+        let mut delays = s.delays.clone();
+        delays.sort_by(f64::total_cmp);
+        let run = sp.runner.as_ref();
+        DemoDto {
+            kind: "snp",
+            contest: true,
+            my: sp.my.clone(),
+            wpm: sp.wpm(),
+            state: sp.state_name().into(),
+            stats,
+            sending: sp.sends.last().filter(|x| t < x.t1 + 0.3).cloned(),
+            sends: sp.sends[tail(40, sp.sends.len())..].to_vec(),
+            log: sp.log[tail(200, sp.log.len())..].to_vec(),
+            // the runner and the JA stations calling him ('#R' / '#C'); the other run station
+            on_air: sp
+                .world
+                .on_air(t)
+                .into_iter()
+                .map(|x| OnAir { call: x.who.trim_start_matches("#R").trim_start_matches("#C").trim_start_matches('#').into(), f: x.f, snr: x.snr, wpm: x.wpm, text: x.text.clone() })
+                .collect(),
+            waiting: sp.rivals(),
+            calls_from: "made-up calls".into(),
+            working: run.map(|r| (r.call.clone(), r.f)),
+            band: sp.world.pitch.band(),
+            working_ch: e.and_then(|e| e.channels.first().map(|c| c.id)),
+            snp: Some(SnpDto {
+                peek: sp.when == When::Peek,
+                runner: run.map(|r| r.call.clone()),
+                chances: s.chances,
+                calls: s.calls,
+                won: s.wins,
+                delay: delays.get(delays.len() / 2).copied(),
+            }),
+        }
     }
 
     pub fn dto(&self) -> DemoDto {
+        if let Some(sp) = &self.sp {
+            return self.snp_dto(sp, None);
+        }
         let d = &self.d;
         let (t, op) = (d.t(), &d.op);
         let tail = |n: usize, len: usize| len.saturating_sub(n);
@@ -184,6 +262,7 @@ impl DemoRun {
             working: (op.state == State::Exchange).then(|| (op.sent.clone(), op.lock_f.unwrap_or(0.0))),
             band: d.world.pitch.band(),
             working_ch: if op.state == State::Exchange { op.lock_ch } else { None },
+            snp: None,
         }
     }
 
@@ -191,6 +270,9 @@ impl DemoRun {
     /// works, until it logs it; and who really called this round.
     pub fn pick(&self, e: &Engine) -> PickDto {
         let op = &self.d.op;
+        if self.sp.is_some() {
+            return PickDto { view: op.picker.view(e.t()), truth: None };
+        }
         let mut v = op.picker.view(e.t());
         v.picked = (op.state == State::Exchange)
             .then(|| PickAdvice { text: op.sent.clone(), f: op.lock_f.unwrap_or(0.0), ch: op.lock_ch, partial: false });

@@ -835,44 +835,65 @@ The unit estimate is rough (0.6-2x: the 80 ms STFT window blurs a fast dot), so 
 1.5-4 of his true units, still between the gap inside a character (1) and his last character.
 Without the 1-frame runs dropped from the estimate, 7 peeks gave a partial character.
 
-**The S&P demo** (`core/src/sp.rs`, ARRL DX from Japan, `core/examples/sp_run.rs`): one W/VE
-runner at a time (RBN's runners' levels and speeds; a CQ style each: `CQ TEST W1XX`,
-`TEST W1XX`, `W1XX TEST`, `CQ W1XX TEST`; after a QSO `TU W1XX TEST`, `TU W1XX`, `TU`,
-`W1XX TEST`); 0-5 other JA stations waiting for him, each calling 0.2-0.6 s after his over
-(a human's reaction) with probability 0.8, within 60 Hz of him. He answers once every call
-heard has ended, picking by start and strength at his end: weight exp(-(start - first)/0.25
-s + SNR/6 dB) (assumptions, the user's choice: early and strong both count). We know his call
-from the band map, call when we judge his over has ended, answer `5NN ATT`, and move on after
-a QSO, 3 losses or 45 s, 5-10 s to the next runner. The modes differ only in when we call:
+**The S&P demo** (`core/src/sp.rs`, ARRL DX from Japan, `core/examples/sp_run.rs`; revised
+2026-12-22, the figures above it are the first version's): one W/VE runner at a time (RBN's
+runners' levels and speeds; a CQ style each: `CQ TEST W1XX`, `TEST W1XX`, `W1XX TEST`,
+`CQ W1XX TEST`; after a QSO `TU W1XX TEST`, `TU W1XX`, `TU`, `W1XX TEST`) and 0-5 other JA
+stations waiting for him (more now and then), each calling with probability 0.8.
 
-- `oracle`: his over's true end plus 0.2-0.6 s (as the rivals; it never misses an end);
-- `human`: a human's ear (the contest demo's base human: T -15 dB, 40 Hz and 6 dB, MISS 0.3)
-  copies his words, judged by the rules below with his carrier's silence and speed known
-  exactly, then 0.2-0.6 s to react; his answers are read by ear too;
-- `confirmed`: the decoder's final copy shows his over ended (it ends in his call, TEST or TU,
-  his call read with one character wrong taken as his; 2 units of his silence after TEST
-  following his call, after his call following TEST, or after the word his overs ended with
-  before (CQs and overs after a QSO apart: `TU W1XX TEST` follows `CQ TEST W1XX`); else 8
-  units, past a word gap), within 1 s of his silence (later he is answering);
-- `peek`: the same on the copy completed by the peek.
+Conditions (each a choice of the user's or set on his correction):
+- **Everyone hears the end as a human does.** A caller who expects the word that ends the over
+  (TEST after the call, the call after TEST) sends 0.1-0.3 s after its last element, ready as
+  it comes; past a word gap (10 units) when nothing says the over ends. The rivals, our human
+  model and the oracle (the true end, never a miss) all use this.
+- **Pitches spread.** Each rival calls around a pitch of his own, ±150 Hz from the runner, ±20
+  Hz each time. The runner loses a call while another within 40 Hz and not 6 dB weaker is sent
+  with it; he takes the call he copies clear soonest and most of, and the stronger (weight
+  exp(-(clear from - first)/0.25 s + SNR/6 dB) x (0.15 + 0.85 x the clear share)): away from the
+  others the first caller wins, in a pile on one pitch the one sent on after them (late or slow)
+  can.
+- **Our pitch from what we heard.** Nothing is heard while we send (the receiver is muted to
+  0.3 s after our last element). The human calls away (80 Hz, else as far as there is) from the
+  callers he heard 0.5 s or more, each placed by ear within ±20 Hz; the machine maps the callers
+  from the receiver's audio (a carrier 20 dB over the half second's median, the highest within
+  15 Hz, his own pitch only while he is silent) and calls where the fewest were heard within 60
+  Hz.
+- **Act on what is needed.** We call only once his call is heard (TEST alone may begin `TEST
+  W1XX`; TU alone after a QSO invites); send `5NN ATT` only with our call and his state read
+  (one letter of our call off, 3 letters of it in a row or run into the word before: then with
+  our call in front, to set it right), at once once his carrier is off; anything less waits for
+  his over to have surely ended on the final copy (AGN?, or he answered another, known at once
+  from another's call and 5NN); after a QSO we tune away once his TU has been heard.
+- **The machine reads his carrier as an operator hears it.** `his_keying`: at 5 ms from the
+  channel filter (`Steer::fine`): his pitch (within 25 Hz of the channel), his level (within
+  6 dB, followed through fading) and his unit, learnt from his own copied overs (their length
+  in units over the time between their first and last characters); the dah-dit estimate split a
+  fluttery runner's dahs and called a second early. A word known to end the over ends it after
+  1.5 units off (past the gap inside a letter: the others start 0.1-0.3 s after him, a letter's
+  gap would let them in); a word's start is not taken for the word (TES is not TEST yet).
 
 30 minutes x 6 seeds each:
 
-| | QSO/h | chances | calls | won | delay (median) | calls while he was not listening |
+| | QSO/h | chances | calls (of the chances) | won | delay (median) | answers not read |
 |---|---|---|---|---|---|---|
-| oracle | 44.7 | 436 | 499 | 29% | 0.47 s | 0 |
-| human (ear) | 44.0 | 549 | 479 | 29% | 0.62 s | 0 |
-| confirmed | 27.0 | 536 | 224 | 38% | 0.57 s | 5 |
-| peek | **37.0** | 498 | 334 | 36% | 0.35 s | 4 |
+| human (ear) | 60.0 | 501 | 442 (88%) | 42% | 0.29 s | 13 |
+| peek | **52.0** | 491 | 401 (82%) | 41% | 0.26 s | 14 |
+| confirmed | 27.3 | 558 | 304 (54%) | 29% | 0.94 s | 13 |
 
-The peek calls on 67% of the chances against 42% without it, and makes 1.37x the QSOs. Without
-it most ends are read too late to call (the delays are those of the calls made). Against the
-human's ear it is the earlier caller (0.35 s against 0.62 s, and more of its calls won: 36%
-against 29%) but calls on fewer chances (67% against 87%): weak runners (0 dB and under) whose
-call or TEST the decoder misreads, and rivals' calls run into his over. Before the word his
-overs end with was learnt, and before another's `TU 5NN ATT` was waited out after he answered
-another, the decoder modes called mid-CQ or into others' exchanges (44 calls off turn in 30
-minutes x 6); a single end word for CQs and TU overs had them call inside `TU W1XX TEST`.
+The peek calls as soon as the human (0.26 s against 0.29 s) and wins as often; the rest of the
+gap is the chances it lets pass, mostly runners of -9 dB and under whose call the decoder does
+not read (the human model copies to -15 dB at 20 wpm). Without the peek most ends are read too
+late (0.94 s) and the QSOs halve. Between runs of different code the figures move by about ±4
+QSO/h (the random paths change); the same code gives the same figures.
+
+What the trace showed on the way, each a rule the operator follows and the code had not:
+the answer to our call taken as over at the word gap after our call (AGN? sent before his
+state: 45 in 30 minutes x 6, now 2-5); 30% of the answers to us not read for a junk letter in
+front of our call or one letter off (83 of 238 with the oracle); a 4-unit gate after the last
+word, which the others' calls 0.1-0.3 s after the runner filled; calls on `TEST` alone in a new
+runner's first CQ (a fifth of the machine's calls came while he was not listening). The human
+model is the one that keeps no lapse of attention for 30 minutes; its perception (threshold,
+40 Hz/6 dB, knowing whose over it is and when it ends) was judged close to a good operator's.
 
 ## CoreS3: both sides of a QSO, and the caller after our CQ, without a tap (2026-12-19)
 

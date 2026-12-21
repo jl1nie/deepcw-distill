@@ -1510,7 +1510,7 @@ fn word_gap() -> f64 {
 /// Words from every channel's character stream: a word ends at a decoded space or after
 /// WORD_GAP of decoded audio with nothing more; its confidence is its least sure character.
 /// Length of a character in dits, the gap after it not included.
-fn char_units(c: char) -> f64 {
+pub(crate) fn char_units(c: char) -> f64 {
     MORSE.iter().find(|(m, _)| *m == c).map_or(0.0, |(_, code)| code.chars().map(|x| if x == '-' { 4.0 } else { 2.0 }).sum::<f64>() - 1.0)
 }
 

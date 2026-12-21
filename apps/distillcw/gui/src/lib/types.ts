@@ -20,12 +20,13 @@ export interface Sent { t: number; t1: number; text: string }
 export interface Qso { t: number; call: string; ok: boolean; f: number; exch: string; exch_ok: boolean }
 export interface OnAir { call: string; f: number; snr: number; wpm: number; text: string }
 export interface DemoDto {
-  kind: 'pileup' | 'single';
+  kind: 'pileup' | 'single' | 'snp';
   /** a contest run (worked as 'single'): the log carries each station's state */
   contest: boolean;
   my: string;
   wpm: number;
-  state: 'idle' | 'calls' | 'exchange';
+  /** run: idle / calls / exchange; snp: tuning / hunt / calling / logged */
+  state: 'idle' | 'calls' | 'exchange' | 'tuning' | 'hunt' | 'calling' | 'logged';
   stats: { qsos: number; busts: number; corrections: number; agn: number; partials: number; cq: number; exch_wrong: number; st_asks: number; exch_lost: number };
   sending: Sent | null;
   sends: Sent[];
@@ -39,6 +40,21 @@ export interface DemoDto {
   working_ch: number | null;
   /** the band the callers fall in, Hz */
   band: [number, number];
+  /** search and pounce (kind 'snp') */
+  snp: SnpDto | null;
+}
+
+/** The search-and-pounce demo: we call W/VE runners as their CQs end. */
+export interface SnpDto {
+  /** we call on the decoder's copy completed by its peek (else on its final copy) */
+  peek: boolean;
+  /** the runner we are on (null: tuning to the next) */
+  runner: string | null;
+  chances: number;
+  calls: number;
+  won: number;
+  /** our call's start after his CQ's true end, median, s */
+  delay: number | null;
 }
 
 /** A call or fragment of the current round (the picker's view). conf is 0..1. */

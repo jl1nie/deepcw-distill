@@ -21,6 +21,9 @@
   let demoFew = $state<boolean>(saved.demoFew ?? false);
   // the contest run (ARRL DX CW from Japan), worked with the single decoder
   let demoContest = $state<boolean>(saved.demoContest ?? false);
+  // the contest in search and pounce (we call W/VE runners), calling on the decoder's peek or not
+  let demoSnp = $state<boolean>(saved.demoSnp ?? false);
+  let demoPeek = $state<boolean>(saved.demoPeek ?? true);
   let demoSeed = $state<number>(saved.demoSeed ?? 0);
   // our call in the demo (distillcw_core::ui::DEFAULT_MY_CALL)
   let demoMy = $state<string>(saved.demoMy ?? 'JL1NIE');
@@ -51,7 +54,7 @@
     invoke('set_volume', { v: muted ? 0 : volume });
   });
   $effect(() => {
-    localStorage.setItem('distillcw', JSON.stringify({ source, device, wavPath, speed, bw, thresh, maxCh, reset, lo, hi, rxPitch, rxWidth, wfHeight, volume, muted, output, demoRate, contestRate, ourWpm: demoWpm, demoSeed, demoFew, demoContest, demoMy }));
+    localStorage.setItem('distillcw', JSON.stringify({ source, device, wavPath, speed, bw, thresh, maxCh, reset, lo, hi, rxPitch, rxWidth, wfHeight, volume, muted, output, demoRate, contestRate, ourWpm: demoWpm, demoSeed, demoFew, demoContest, demoSnp, demoPeek, demoMy }));
   });
 
   // ---- live state
@@ -60,6 +63,8 @@
   let running = $state(false);
   let error = $state('');
   let showSettings = $state(false);
+  // the header's height: the settings open under it, at the window's right whatever row ⚙ wraps to
+  let headerH = $state(48);
   let mode = $state<'skimmer' | 'single'>('skimmer');
   let t = $state(0);
   let load = $state(0);
@@ -111,7 +116,7 @@
     logged = 0;
     const src =
       source === 'wav' ? { kind: 'wav', path: wavPath, speed }
-      : source === 'demo' ? { kind: 'demo', seed: demoSeed, rate: demoContest ? contestRate : demoFew ? 2 : demoRate, wpm: demoWpm, speed, few: demoFew && !demoContest, contest: demoContest, my: demoMy }
+      : source === 'demo' ? { kind: 'demo', seed: demoSeed, rate: demoContest ? contestRate : demoFew ? 2 : demoRate, wpm: demoWpm, speed, few: demoFew && !demoContest, contest: demoContest, my: demoMy, snp: demoContest && demoSnp, peek: demoPeek }
       : { kind: 'device', name: device || null };
     try {
       // the demo has its own receiver and band: the radio filter is for live audio and WAV files
@@ -254,10 +259,12 @@
   onMount(() => {
     refreshDevices();
     invoke<string | null>('autostart_wav').then((p) => {
-      if (p === 'demo' || p === 'single' || p === 'contest') {
+      if (p === 'demo' || p === 'single' || p === 'contest' || p === 'snp' || p === 'snp-confirmed') {
         source = 'demo';
         demoFew = p === 'single';
-        demoContest = p === 'contest';
+        demoContest = p === 'contest' || p.startsWith('snp');
+        demoSnp = p.startsWith('snp');
+        if (demoSnp) demoPeek = p === 'snp';
         start();
       } else if (p) {
         source = 'wav';
@@ -274,7 +281,7 @@
   });
 </script>
 
-<header>
+<header bind:offsetHeight={headerH}>
   <div class="brand" title="DistillCW: a CW skimmer on a small streaming model distilled from DeepCW"><span class="logo">▄ ▄▄▄</span><b>DistillCW</b></div>
 
   <div class="src">
@@ -294,8 +301,17 @@
         <div class="seg" title="Pileup: many callers, worked with the skimmer. Single: a few callers at a time, worked with the single decoder.">
           <button class:on={!demoFew && !demoContest} disabled={running} onclick={() => ((demoFew = false), (demoContest = false))}>Pileup</button>
           <button class:on={demoFew && !demoContest} disabled={running} onclick={() => ((demoFew = true), (demoContest = false))}>Single</button>
-          <button class:on={demoContest} disabled={running} onclick={() => ((demoFew = false), (demoContest = true))} title="A run in the ARRL DX CW contest from Japan: W/VE stations call, the exchange carries their state">Contest</button>
+          <button class:on={demoContest} disabled={running} onclick={() => ((demoFew = false), (demoContest = true))} title="The ARRL DX CW contest from Japan: W/VE stations, the exchange carries their state">Contest</button>
         </div>
+        {#if demoContest}
+          <div class="seg" title="Run: we call CQ and W/VE stations call us. S&P: we tune from one W/VE runner to the next and call him as his CQ ends, against other JA stations.">
+            <button class:on={!demoSnp} disabled={running} onclick={() => (demoSnp = false)}>Run</button>
+            <button class:on={demoSnp} disabled={running} onclick={() => (demoSnp = true)}>S&amp;P</button>
+          </div>
+          {#if demoSnp}
+            <label class="chk" title="Call as soon as the decoder's peek completes his CQ (the rest of a chunk taken for noise once his carrier is off), instead of waiting for its final copy (0.5-1 s later)"><input type="checkbox" bind:checked={demoPeek} disabled={running} /> Peek</label>
+          {/if}
+        {/if}
       {/if}
       {#if source === 'wav'}
         <button onclick={pickWav} disabled={running} title={wavPath}>{wavPath.split(/[\\/]/).pop() || 'Open…'}</button>
@@ -338,7 +354,7 @@
   <div class="settings">
     <button class="icon" class:on={showSettings} onclick={() => (showSettings = !showSettings)} title="Settings" aria-label="Settings">⚙</button>
     {#if showSettings}
-      <div class="popover">
+      <div class="popover" style:top="{headerH + 4}px">
         <h2>Decoder</h2>
         <label>Channel filter
           <select bind:value={bw} disabled={running}>
@@ -423,7 +439,7 @@
   .prog i { display: block; height: 100%; background: var(--accent); }
   .settings { position: relative; }
   .popover {
-    position: absolute; right: 0; top: calc(100% + 6px); z-index: 10; width: 300px;
+    position: fixed; right: 8px; z-index: 10; width: 300px; max-height: calc(100vh - 70px); overflow-y: auto;
     background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 12px;
     box-shadow: 0 8px 24px rgba(0, 0, 0, 0.25); display: flex; flex-direction: column; gap: 8px;
   }
@@ -455,6 +471,6 @@
     .wide, .pair.three > .wide { display: none; }
     .pair.three { display: block; }
     .lower > :global(.log) { flex: 1 0 auto; min-height: 45vh; }
-    .popover { position: fixed; left: 6px; right: 6px; top: 50px; width: auto; max-height: 80vh; overflow-y: auto; }
+    .popover { left: 6px; right: 6px; width: auto; max-height: 80vh; }
   }
 </style>

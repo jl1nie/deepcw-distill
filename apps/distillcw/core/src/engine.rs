@@ -122,6 +122,9 @@ pub struct Channel {
     /// the channel filter's mean |y|^2 every step (incoherent, `Steer::power`), last 30 s:
     /// (stream time of the input the step's output ends at, the filter's delay taken off, power)
     pub pw_hist: std::collections::VecDeque<(f64, f64)>,
+    /// every 5 ms (`steer::FINE`), last 12 s: (stream time, the filter's delay taken off, mean
+    /// |y|^2, the carrier's offset from the channel's frequency in Hz)
+    pub fine: std::collections::VecDeque<(f64, f32, f32)>,
 }
 
 impl Channel {
@@ -402,6 +405,11 @@ impl Engine {
 
     pub fn spec_frames(&self) -> usize {
         (self.cfg.spec_seconds * FS as f64 / 48.0) as usize
+    }
+
+    /// The last `n` samples of the receiver's audio (as far as the engine keeps it).
+    pub fn recent_audio(&self, n: usize) -> Vec<f32> {
+        self.recent(n)
     }
 
     fn recent(&self, n: usize) -> Vec<f32> {
@@ -867,6 +875,7 @@ impl Engine {
             t0: 0.0,
             nb_hist: Default::default(),
             pw_hist: Default::default(),
+            fine: Default::default(),
         };
         // catch up on the last 3 s, up to the block being processed (step() feeds that)
         let mut hist = self.recent((3.0 * FS as f64) as usize + self.cur);
@@ -965,6 +974,14 @@ fn feed(ch: &mut Channel, x: &[f32], t: f64) -> Result<(), Error> {
     ch.level_db = 10.0 * (ch.nb.iter().copied().fold(0.0, f64::max) + 1e-12).log10();
     ch.nb_hist.push_back((t, nb));
     ch.pw_hist.push_back((t - ch.st.delay, ch.st.power));
+    let n = x.len();
+    for &(i, p, z) in &ch.st.fine {
+        let df = z.arg() as f64 * FS as f64 / (2.0 * std::f64::consts::PI * crate::steer::FINE as f64);
+        ch.fine.push_back((t - (n - i) as f64 / FS as f64 - ch.st.delay, p, df as f32));
+    }
+    while ch.fine.len() > 12 * FS as usize / crate::steer::FINE {
+        ch.fine.pop_front();
+    }
     while ch.pw_hist.len() > 300 {
         ch.pw_hist.pop_front();
     }

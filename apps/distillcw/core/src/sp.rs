@@ -5,8 +5,10 @@
 //! (`Contest::snr` with no shift, `Contest::wpm`), on our pitch within 20 Hz (we tuned to him).
 //! He sends a CQ (`CQ TEST W1XX`, `TEST W1XX`, ...: one style each) or, after a QSO, a TU
 //! (`TU W1XX TEST`, `TU`, ...), then listens. Other JA stations (`Rival`, 0-5 waiting when we
-//! arrive, more now and then) each call with probability 0.8, 0.2-0.6 s after his over ends (a
-//! human's reaction), within 60 Hz of him. He answers once every call heard has ended, 0.2-0.4
+//! arrive, more now and then) each call with probability 0.8, spread over 150 Hz either side of
+//! him (each where he habitually calls, ±20 Hz), as our human
+//! does: ready as the word that ends his over comes (`Sp::invites`), 0.1-0.3 s after its last
+//! element (`REACT`); past a word gap (10 of his units) when nothing he sent says it ends. He answers once every call heard has ended, 0.2-0.4
 //! s later, picking among the calls by when they began and how strong they are at his end:
 //! weight exp(-(start - first)/0.25 s + SNR/6 dB) (`pick`): starting 0.25 s sooner is worth 6
 //! dB. Our signal at his end and each rival's are drawn alike (8 ± 6 dB).
@@ -14,10 +16,11 @@
 //! We (`Sp`) know his call from the band map; what we must hear is the end of his CQ, then his
 //! answer: our call and his state (`contest::STATES`), or another call. Our call goes out when
 //! we judge his over has ended (`When`):
-//! - `Oracle`: his over's true end plus 0.2-0.6 s, as the rivals, every time (the reference);
+//! - `Oracle`: his over's true end plus a reaction (0.1-0.3 s), every time (no human knows it);
 //! - `Human`: a human's ear (`demo::Human`: T -15 dB, 40 Hz and 6 dB, MISS 0.3, as the contest
 //!   demo's base; `DISTILLCW_HUMAN` another) copies his words, judged by the rules below with his
-//!   carrier's silence and speed known exactly, then 0.2-0.6 s to react; his answers by ear too;
+//!   carrier's silence and speed known exactly, sending 0.1-0.3 s after a word that ends his over
+//!   (ready as it comes), else past a word gap; his answers by ear too;
 //! - `Confirmed`: the decoder's copy says so: the over (characters with no gap of 1.2 s) holds
 //!   his call or CQ/TEST/TU and no exchange (5NN), and his carrier has been off 2 of his units
 //!   (`StreamingDecoder::keying`) when it ends in TEST after his call, else 8 (past a word gap:
@@ -27,14 +30,14 @@
 //!
 //! We send `5NN ATT` (100 W in cut numbers) when he sends our call and a state, `AGN?` once
 //! when the state is missing; a QSO counts when he had answered us and the state we logged is
-//! his. We move on after a QSO, 3 calls lost or 45 s, and take 5-10 s to find the next runner.
+//! his. We move on once his TU after a QSO has been heard, after 3 calls lost or 45 s, and take 5-10 s to find the next runner.
 
 use std::str::FromStr;
 
 use crate::contest::{self, Contest};
 use crate::decoder::Error;
-use crate::demo::{Fading, Keying, Pitch, Rng, World};
-use crate::engine::{Engine, OUT_PITCH};
+use crate::demo::{Fading, Keying, Pitch, Qso, Rng, Sent, World};
+use crate::engine::Engine;
 
 /// When we call (see the module's doc).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,8 +66,17 @@ impl FromStr for When {
 /// characters further apart than this are of two overs (CTC puts a word's characters out up
 /// to 0.8 s apart)
 const GAP_OVER_S: f64 = 1.2;
-const FAST_UNITS: f64 = 2.0;
-const SLOW_UNITS: f64 = 8.0;
+/// his carrier off this many of his units ends a word known to end his over (TEST after his
+/// call, his call after TEST, ...) once the copy holds it whole: past the gap between a
+/// letter's elements (1 unit), as a human who expects it sends at once. The words decide, not
+/// a wait for a letter's gap (3), which the others calling 0.1-0.3 s after him would fill
+/// (`his_keying` measures it at 5 ms). The peek runs from then on.
+const FAST_UNITS: f64 = 1.5;
+/// A human's reaction to the end he expects (he is ready as the last word comes), s.
+const REACT: (f64, f64) = (0.1, 0.3);
+/// ... and with no word known to end it: past a word's gap (7) with a margin for the gap
+/// measured at 5 ms
+const SLOW_UNITS: f64 = 10.0;
 const OUR_REACT_S: f64 = 0.05;
 /// his carrier off longer than this: he is about to answer the calls he has
 const LATE_S: f64 = 1.0;
@@ -89,6 +101,8 @@ struct Call {
     t0: f64,
     t1: f64,
     snr_run: f64,
+    /// its pitch at the runner, Hz from his own
+    df: f64,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -117,6 +131,10 @@ pub struct Runner {
     tu: &'static str,
     rivals: Vec<Rival>,
     our_snr: f64,
+    /// where the rivals called him last time (Hz from his pitch), heard by us
+    prev_dfs: Vec<f64>,
+    /// where we call him next, if we chose (else `our_df` from `prev_dfs`)
+    pub next_df: Option<f64>,
     phase: Phase,
     calls: Vec<Call>,
     /// our transmissions already taken into account (their start)
@@ -163,6 +181,8 @@ impl Runner {
             tu,
             rivals,
             our_snr,
+            prev_dfs: vec![],
+            next_df: None,
             phase: Phase::Invite { at: t + r.uniform(0.5, 3.0), tu: false },
             calls: vec![],
             seen_ours: t,
@@ -213,13 +233,17 @@ impl Runner {
                 if t >= at {
                     let text = if tu { self.tu } else { self.cq }.replace("{c}", &self.call);
                     let te = self.over(w, r, &text, at);
-                    self.enter_listen(w, r, te);
+                    // the rivals hear his over end as our human does: ready as the word that ends
+                    // it comes, at once; past a word gap otherwise (`Sp::invites`)
+                    let words: Vec<String> = text.split_whitespace().map(String::from).collect();
+                    let wait = if Sp::invites(&words, &self.call, FAST_UNITS, None) { 0.0 } else { SLOW_UNITS * 1.2 / self.kp.wpm };
+                    self.enter_listen(w, r, te, wait);
                 }
             }
             Phase::Listen { te, react } => {
                 for (t0, t1, text) in self.ours(w, t) {
                     if t0 >= te - 0.3 && text.split_whitespace().any(|x| x == my) {
-                        self.calls.push(Call { who: None, t0, t1, snr_run: self.our_snr });
+                        self.calls.push(Call { who: None, t0, t1, snr_run: self.our_snr, df: self.next_df.take().unwrap_or_else(|| our_df(&self.prev_dfs)) });
                     }
                 }
                 let started: Vec<Call> = self.calls.iter().filter(|c| c.t0 <= t).cloned().collect();
@@ -236,7 +260,7 @@ impl Runner {
                 }
                 // the rivals not yet begun hear him and keep quiet
                 self.drop_rival_calls(w, t);
-                trace(|| format!("{t:7.2} runner picks among {:?}", started.iter().map(|c| (c.who, (c.t0 * 100.0).round() / 100.0, c.snr_run.round())).collect::<Vec<_>>()));
+                trace(|| format!("{t:7.2} runner picks among {:?}", started.iter().map(|c| (c.who, (c.t0 * 100.0).round() / 100.0, c.snr_run.round(), c.df.round())).collect::<Vec<_>>()));
                 let Some(c) = pick(r, &started) else {
                     self.phase = Phase::Invite { at: t, tu: false };
                     return;
@@ -297,21 +321,24 @@ impl Runner {
         }
     }
 
-    fn enter_listen(&mut self, w: &mut World, r: &mut Rng, te: f64) {
+    fn enter_listen(&mut self, w: &mut World, r: &mut Rng, te: f64, heard_after: f64) {
         self.te = te;
         if r.random() < 0.3 {
             let rv = Rival::new(r, self.f);
             self.rivals.push(rv);
         }
+        self.prev_dfs = self.calls.iter().filter(|c| c.who.is_some()).map(|c| c.df).collect();
         self.calls.clear();
         for (i, rv) in self.rivals.iter().enumerate() {
             if r.random() >= 0.8 {
                 continue;
             }
-            let t0 = te + r.uniform(0.2, 0.6);
+            let t0 = te + heard_after + r.uniform(REACT.0, REACT.1);
             let text = if r.random() < 0.1 { format!("{0} {0}", rv.call) } else { rv.call.clone() };
-            let t1 = w.put(format!("#C{}", rv.call), &text, t0, rv.f, rv.snr_us, &rv.kp.clone(), None, r);
-            self.calls.push(Call { who: Some(i), t0, t1, snr_run: rv.snr_run });
+            // each where he habitually calls, give or take 20 Hz
+            let f = rv.f + r.uniform(-JITTER_HZ, JITTER_HZ);
+            let t1 = w.put(format!("#C{}", rv.call), &text, t0, f, rv.snr_us, &rv.kp.clone(), None, r);
+            self.calls.push(Call { who: Some(i), t0, t1, snr_run: rv.snr_run, df: f - self.f });
         }
         self.phase = Phase::Listen { te, react: r.uniform(0.2, 0.4) };
     }
@@ -334,7 +361,7 @@ impl Rival {
         let pre = ["JA", "JH", "JR", "JE", "JF", "JG", "JI", "JJ", "JK", "JL", "JM", "JN", "JO", "JP", "JQ", "JS", "7K", "7L"];
         let sfx: String = (0..2 + r.below(2)).map(|_| (b'A' + r.below(26) as u8) as char).collect();
         let call = format!("{}{}{}", pre[r.below(pre.len())], r.below(10), sfx);
-        Self { call, f: f + r.uniform(-60.0, 60.0), snr_us: r.uniform(5.0, 30.0), snr_run: 8.0 + 6.0 * r.normal(), kp: Keying::exact(r.uniform(24.0, 34.0)) }
+        Self { call, f: f + r.uniform(-SPREAD_HZ, SPREAD_HZ), snr_us: r.uniform(5.0, 30.0), snr_run: 8.0 + 6.0 * r.normal(), kp: Keying::exact(r.uniform(24.0, 34.0)) }
     }
 }
 
@@ -346,9 +373,58 @@ fn trace(f: impl FnOnce() -> String) {
 }
 
 /// The runner's pick: earlier and stronger calls weigh more; one under -6 dB is not heard.
+const SEP_HZ: f64 = 40.0;
+/// the callers spread themselves over ±this from his pitch (each where he habitually calls)
+const SPREAD_HZ: f64 = 150.0;
+/// ... give or take this each call (so a pitch clear of where a caller was by `SEP_HZ` may not
+/// be the next time: the machine keeps this much more away)
+const JITTER_HZ: f64 = 20.0;
+const SEP_DB: f64 = 6.0;
+/// what a call heard nowhere clear is worth to him against one heard clear all through
+const MASKED: f64 = 0.15;
+
+/// Where we call him, Hz from his pitch: away from where the others called last time (the
+/// farthest point within 150 Hz, the nearest to him of equals), or on his pitch with
+/// `DISTILLCW_SP_SPREAD=0` or nobody heard yet.
+fn our_df(prev: &[f64]) -> f64 {
+    if prev.is_empty() || std::env::var("DISTILLCW_SP_SPREAD").is_ok_and(|v| v == "0") {
+        return 0.0;
+    }
+    let mut best: (f64, f64) = (f64::NEG_INFINITY, 0.0);
+    for k in -15..=15 {
+        let df = 10.0 * k as f64;
+        let d = prev.iter().map(|p| (p - df).abs()).fold(f64::INFINITY, f64::min).min(SEP_HZ * 2.0);
+        if d > best.0 + 1e-9 || (d > best.0 - 1e-9 && df.abs() < best.1.abs()) {
+            best = (d, df);
+        }
+    }
+    best.1
+}
+
 fn pick(r: &mut Rng, calls: &[Call]) -> Option<Call> {
-    let first = calls.iter().map(|c| c.t0).fold(f64::INFINITY, f64::min);
-    let wts: Vec<f64> = calls.iter().map(|c| if c.snr_run < -6.0 { 0.0 } else { (-(c.t0 - first) / 0.25 + c.snr_run / 6.0).exp() }).collect();
+    // he takes the call he copies whole: a call is lost while another is sent with it within
+    // `SEP_HZ` and not `SEP_DB` weaker (as for our human: `demo::Human`'s 40 Hz and 6 dB). From
+    // the end of the last such overlap (its start when there is none) the rest is clear: the
+    // sooner that comes and the more of the call it holds, the likelier he takes it. A call
+    // away from the others is clear from its start (the first to call wins); in a pile on one
+    // pitch, the one sent on after the others (late, or slow) is.
+    let clear: Vec<(f64, f64)> = calls
+        .iter()
+        .map(|c| {
+            let tc = calls
+                .iter()
+                .filter(|d| !std::ptr::eq(c, *d) && d.t0 < c.t1 && c.t0 < d.t1 && (d.df - c.df).abs() < SEP_HZ && d.snr_run > c.snr_run - SEP_DB)
+                .map(|d| d.t1.min(c.t1))
+                .fold(c.t0, f64::max);
+            (tc, (c.t1 - tc) / (c.t1 - c.t0).max(1e-3))
+        })
+        .collect();
+    let first = clear.iter().map(|x| x.0).fold(f64::INFINITY, f64::min);
+    let wts: Vec<f64> = calls
+        .iter()
+        .zip(&clear)
+        .map(|(c, &(tc, frac))| if c.snr_run < -6.0 { 0.0 } else { (-(tc - first) / 0.25 + c.snr_run / 6.0).exp() * (MASKED + (1.0 - MASKED) * frac) })
+        .collect();
     let sum: f64 = wts.iter().sum();
     if sum <= 0.0 {
         return None;
@@ -372,14 +448,26 @@ pub struct Stats {
     pub wins: usize,
     /// QSOs logged right (he answered us, his state as logged)
     pub qsos: usize,
-    /// QSOs logged wrong (another was answered, or the state is wrong)
+    /// QSOs logged although he had answered another
     pub busts: usize,
+    /// QSOs logged with the wrong state (lost in log checking)
+    pub exch_wrong: usize,
     /// our call's start after his over's true end, s
     pub delays: Vec<f64>,
     /// calls sent while he was not listening (too early or too late)
     pub off_turn: usize,
     /// inviting overs ending while we were waiting for one
     pub chances: usize,
+    /// AGN? sent (his answer held our call but no state); given up after it with none again
+    pub agn: usize,
+    pub no_state: usize,
+    /// he answered us and we never read our call in it (lost by time, or taken for another's)
+    pub missed_answer: usize,
+    /// time spent tuning, hunting, calling (to his answer read), logged (to his TU), s; and
+    /// how the stays with runners ended: a QSO, 3 losses, 45 s
+    pub time_in: [f64; 4],
+    pub left: [usize; 3],
+    pub last_listen: f64,
 }
 
 enum Ours {
@@ -387,8 +475,8 @@ enum Ours {
     Hunt,
     /// our call went out, ending at `end`
     Calling { end: f64, agn: bool },
-    /// our exchange went out, ending at `end`
-    Logged { end: f64, ok: bool },
+    /// our exchange went out, ending at `end`: the QSO as logged
+    Logged { end: f64 },
 }
 
 /// A character copied, with its stream time.
@@ -404,6 +492,9 @@ pub struct Sp {
     pub my: String,
     pub runner: Option<Runner>,
     pub stats: Stats,
+    /// what we sent, and the QSOs logged (`ok`: he had answered us; `exch_ok`: his state)
+    pub sends: Vec<Sent>,
+    pub log: Vec<Qso>,
     kp: Keying,
     r: Rng,
     ours: Ours,
@@ -412,8 +503,16 @@ pub struct Sp {
     copied: Vec<Ch>,
     /// the last word of his inviting overs so far (this runner)
     end_word: [Option<String>; 2],
-    /// the hunt's last look (trace)
+    /// the hunt's last look, and every look since the chance began (trace)
     why: String,
+    whys: Vec<String>,
+    /// his unit from each of his overs copied whole (`learn_unit`), and the last over used
+    units: Vec<f64>,
+    unit_over: f64,
+    /// the machine's map of where others call him: power per `PILE_BIN` Hz from his pitch over
+    /// ±`PILE_HZ`, summed from our receiver's audio while he listens; and when it was last added to
+    pile: Vec<f64>,
+    pile_t: f64,
     /// a chance being watched (trace)
     chance: Option<f64>,
     /// the human's ear (`When::Human`)
@@ -431,6 +530,161 @@ pub struct Sp {
     t: f64,
 }
 
+
+/// The runner's keying told from others' by what an operator hears: his pitch (the channel is
+/// tuned to him: a carrier within `HIS_DF` Hz of it), his strength (within `HIS_DB` of his
+/// level) and his element lengths (runs of a block or two are noise). Over the channel's last
+/// 8 s at 5 ms: (his carrier off for, s; his unit, s), or None until 8 of his elements are heard.
+/// `unit`: his unit as learned from his copied overs (`Sp::learn_unit`); without it, from the
+/// carrier's dahs and dits.
+pub(crate) fn his_keying(ch: &crate::engine::Channel, unit: Option<f64>) -> Option<(f64, f64)> {
+    let n = 8 * crate::FS as usize / crate::steer::FINE;
+    let v: Vec<&(f64, f32, f32)> = ch.fine.iter().rev().take(n).collect::<Vec<_>>().into_iter().rev().collect();
+    if v.len() < 200 {
+        return None;
+    }
+    let mut p: Vec<f32> = v.iter().map(|x| x.1).collect();
+    p.sort_by(f32::total_cmp);
+    let floor = p[p.len() / 5];
+    // his level: the upper half of what is on his pitch and well over the floor
+    let mut mine: Vec<f32> = v.iter().filter(|x| x.1 > floor * 6.3 && x.2.abs() < HIS_DF).map(|x| x.1).collect();
+    if mine.len() < 20 {
+        return None;
+    }
+    mine.sort_by(f32::total_cmp);
+    let global = mine[mine.len() * 3 / 4];
+    // his level where he fades: the same over 1.5 s around each half second, the whole when
+    // that holds too little
+    let seg = crate::FS as usize / crate::steer::FINE / 2;
+    let nseg = v.len().div_ceil(seg);
+    let level: Vec<f32> = (0..nseg)
+        .map(|k| {
+            let (a, b) = ((k.saturating_sub(1)) * seg, ((k + 2) * seg).min(v.len()));
+            let mut m: Vec<f32> = v[a..b].iter().filter(|x| x.1 > floor * 6.3 && x.2.abs() < HIS_DF).map(|x| x.1).collect();
+            if m.len() < 15 {
+                return global;
+            }
+            m.sort_by(f32::total_cmp);
+            m[m.len() * 3 / 4]
+        })
+        .collect();
+    let band = 10f32.powf(HIS_DB / 10.0);
+    // runs of his carrier, a one-block hole in one closed
+    let mut on: Vec<bool> = v
+        .iter()
+        .enumerate()
+        .map(|(i, x)| {
+            let l = level[i / seg];
+            x.2.abs() < HIS_DF && x.1 > (l / band).max(floor * 4.0) && x.1 < l * band
+        })
+        .collect();
+    for i in 1..on.len().saturating_sub(1) {
+        if !on[i] && on[i - 1] && on[i + 1] {
+            on[i] = true;
+        }
+    }
+    let mut runs: Vec<(usize, usize)> = vec![];
+    let mut start = None;
+    for (i, &o) in on.iter().enumerate() {
+        match (o, start) {
+            (true, None) => start = Some(i),
+            (false, Some(s0)) => {
+                runs.push((s0, i));
+                start = None;
+            }
+            _ => {}
+        }
+    }
+    if let Some(s0) = start {
+        runs.push((s0, on.len()));
+    }
+    runs.retain(|r| r.1 - r.0 > 2);
+    if runs.len() < 8 {
+        return None;
+    }
+    let mut len: Vec<usize> = runs.iter().map(|r| r.1 - r.0).collect();
+    len.sort_unstable();
+    // a dah is 2 units longer than a dit however much of each the edges lose; the gap after
+    // the last element is longer by what they lose, so it is taken off too
+    let k = len.len().div_ceil(3);
+    let blk = crate::steer::FINE as f64 / crate::FS as f64;
+    let mean = |x: &[usize]| x.iter().sum::<usize>() as f64 / x.len() as f64;
+    let (dit, dah) = (mean(&len[..k]), mean(&len[len.len() - k..]));
+    let unit = match unit {
+        Some(u) => u / blk,
+        None if dah < 2.0 * dit => return None,
+        None => (dah - dit) / 2.0,
+    };
+    let lost = (unit - dit).max(0.0);
+    let last = runs.last().unwrap().1;
+    let off = if last == on.len() { 0.0 } else { (v[v.len() - 1].0 - v[last - 1].0 - lost * blk).max(0.0) };
+    let unit = unit * blk;
+    Some((off, unit))
+}
+
+/// The machine's pile map: bins of `PILE_BIN` Hz over ±`PILE_HZ` from his pitch.
+const PILE_BIN: f64 = 5.0;
+const PILE_HZ: f64 = 200.0;
+const PILE_N: usize = (PILE_HZ / PILE_BIN) as usize;
+
+/// Power in the receiver's audio `x` (at FS) per pile bin around `f`: a Hann-windowed DFT at
+/// each bin's centre (the 0.5 s window resolves 2 Hz).
+fn pile_spectrum(x: &[f32], f: f64) -> Vec<f64> {
+    let n = x.len();
+    let w: Vec<f64> = (0..n).map(|i| 0.5 - 0.5 * (2.0 * std::f64::consts::PI * i as f64 / n as f64).cos()).collect();
+    (0..=2 * PILE_N)
+        .map(|k| {
+            let hz = f + (k as f64 - PILE_N as f64) * PILE_BIN;
+            let wk = 2.0 * std::f64::consts::PI * hz / crate::FS as f64;
+            let (mut re, mut im) = (0.0, 0.0);
+            for (i, (&v, &h)) in x.iter().zip(&w).enumerate() {
+                let a = v as f64 * h;
+                re += a * (wk * i as f64).cos();
+                im -= a * (wk * i as f64).sin();
+            }
+            (re * re + im * im) / n as f64
+        })
+        .collect()
+}
+
+/// Where the machine calls: within ±150 Hz of him, the pitch with the fewest callers seen
+/// within `SEP_HZ` of it (the pile map counts a caller's peak each half second he is heard), the nearest to him of equals.
+fn pile_df(pile: &[f64]) -> f64 {
+    let floor = 0.0;
+    let mut best: (f64, f64) = (f64::INFINITY, 0.0);
+    for k in -15..=15 {
+        let df = 10.0 * k as f64;
+        let cost: f64 = pile
+            .iter()
+            .enumerate()
+            .map(|(i, &p)| ((i as f64 - PILE_N as f64) * PILE_BIN, p))
+            .filter(|&(hz, _)| (hz - df).abs() < SEP_HZ + JITTER_HZ)
+            .map(|(_, p)| (p - floor).max(0.0))
+            .sum();
+        if cost < best.0 * 0.999 || (cost <= best.0 * 1.001 && df.abs() < best.1.abs()) {
+            best = (cost, df);
+        }
+    }
+    best.1
+}
+
+/// When the channel last heard a carrier (anyone's: 8 dB over the floor of its last 8 s).
+pub(crate) fn last_signal(ch: &crate::engine::Channel) -> f64 {
+    let n = 8 * crate::FS as usize / crate::steer::FINE;
+    let k = ch.fine.len().saturating_sub(n);
+    let mut p: Vec<f32> = ch.fine.iter().skip(k).map(|x| x.1).collect();
+    if p.len() < 100 {
+        return f64::NEG_INFINITY;
+    }
+    p.sort_by(f32::total_cmp);
+    let thr = p[p.len() / 5] * 6.3;
+    ch.fine.iter().skip(k).rev().find(|x| x.1 > thr).map_or(f64::NEG_INFINITY, |x| x.0)
+}
+
+/// How far from the channel's frequency, Hz, and how far from his level, dB, a carrier is still his.
+const HIS_DF: f32 = 25.0;
+const HIS_DB: f32 = 6.0;
+
 impl Sp {
     pub fn new(seed: u64, my: &str, wpm: f64, when: When) -> Self {
         let world = World::with_contest(seed, my, 0.0, 0, 0, vec![], Pitch::single(), Some(Contest::default()));
@@ -440,6 +694,8 @@ impl Sp {
             my: my.into(),
             runner: None,
             stats: Stats::default(),
+            sends: vec![],
+            log: vec![],
             kp: Keying::exact(wpm),
             r: Rng::new(seed ^ 0x5a_9e11),
             ours: Ours::Tuning { until: 1.0 },
@@ -448,6 +704,11 @@ impl Sp {
             copied: vec![],
             end_word: [None, None],
             why: String::new(),
+            whys: vec![],
+            units: vec![],
+            unit_over: f64::NEG_INFINITY,
+            pile: vec![0.0; 2 * PILE_N + 1],
+            pile_t: f64::NEG_INFINITY,
             chance: None,
             await_exch: None,
             ear: std::env::var("DISTILLCW_HUMAN").ok().and_then(|v| crate::demo::Human::parse(&v)).unwrap_or(crate::demo::Human { t: -15.0, sep: 40.0, cap: 6.0, miss: 0.3, flutter: 0.0 }),
@@ -480,6 +741,7 @@ impl Sp {
     fn send(&mut self, text: &str, t0: f64) -> f64 {
         self.done_before = t0;
         let t1 = self.world.send_own(text, t0, &self.kp);
+        self.sends.push(Sent { t: t0, t1, text: text.into() });
         trace(|| format!("{t0:7.2}-{t1:7.2} we: {text}"));
         t1
     }
@@ -500,8 +762,10 @@ impl Sp {
         self.confirmed_until = ch.frame_time(ch.dec.frames_out);
         let keep = self.t - 20.0;
         self.copied.retain(|x| x.t >= keep);
+        self.learn_unit();
+        let hint = self.unit_hint();
         let mut all = self.copied.clone();
-        if peek && ch.dec.keying_at(Some(OUT_PITCH)).is_some_and(|(off, unit)| off >= FAST_UNITS * unit) {
+        if peek && his_keying(ch, hint).is_some_and(|(off, unit)| off >= FAST_UNITS * unit) {
             let end = ch.dec.heard_end_frame();
             for ev in ch.dec.peek()? {
                 if ev.frame < end {
@@ -512,6 +776,51 @@ impl Sp {
             }
         }
         Ok(all)
+    }
+
+    /// His unit from each over of his copied (final copy) so far (his CQ or TU: only his call,
+    /// CQ, TEST, TU in it or their starts, 4 characters or more over 1 s or longer): its length
+    /// in units from its first character's end to its last's over the time between them (each
+    /// to the decoder's frame; CTC's spread of a word's characters averages out over an over),
+    /// replaced as the over grows.
+    fn learn_unit(&mut self) {
+        let Some(call) = self.runner.as_ref().map(|r| r.call.clone()) else { return };
+        let Some((words, t0, t1)) = Self::last_over(&self.copied, self.done_before) else { return };
+        if t1 - t0 < 1.0 {
+            return;
+        }
+        // his words, or the start of one (still coming)
+        let his = |w: &String| [call.as_str(), "CQ", "TEST", "TU"].iter().any(|x| x.starts_with(w.as_str()));
+        if !words.iter().all(his) || words.iter().map(|w| w.len()).sum::<usize>() < 4 {
+            return;
+        }
+        // the over grows: its estimate is replaced
+        if t0 == self.unit_over {
+            self.units.pop();
+        }
+        self.unit_over = t0;
+        let text = words.join(" ");
+        let mut units = 0.0;
+        let mut prev = ' ';
+        for (i, c) in text.chars().enumerate() {
+            if i > 0 && c != ' ' {
+                units += if prev == ' ' { 7.0 } else { 3.0 } + crate::demo::char_units(c);
+            }
+            prev = c;
+        }
+        if units > 0.0 {
+            self.units.push((t1 - t0) / units);
+        }
+    }
+
+    /// His unit as learned (the median), s.
+    fn unit_hint(&self) -> Option<f64> {
+        let mut u = self.units.clone();
+        if u.is_empty() {
+            return None;
+        }
+        u.sort_by(f64::total_cmp);
+        Some(u[u.len() / 2])
     }
 
     /// The last over heard (characters with no gap of `GAP_OVER_S`) after `after`: its words and
@@ -566,10 +875,25 @@ impl Sp {
     /// exchange run into his TU), his call and TEST read with a character wrong taken as such.
     fn his_words(words: &[String], call: &str) -> Vec<String> {
         let from = words.iter().rposition(|w| w.contains("5NN")).map_or(0, |i| i + 2);
-        let near = |w: &str, to: &str| w == to || (w.len() + 1 >= to.len() && crate::demo::edit_distance(w, to) <= 1);
-        words
+        // one letter off; not its start, which is the word still coming (TES is not TEST yet)
+        let near = |w: &str, to: &str| w == to || (w.len() + 1 >= to.len() && !to.starts_with(w) && crate::demo::edit_distance(w, to) <= 1);
+        // his call run into the word before it (TUW1XX): two words; its end alone (its start
+        // lost, 3 letters or more): his call, whole as it ended
+        let split: Vec<String> = words
             .iter()
             .skip(from)
+            .flat_map(|w| {
+                if call.len() >= 4 && w.len() > call.len() && w.ends_with(call) {
+                    vec![w[..w.len() - call.len()].to_string(), call.to_string()]
+                } else if call.len() >= 4 && w.len() >= 3 && w.len() < call.len() && call.ends_with(w.as_str()) {
+                    vec![call.to_string()]
+                } else {
+                    vec![w.clone()]
+                }
+            })
+            .collect();
+        split
+            .iter()
             .map(|w| {
                 if call.len() >= 4 && near(w, call) {
                     call.to_string()
@@ -588,15 +912,32 @@ impl Sp {
         }
         let pos_call = words.iter().position(|w| w == call);
         let last = words.last().map(String::as_str).unwrap_or("");
-        if !(last == call || last == "TEST" || last == "TU") || (pos_call.is_none() && words.len() != 1) {
+        // his call heard (as sent, or misread just before a TEST that ends the over): no CQ
+        // invites without it (TEST alone may be the start of `TEST W1XX`); TU alone does, after
+        // a QSO
+        let n = words.len();
+        let has_call = pos_call.is_some() || (last == "TEST" && n >= 2 && crate::demo::is_call(&words[n - 2], ""));
+        if !(last == call || last == "TEST" || last == "TU") || (!has_call && !(n == 1 && last == "TU")) {
             return false;
+        }
+        // TEST after a call (his, misread) ends his over: nobody else sends TEST
+        if last == "TEST" && words.len() >= 2 && crate::demo::is_call(&words[words.len() - 2], "") {
+            return off_units >= FAST_UNITS;
         }
         // TEST after his call ends it; so does his call after TEST (no style sends TEST twice)
         let test_before = words.iter().position(|w| w == "TEST").is_some_and(|p| p + 1 < words.len());
-        if (last == "TEST" && pos_call.is_some_and(|p| p + 1 < words.len())) || (last == call && test_before) || end_word == Some(last) {
+        if (last == "TEST" && pos_call.is_some_and(|p| p + 1 < words.len())) || (last == call && test_before) {
+            let _ = end_word;
             return off_units >= FAST_UNITS;
         }
         off_units >= SLOW_UNITS
+    }
+
+    /// Our call in his answer: as sent, run into what came before it, one letter off, or 3 of its
+    /// letters in a row (part of it lost; then
+    /// we send it with the exchange, to set it right).
+    fn is_mine(w: &str, my: &str) -> bool {
+        w == my || (w.ends_with(my) && w.len() <= my.len() + 2) || (w.len() >= 4 && crate::demo::edit_distance(w, my) <= 1) || (w.len() >= 3 && my.contains(w))
     }
 
     /// His overs after a QSO (TU first) end apart from his CQs (`TU W1XX TEST` after `CQ TEST
@@ -607,15 +948,53 @@ impl Sp {
 
     /// The word an inviting over ended with, kept for the next ones: the last of his call, TEST
     /// or TU in it (the calls of others may follow).
+    /// Another's exchange run into it is taken off first (`his_words`): what is left is his.
     fn learn(&mut self, words: &[String], call: &str) {
+        let words = Self::his_words(words, call);
         if let Some(w) = words.iter().rev().find(|w| *w == call || *w == "TEST" || *w == "TU") {
-            self.end_word[Self::kind(words)] = Some(w.clone());
+            self.end_word[Self::kind(&words)] = Some(w.clone());
         }
     }
 
     /// The operator reads the decoder and acts.
     pub fn listen(&mut self, e: &mut Engine) -> Result<(), Error> {
         let t = self.t;
+        let k = match self.ours {
+            Ours::Tuning { .. } => 0,
+            Ours::Hunt => 1,
+            Ours::Calling { .. } => 2,
+            Ours::Logged { .. } => 3,
+        };
+        self.stats.time_in[k] += t - self.stats.last_listen;
+        self.stats.last_listen = t;
+        // the machine maps where the others call him, from what our receiver hears around him
+        if k != 0 && matches!(self.when, When::Peek | When::Confirmed) && t - self.pile_t >= 0.5 {
+            // his own pitch (±10 Hz) only while he has been silent the whole window: what is heard
+            // there then is others calling (our own transmission mutes the receiver: nothing then)
+            let hint = self.unit_hint();
+            let quiet = e.channels.first().and_then(|c| his_keying(c, hint)).is_some_and(|(off, _)| off >= 0.5);
+            if let Some(f) = self.runner.as_ref().map(|r| r.f) {
+                self.pile_t = t;
+                let x = e.recent_audio(crate::FS / 2);
+                if x.len() == crate::FS / 2 {
+                    // who is there, not how loud at our end (his ear hears each at its own
+                    // strength): a peak 10 dB over the window's floor counts once
+                    let sp = pile_spectrum(&x, f);
+                    let mut v = sp.clone();
+                    v.sort_by(f64::total_cmp);
+                    // a carrier: 20 dB over the window's median (noise and static crashes stay
+                    // under it in 2 Hz) and the highest within 15 Hz (not a keying sideband)
+                    let floor = v[v.len() / 2];
+                    for i in 0..sp.len() {
+                        let near = &sp[i.saturating_sub(3)..(i + 4).min(sp.len())];
+                        let his = ((i as f64 - PILE_N as f64) * PILE_BIN).abs() <= 10.0;
+                        if sp[i] > floor * 100.0 && near.iter().all(|&x| x <= sp[i]) && (quiet || !his) {
+                            self.pile[i] += 1.0;
+                        }
+                    }
+                }
+            }
+        }
         match self.ours {
             Ours::Tuning { until } => {
                 if t >= until {
@@ -645,7 +1024,7 @@ impl Sp {
                         match run.listening_since() {
                             Some(te) if te > self.human.0 => {
                                 if self.human.1 < 0.0 {
-                                    self.human.1 = self.r.uniform(0.2, 0.6);
+                                    self.human.1 = self.r.uniform(REACT.0, REACT.1);
                                 }
                                 if t >= te + self.human.1 {
                                     self.human = (te, -1.0);
@@ -659,14 +1038,15 @@ impl Sp {
                     }
                     _ => {
                         let chars = self.read(e, self.when == When::Peek)?;
-                        let kq = e.channels.first().and_then(|c| c.dec.keying_at(Some(OUT_PITCH)));
+                        let hint = self.unit_hint();
+                        let kq = e.channels.first().and_then(|c| his_keying(c, hint));
                         let off = kq.map_or(0.0, |(off, unit)| off / unit);
                         // past 1 s of his silence he is about to answer: too late, wait for the
                         // next one
                         let late = kq.is_some_and(|(off, _)| off > LATE_S);
                         // he answered another: the over before it invited, and ended so
                         if let Some((words, t_first, t_last)) = Self::last_over(&chars, self.done_before) {
-                            if words.iter().any(|w| w == "5NN") && !words.iter().any(|w| w == "TU") {
+                            if words.iter().any(|w| w.contains("5NN")) && !words.iter().any(|w| w == "TU") {
                                 if let Some((prev, _, _)) = Self::last_over(&chars.iter().filter(|x| x.t < t_first).cloned().collect::<Vec<_>>(), self.done_before - 30.0) {
                                     self.learn(&prev, &call);
                                 }
@@ -676,29 +1056,47 @@ impl Sp {
                         // his words (after any exchange, misread ones mended), then the calls of
                         // others after his over taken off: his over ends before them
                         let all = Self::over_words(&chars, self.done_before).unwrap_or_default();
-                        let names = Self::his_words(&all.iter().map(|x| x.0.clone()).collect::<Vec<_>>(), &call);
-                        let k = all.len() - names.len();
-                        let mut ws: Vec<(String, f64)> = names.into_iter().zip(all[k..].iter().map(|x| x.1)).collect();
+                        // another was answered: his exchange comes first (its TU is not the
+                        // runner's); once heard (a word with 5NN and the one after it, all after
+                        // what we have dealt with) the runner's TU follows it
+                        if let Some(t0) = self.await_exch {
+                            if let Some(i) = all.iter().rposition(|x| x.0.contains("5NN")).filter(|&i| i + 1 < all.len()) {
+                                self.done_before = all[i + 1].1;
+                                self.await_exch = None;
+                            } else if t - t0 >= 8.0 {
+                                self.await_exch = None;
+                            }
+                        }
+                        // each of his words with the time of the copied word it came from (a word
+                        // split in two gives both its time)
+                        let from = all.iter().rposition(|x| x.0.contains("5NN")).map_or(0, |i| i + 2).min(all.len());
+                        let mut ws: Vec<(String, f64)> = all[from..]
+                            .iter()
+                            .flat_map(|(w, tw)| Self::his_words(std::slice::from_ref(w), &call).into_iter().map(move |x| (x, *tw)))
+                            .collect();
                         let my = self.my.clone();
+                        let n = ws.len();
                         while ws.last().is_some_and(|(w, _)| w != &call && w != "TEST" && w != "TU" && crate::demo::is_call(w, &my)) {
                             ws.pop();
                         }
+                        // others calling after his words: his over has ended, whatever his
+                        // carrier seems to do (theirs leaks into his pitch)
                         let t_his = ws.last().map_or(f64::NEG_INFINITY, |x| x.1);
+                        // a weak carrier's elements missed make his silence look long: it began
+                        // no sooner than the last character copied of his, a unit or two after
+                        let off = match kq {
+                            Some((_, unit)) if t_his.is_finite() => off.min((t - t_his) / unit + 2.0),
+                            _ => off,
+                        };
+                        let off = if ws.len() < n && !ws.is_empty() { f64::INFINITY } else { off };
                         self.why = format!("{:?} off {off:.1} units, his last word {:.1} s ago, late {late}, await {:?}, end word {:?}", ws.iter().map(|x| &x.0).collect::<Vec<_>>(), t - t_his, self.await_exch, self.end_word);
                         let words: Vec<String> = ws.into_iter().map(|x| x.0).collect();
                         match Self::last_over(&chars, self.done_before).map(|o| (words, o.1, o.2)) {
                             Some((words, _, t_last)) if !words.is_empty() && t - t_his < LATE_WORD_S && !late => {
                                 let his = words.iter().any(|w| w == &call || w == "TEST");
+                                let _ = t_last;
                                 match self.await_exch {
-                                    // another was answered: his exchange comes first (its TU is
-                                    // not the runner's), then the runner's TU
-                                    Some(t0) if !his && t - t0 < 8.0 => {
-                                        if words.iter().any(|w| w == "5NN") && off >= SLOW_UNITS {
-                                            self.done_before = t_last;
-                                            self.await_exch = None;
-                                        }
-                                        false
-                                    }
+                                    Some(_) if !his => false,
                                     _ => {
                                         let go = Self::invites(&words, &call, off, self.end_word[Self::kind(&words)].as_deref());
                                         if go {
@@ -713,21 +1111,64 @@ impl Sp {
                         }
                     }
                 };
+                let why_now = self.why.clone();
+                if go {
+                    self.whys.clear();
+                }
                 if let Some(te) = self.chance {
+                    if t >= te - 0.2 {
+                        self.whys.push(format!("{t:.1}: {}", self.why));
+                    }
+                    self.why.clear();
                     if go {
                         self.chance = None;
                     } else if t >= te + 1.0 {
                         let run = self.runner.as_ref().unwrap();
-                        trace(|| format!("{t:7.2} missed ({} {:.0} dB {:.0} wpm, over ended {te:.2}): {}", run.call, run.snr, run.kp.wpm, self.why));
+                        let w = std::mem::take(&mut self.whys);
+                        trace(|| format!("missed ({} {:.0} dB {:.0} wpm, over ended {te:.2}):\n    {}", run.call, run.snr, run.kp.wpm, w.join("\n    ")));
                         self.chance = None;
                     }
                 }
                 if go {
                     if let Some((w, _, _)) = Self::last_over(&self.copied, self.done_before) {
                         let run = self.runner.as_ref().unwrap();
-                        trace(|| format!("{t:7.2} go on {w:?} (runner listening: {:?}, end word {:?})", run.listening_since(), self.end_word));
+                        trace(|| format!("{t:7.2} go on {w:?} (runner listening: {:?}, end word {:?}) on {}", run.listening_since(), self.end_word, why_now));
+                    }
+                    if std::env::var_os("DISTILLCW_SP_FINE").is_some() {
+                        if let Some(ch) = e.channels.first() {
+                            let v: Vec<String> = ch.fine.iter().rev().take(300).collect::<Vec<_>>().into_iter().rev().map(|x| format!("{:.0}/{:.0}", 10.0 * (x.1 + 1e-12).log10(), x.2)).collect();
+                            eprintln!("  keying {:?}\n  fine {}", his_keying(ch, self.unit_hint()), v.join(" "));
+                        }
                     }
                     let t0 = t + if matches!(self.when, When::Human | When::Oracle) { 0.0 } else { OUR_REACT_S };
+                    if self.when == When::Human {
+                        // the human calls away from the callers he has heard with this runner:
+                        // those heard 0.5 s or more outside our own transmissions (the receiver
+                        // is muted then, to 0.3 s after), each placed by ear within ±20 Hz
+                        let rf = self.runner.as_ref().unwrap().f;
+                        let since = self.since;
+                        let brk = crate::demo::break_in_s();
+                        let sends = self.sends.clone();
+                        let mut heard = vec![];
+                        for x in self.world.txs.iter().filter(|x| x.who.starts_with("#C") && x.t0 >= since && x.t0 < t) {
+                            let t1 = x.t1.min(t);
+                            let deaf: f64 = sends.iter().map(|s| (t1.min(s.t1 + brk) - x.t0.max(s.t)).max(0.0)).sum();
+                            if t1 - x.t0 - deaf >= 0.5 {
+                                heard.push(x.f - rf + self.r.uniform(-JITTER_HZ, JITTER_HZ));
+                            }
+                        }
+                        let df = our_df(&heard);
+                        trace(|| format!("{t:7.2} we call {df:+.0} Hz from him (heard {heard:.0?})"));
+                        self.runner.as_mut().unwrap().next_df = Some(df);
+                    }
+                    if matches!(self.when, When::Peek | When::Confirmed) && self.pile.iter().any(|&p| p > 0.0) && std::env::var("DISTILLCW_SP_PILE").map_or(true, |v| v != "0") {
+                        let df = pile_df(&self.pile);
+                        let marks: Vec<String> = self.pile.iter().enumerate().filter(|x| *x.1 > 0.0).map(|(i, &p)| format!("{:+.0}:{p:.0}", (i as f64 - PILE_N as f64) * PILE_BIN)).collect();
+                        let rf = self.runner.as_ref().unwrap().f;
+                        let truth: Vec<String> = self.world.txs.iter().filter(|x| x.t1 > t - 20.0 && x.t0 < t && !x.who.is_empty()).map(|x| format!("{}{:+.0}", if x.who.starts_with("#C") { "c" } else { "?" }, x.f - rf)).collect();
+                        trace(|| format!("{t:7.2} we call {df:+.0} Hz from him (map {}) (on air {})", marks.join(" "), truth.join(" ")));
+                        self.runner.as_mut().unwrap().next_df = Some(df);
+                    }
                     let my = self.my.clone();
                     let end = self.send(&my, t0);
                     let run = self.runner.as_ref().unwrap();
@@ -761,9 +1202,33 @@ impl Sp {
                         _ => None,
                     }
                 } else {
-                    let off = e.channels.first().and_then(|c| c.dec.keying_at(Some(OUT_PITCH)));
-                    let ended = off.is_some_and(|(off, unit)| off >= SLOW_UNITS * unit && (peek || self.confirmed_until >= t - off));
-                    Self::last_over(&copied, after).filter(|_| ended)
+                    // his carrier off past a word gap, no longer than since the last character
+                    // copied (a unit or two after its end), and no character for `GAP_OVER_S`
+                    // (CTC puts a word's characters out up to 0.8 s apart): more of his answer
+                    // may still come before that
+                    // What we need decides: our call and a state after it (his answer whole: the
+                    // state is its last word) and his carrier off past a character's gap: we
+                    // send. Anything less waits for his over to have surely ended, on the
+                    // decoder's final copy (no peek), before we act on it (AGN?, or it was not us).
+                    let hint = self.unit_hint();
+                    let off = e.channels.first().and_then(|c| his_keying(c, hint));
+                    let my = self.my.clone();
+                    // whole too: another's call and 5NN after it (he answered another; ours lost
+                    // before 5NN is not that: no call there)
+                    let whole = |ws: &[String]| {
+                        ws.iter().position(|w| Self::is_mine(w, &my)).is_some_and(|i| ws[i + 1..].iter().any(|w| contest::STATES.contains(&w.as_str())))
+                            || ws.windows(2).any(|p| p[1].contains("5NN") && p[0].len() >= 4 && crate::demo::is_call(&p[0], &my) && !Self::is_mine(&p[0], &my))
+                    };
+                    Self::last_over(&copied, after).filter(|o| {
+                        off.is_some_and(|(off, unit)| {
+                            let off = off.min(t - o.2 + 2.0 * unit);
+                            if whole(&o.0) {
+                                off >= FAST_UNITS * unit
+                            } else {
+                                off >= SLOW_UNITS * unit && t - o.2 >= GAP_OVER_S && self.confirmed_until >= t - off
+                            }
+                        })
+                    })
                 };
                 // nothing of his heard yet
                 let nothing = if self.when == When::Human {
@@ -777,32 +1242,53 @@ impl Sp {
                     trace(|| format!("{t:7.2} we read his answer: {:?}", o.0));
                 }
                 let Some((words, _, t_last)) = over else {
-                    // nothing heard in 4 s, or no end to it in 12
-                    if (nothing && t > after + 4.0) || t > after + 12.0 {
+                    // nothing of his heard 4 s after our call and 3 s after the band last had a
+                    // signal on it (he answers once every caller has ended), or no end in 12
+                    let quiet = e.channels.first().map_or(f64::NEG_INFINITY, last_signal);
+                    if (nothing && t > after + 4.0 && t > quiet + 3.0) || t > after + 12.0 {
                         self.lost(t);
                     }
                     return Ok(());
                 };
-                if words.iter().any(|w| w == &self.my) {
-                    let i = words.iter().position(|w| w == &self.my).unwrap();
+                // our call: as sent, run into what came before it, or one letter off (then we
+                // send it with the exchange, to set it right)
+                let my = self.my.clone();
+                if let Some(i) = words.iter().position(|w| Self::is_mine(w, &my)) {
+                    let exact = words[i] == my;
                     let state = words[i + 1..].iter().find(|w| contest::STATES.contains(&w.as_str())).cloned();
                     match state {
                         Some(st) => {
                             let run = self.runner.as_ref().unwrap();
-                            let ok = run.answering() == Some(Who::Us) && st == run.qth;
-                            let end = self.send("5NN ATT", t + OUR_REACT_S);
-                            self.ours = Ours::Logged { end, ok };
+                            let ok = run.answering() == Some(Who::Us);
+                            let q = Qso {
+                                t,
+                                call: run.call.clone(),
+                                ok,
+                                f: run.f,
+                                answered: None,
+                                sent: self.my.clone(),
+                                exch_ok: st == run.qth,
+                                exch: st,
+                            };
+                            let text = if exact { "5NN ATT".to_string() } else { format!("{my} 5NN ATT") };
+                            let end = self.send(&text, t + OUR_REACT_S);
+                            self.log.push(q);
+                            self.ours = Ours::Logged { end };
                         }
                         None if !agn => {
+                            self.stats.agn += 1;
                             let end = self.send("AGN?", t + OUR_REACT_S);
                             self.ours = Ours::Calling { end, agn: true };
                         }
-                        None => self.lost(t),
+                        None => {
+                            self.stats.no_state += 1;
+                            self.lost(t)
+                        }
                     }
                     if self.runner.as_ref().unwrap().answering() == Some(Who::Us) && !agn {
                         self.stats.wins += 1;
                     }
-                } else if words.iter().any(|w| w == "5NN") {
+                } else if words.iter().any(|w| w.contains("5NN")) {
                     // another was answered: his exchange, then the runner's TU
                     self.done_before = t_last;
                     self.await_exch = Some(t);
@@ -816,12 +1302,40 @@ impl Sp {
                     self.lost(t);
                 }
             }
-            Ours::Logged { end, ok } => {
-                if t >= end + 0.5 {
-                    if ok {
-                        self.stats.qsos += 1;
-                    } else {
+            Ours::Logged { end } => {
+                // we tune away once his TU (his next over) has ended, as heard (by ear, or the
+                // decoder's copy with his carrier off past a word gap), or after 4 s with nothing
+                // of his heard, 10 s in all
+                let peek = self.when != When::Confirmed;
+                let chars = self.read(e, peek)?;
+                let after = end + crate::demo::break_in_s();
+                if t < after {
+                    return Ok(());
+                }
+                let (heard, nothing) = if self.when == When::Human {
+                    let who = self.runner.as_ref().unwrap().who();
+                    match self.world.heard_by(&self.ear, &who, t, after) {
+                        Some((_, t1, _)) => (t >= t1 + 0.3, false),
+                        None => (false, true),
+                    }
+                } else {
+                    let copied: Vec<Ch> = chars.into_iter().filter(|x| x.t > after).collect();
+                    let hint = self.unit_hint();
+                    let off = e.channels.first().and_then(|c| his_keying(c, hint));
+                    let ended = off.is_some_and(|(off, unit)| off >= SLOW_UNITS * unit && (peek || self.confirmed_until >= t - off));
+                    (ended && Self::last_over(&copied, after).is_some(), copied.iter().all(|x| x.c == ' '))
+                };
+                if heard {
+                    trace(|| format!("{t:7.2} heard his TU: moving on"));
+                }
+                if heard || (nothing && t > after + 4.0) || t > after + 10.0 {
+                    let q = self.log.last().unwrap();
+                    if !q.ok {
                         self.stats.busts += 1;
+                    } else if !q.exch_ok {
+                        self.stats.exch_wrong += 1;
+                    } else {
+                        self.stats.qsos += 1;
                     }
                     return self.move_on(t);
                 }
@@ -852,9 +1366,15 @@ impl Sp {
         if t - last_end > LATE_S {
             return false;
         }
-        if Self::invites(&words, call, off, self.end_word[Self::kind(&words)].as_deref()) {
+        // a word that ends his over (`invites` with any silence after it): ready as it comes,
+        // he sends a reaction's time after its last element; else once past a word gap
+        let end = self.end_word[Self::kind(&words)].clone();
+        if t >= t1 && Self::invites(&words, call, FAST_UNITS, end.as_deref()) {
             self.learn(&words, call);
-            self.human_at = Some(t + self.r.uniform(0.2, 0.6));
+            self.human_at = Some((t1 + self.r.uniform(REACT.0, REACT.1)).max(t));
+        } else if Self::invites(&words, call, off, end.as_deref()) {
+            self.learn(&words, call);
+            self.human_at = Some(t + self.r.uniform(REACT.0, REACT.1));
         }
         false
     }
@@ -864,10 +1384,16 @@ impl Sp {
         self.lost_keep(t);
     }
 
-    fn lost_keep(&mut self, _t: f64) {
+    fn lost_keep(&mut self, t: f64) {
+        // given up while he was answering us: our call not read in his answer (`no_state`
+        // counts the answers read without a state among these)
+        if matches!(self.ours, Ours::Calling { .. }) && self.runner.as_ref().is_some_and(|r| r.answering() == Some(Who::Us)) {
+            self.stats.missed_answer += 1;
+            trace(|| format!("{t:7.2} lost although he answered us"));
+        }
         self.human_at = None;
         self.losses += 1;
-        self.human.1 = self.r.uniform(0.2, 0.6);
+        self.human.1 = self.r.uniform(REACT.0, REACT.1);
         self.ours = Ours::Hunt;
     }
 
@@ -875,10 +1401,33 @@ impl Sp {
         if let Some(run) = self.runner.take() {
             run.leave(&mut self.world);
         }
-        self.human = (f64::NEG_INFINITY, self.r.uniform(0.2, 0.6));
+        self.human = (f64::NEG_INFINITY, self.r.uniform(REACT.0, REACT.1));
         self.human_at = None;
+        self.units.clear();
+        self.pile.iter_mut().for_each(|x| *x = 0.0);
         self.ours = Ours::Tuning { until: t + self.r.uniform(5.0, 10.0) };
         Ok(())
+    }
+
+    /// What we are doing, for a window: tuning, hunting (waiting for his CQ to end), calling (our
+    /// call out, waiting for his answer), logged.
+    pub fn state_name(&self) -> &'static str {
+        match self.ours {
+            Ours::Tuning { .. } => "tuning",
+            Ours::Hunt => "hunt",
+            Ours::Calling { .. } => "calling",
+            Ours::Logged { .. } => "logged",
+        }
+    }
+
+    /// The other JA stations waiting for the runner.
+    pub fn rivals(&self) -> usize {
+        self.runner.as_ref().map_or(0, |r| r.rivals.len())
+    }
+
+    /// Our speed, wpm.
+    pub fn wpm(&self) -> f64 {
+        self.kp.wpm
     }
 
     /// QSOs an hour so far.

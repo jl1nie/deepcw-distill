@@ -19,7 +19,17 @@ pub struct Steer {
     /// the mean of |y|^2 over the last `process` call (incoherent: a carrier off the channel's
     /// frequency within the filter loses nothing, as it does in `process`'s coherent mean)
     pub power: f64,
+    /// every `FINE` samples of the last `process` call: (the index in it the block ends at, mean
+    /// |y|^2, sum of y[n]·conj(y[n-FINE])): a carrier's level and its offset from `f` (the
+    /// phasor turns 2π·df·FINE/FS a block), to tell the station from another in the filter
+    pub fine: Vec<(usize, f32, Complex<f32>)>,
+    /// the last `FINE` outputs, and the block being summed (samples, power, phasor)
+    y_hist: Vec<Complex<f32>>,
+    acc: (usize, f32, Complex<f32>),
 }
+
+/// Samples in a `fine` block: 5 ms at 3200 Hz, offsets to ±160 Hz unambiguous.
+pub const FINE: usize = 16;
 
 impl Steer {
     /// What white noise of unit variance in the audio gives in `power`: the sum of h^2.
@@ -48,6 +58,9 @@ impl Steer {
             ph_out: 0.0,
             delay: m / 2.0 / FS as f64,
             power: 0.0,
+            fine: vec![],
+            y_hist: vec![Complex::new(0.0, 0.0); FINE],
+            acc: (0, 0.0, Complex::new(0.0, 0.0)),
         }
     }
 
@@ -77,6 +90,20 @@ impl Steer {
         self.hist = zz[zz.len() - (taps - 1)..].to_vec();
         let mean = y.iter().fold(Complex::new(0.0f32, 0.0f32), |a, b| a + b) / y.len() as f32;
         self.power = y.iter().map(|c| c.norm_sqr() as f64).sum::<f64>() / y.len() as f64;
+        self.fine.clear();
+        for (i, &c) in y.iter().enumerate() {
+            let back = if i >= FINE { y[i - FINE] } else { self.y_hist[i] };
+            self.acc.0 += 1;
+            self.acc.1 += c.norm_sqr();
+            self.acc.2 += c * back.conj();
+            if self.acc.0 == FINE {
+                self.fine.push((i + 1, self.acc.1 / FINE as f32, self.acc.2));
+                self.acc = (0, 0.0, Complex::new(0.0, 0.0));
+            }
+        }
+        // y_hist[i] holds the output FINE before the next call's i-th
+        let mut h: Vec<Complex<f32>> = self.y_hist.iter().chain(y.iter()).copied().collect();
+        self.y_hist = h.split_off(h.len() - FINE);
         let nb = mean.norm_sqr() as f64;
         let w_out = 2.0 * PI * self.out_pitch / FS as f64;
         let out = y
