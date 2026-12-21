@@ -803,6 +803,22 @@ AVX2 makes the skimmer 2.2-2.3 times as fast there: 4.3-4.8 times real time inst
 Without it, more than half of the CPU time had been the int8 products (a third on the Mac). This
 CPU is about half as fast as the Mac here (31-34 s); one thread was not timed.
 
+Against 0.4.0 on the same CPU and bands (9 threads; 0.4.0 built from its tag with ort's
+`load-dynamic` against onnxruntime 1.32.0, as its statically linked onnxruntime needs a newer
+glibc than this machine's 2.35):
+
+| | 0.4.0 (ONNX Runtime, float32) | now, plain int8 products | now, AVX2 |
+|---|---|---|---|
+| Time, 9 threads | 112-114 s | 139-150 s | 62-69 s |
+| CPU time | 206-209 s | 548-572 s | 236-253 s |
+| Spots | 376, 344, 359 | 377, 345, 361 | the same as plain |
+
+On x86 the skimmer is 1.7-1.8 times as fast as 0.4.0's, not the 5 times seen on the Mac: ONNX
+Runtime's float products are fast here, and 0.4.0 lost mainly to its one locked session (1.8
+cores busy on average, against 3.7 now). Without AVX2 (older Atoms such as the J4125 or N5105) it
+would be slower than 0.4.0 (0.8 times). The spots differ by a few a band, as float32 and int8 do
+(a CQ mark, a spot 0.1 kHz off, one or two on only one side).
+
 ### The apps on int8, without ONNX Runtime
 
 The app, the command line and the web version then left ONNX Runtime too: all run H0b's `.dcwt`
