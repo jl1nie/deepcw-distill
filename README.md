@@ -6,7 +6,7 @@ A small, streaming CW (Morse) decoder distilled from
 [DeepCW](https://github.com/e04/deepcw-engine), and **DistillCW**, a desktop CW skimmer
 built on it for DX pileups.
 
-- **The model** (H0b, in DistillCW 0.2.0 to 0.4.0) decodes as the audio arrives, 0.48 s at a time,
+- **The model** (H0b, in DistillCW 0.2.0 to 0.4.1) decodes as the audio arrives, 0.48 s at a time,
   and is about a quarter of DeepCW's size. It reads strong signals almost without error, and
   makes fewer errors than DeepCW on weak signals and in pileups.
 - **The app**, DistillCW, decodes every CW signal in the receiver's passband at once
@@ -66,7 +66,7 @@ were measured, and what was tried on the way: [docs/en/results.md](docs/en/resul
 ### Quick start
 
 **App**: download `DistillCW.exe` (Windows) or the `.dmg` (macOS, Apple Silicon) from the
-[release](https://github.com/jl1nie/deepcw-distill/releases/tag/distillcw-v0.4.0), choose
+[release](https://github.com/jl1nie/deepcw-distill/releases/tag/distillcw-v0.4.1), choose
 your sound card and press ▶ Start. Try Demo first to watch it work a simulated pileup.
 Or open [the web version](https://jl1nie.github.io/deepcw-distill/) (the same engine and model, in the browser).
 
@@ -91,7 +91,7 @@ python -m deepcw_distill.train --preset st96la --prosign-tokens --alpha 0.5 --kd
 
 ## Downloads
 
-The [DistillCW 0.4.0 release](https://github.com/jl1nie/deepcw-distill/releases/tag/distillcw-v0.4.0):
+The [DistillCW 0.4.1 release](https://github.com/jl1nie/deepcw-distill/releases/tag/distillcw-v0.4.1):
 
 | File | What it is |
 |---|---|
@@ -99,7 +99,7 @@ The [DistillCW 0.4.0 release](https://github.com/jl1nie/deepcw-distill/releases/
 | `DistillCW_<version>_x64-setup.exe` | The app for Windows, installer |
 | `DistillCW_<version>_aarch64.dmg` | The app for macOS on Apple Silicon (not notarized: see the app guide) |
 | `distillcw-skim-<version>-windows-x64.zip`, `-macos-aarch64.tar.gz` | The contest skimmer (command line) and the stand-in SpyServer to try it |
-| `h0b_stream.onnx` + `.json` | The model, streaming version (what the app uses; also in this repository as `apps/distillcw/models/model_stream.onnx`) |
+| `h0b_stream.onnx` + `.json` | The model, streaming version, for ONNX Runtime (in this repository as `apps/distillcw/models/model_stream.onnx`; the apps run the same checkpoint's `models/s3/h0/h0.dcwt` in int8) |
 | `h0b.onnx` + `.json` | The model, whole-window version: same inputs and outputs as DeepCW's `model.onnx` |
 
 0.1.0's model, st96la_c, is on the [0.1.0 release](https://github.com/jl1nie/deepcw-distill/releases/tag/distillcw-v0.1.0)
@@ -117,6 +117,10 @@ docs/en, docs/ja  documentation (English is the original; Japanese is a translat
 
 ## Status
 
+- DistillCW 0.4.1 (2026-12-21), same model, now run in int8 in pure Rust by every program:
+  no ONNX Runtime, the app's program 16.6 MB instead of 43.7 MB, the same demo QSOs and spots
+  as before. The contest skimmer is 5 times as fast as 0.4.0's (SIMD lanes, then int8): five
+  minutes of the synthetic ALL JA band in 31-34 s on 9 threads ([results](docs/en/results.md)).
 - DistillCW 0.4.0 (2026-12-21), same model. Strong stations (+20 dB and up) are copied right:
   the app had taken a station keying over a quarter of the time for the receiver's passband and
   its word gaps for our own transmission. New: `distillcw-skim`, a contest skimmer for the whole

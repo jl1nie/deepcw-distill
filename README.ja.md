@@ -4,7 +4,7 @@
 
 [DeepCW](https://github.com/e04/deepcw-engine) から蒸留した小さなストリーミング CW（モールス）デコーダーと、それを使った DX パイルアップ向けのデスクトップの CW スキマー **DistillCW** です。
 
-- **モデル**（H0b。DistillCW 0.2.0〜0.4.0 が使うもの）は、音声を 0.48 秒ずつ受け取りながらデコードします。大きさは DeepCW の約 4 分の 1 です。強い信号はほとんど誤りなく読み、弱い信号とパイルアップでは DeepCW より誤りが少なくなっています。
+- **モデル**（H0b。DistillCW 0.2.0〜0.4.1 が使うもの）は、音声を 0.48 秒ずつ受け取りながらデコードします。大きさは DeepCW の約 4 分の 1 です。強い信号はほとんど誤りなく読み、弱い信号とパイルアップでは DeepCW より誤りが少なくなっています。
 - **アプリ** DistillCW は、受信機の帯域にある CW をすべて同時にデコードする（Skimmer）か、1 局を追ってデコードし（Single）、パイルアップではピッカーがどの局を取るかを勧めます。Windows 版と macOS 版はダウンロードしてすぐに使えます。Linux ではソースからビルドしてください。インストール不要の [Web 版](https://jl1nie.github.io/deepcw-distill/)もあり、ブラウザで動きます。
 - **CoreS3 版のデコーダー**（プレビュー）は、同じ系統の小さいモデル（S1b）を M5Stack CoreS3 で動かし、IC-705 で受信している局を Wi-Fi 経由で解読します。PC は要りません。
 
@@ -46,7 +46,7 @@ DistillCW 0.3.0 が誤ったコールで記録した交信は、Single の 60 �
 
 ### すぐに試すには
 
-**アプリ**：[リリース](https://github.com/jl1nie/deepcw-distill/releases/tag/distillcw-v0.4.0)から `DistillCW.exe`（Windows）か `.dmg`（macOS、Apple Silicon）をダウンロードし、サウンドカードを選んで ▶ Start を押します。最初に Demo を選ぶと、仮想のパイルアップをさばく様子を見られます。[Web 版](https://jl1nie.github.io/deepcw-distill/)なら、同じエンジンとモデルがブラウザで動きます。
+**アプリ**：[リリース](https://github.com/jl1nie/deepcw-distill/releases/tag/distillcw-v0.4.1)から `DistillCW.exe`（Windows）か `.dmg`（macOS、Apple Silicon）をダウンロードし、サウンドカードを選んで ▶ Start を押します。最初に Demo を選ぶと、仮想のパイルアップをさばく様子を見られます。[Web 版](https://jl1nie.github.io/deepcw-distill/)なら、同じエンジンとモデルがブラウザで動きます。
 
 **モデル**（Python。numpy と onnxruntime だけで動きます）：
 
@@ -69,7 +69,7 @@ python -m deepcw_distill.train --preset st96la --prosign-tokens --alpha 0.5 --kd
 
 ## ダウンロード
 
-[DistillCW 0.4.0 のリリース](https://github.com/jl1nie/deepcw-distill/releases/tag/distillcw-v0.4.0)にあるもの：
+[DistillCW 0.4.1 のリリース](https://github.com/jl1nie/deepcw-distill/releases/tag/distillcw-v0.4.1)にあるもの：
 
 | ファイル | 中身 |
 |---|---|
@@ -77,7 +77,7 @@ python -m deepcw_distill.train --preset st96la --prosign-tokens --alpha 0.5 --kd
 | `DistillCW_<版>_x64-setup.exe` | Windows 用のアプリのインストーラー |
 | `DistillCW_<版>_aarch64.dmg` | macOS（Apple Silicon）用のアプリ（公証していないので、アプリのガイドを参照） |
 | `distillcw-skim-<版>-windows-x64.zip`、`-macos-aarch64.tar.gz` | コンテスト用スキマー（コマンドライン）と、それを試すための代わりの SpyServer |
-| `h0b_stream.onnx` ＋ `.json` | モデルのストリーミング版（アプリが使うもの。このリポジトリの `apps/distillcw/models/model_stream.onnx` と同じ） |
+| `h0b_stream.onnx` ＋ `.json` | モデルのストリーミング版、ONNX Runtime 用（このリポジトリの `apps/distillcw/models/model_stream.onnx` と同じ。アプリは同じチェックポイントの `models/s3/h0/h0.dcwt` を int8 で動かします） |
 | `h0b.onnx` ＋ `.json` | モデルの全区間版。入出力は DeepCW の `model.onnx` と同じです |
 
 0.1.0 のモデル st96la_c は [0.1.0 のリリース](https://github.com/jl1nie/deepcw-distill/releases/tag/distillcw-v0.1.0)にあります（`st96la_c_stream.onnx`、`st96la_c.onnx`）。CoreS3 のファームウェアは別の[リリース](https://github.com/jl1nie/deepcw-distill/releases/tag/cores3-v0.2.0)にあります。
@@ -93,6 +93,7 @@ docs/en, docs/ja  ドキュメント（英語が原本、日本語は翻訳）
 
 ## 現状
 
+- DistillCW 0.4.1（2026-12-21）。モデルは同じで、どのプログラムも Rust だけで int8 で動かすようになりました。ONNX Runtime はなくなり、アプリの実行ファイルは 43.7 MB から 16.6 MB になりました。デモの交信とスポットは以前と同じです。コンテスト用スキマーは 0.4.0 の 5 倍速くなりました（SIMD のレーン、そして int8）。ALL JA の合成バンド 5 分を 9 スレッドで 31〜34 秒で処理します（[results](docs/ja/results.md)）。
 - DistillCW 0.4.0（2026-12-21）。モデルは同じです。強い局（+20 dB 以上）を正しく読むようになりました。打鍵が 4 分の 1 を超える局を受信機の通過帯域と取り違え、その語間を自局の送信と見ていたためです。新しく、SpyServer から 40 m 全体を受けて telnet でロギングソフトにスポットを送るコンテスト用スキマー `distillcw-skim` と、それを試すための ALL JA の合成バンドを流す `distillcw-fake-spyserver` を加えました。そのバンドの 5 分間で、ランナーは全局（89 局中 89 局）をスポットし、誤ったコールは 376 件中 4 件でした（[results](docs/ja/results.md)）。
 - DistillCW 0.3.0（2026-12-19）。モデルは同じです。アプリは、受信機の通過帯域が 40 dB 下がったことで自局の送信を判定し（IC-705 のネットワーク音声は送信中は無音になります）、その間はデコーダーに帯域のノイズを流すので、帯域の音が戻ったところを文字と読みません。デモは無線機と同じく、自局の送信からブレークインのディレイがたつまで受信機をミュートします。そのため交信数は 0.2.0 より低く、そのディレイで変わります（上の表）。CoreS3 のファームウェア 0.2.0 は、合わせた場所から 100 Hz 以内で、交信の両側と、CQ のあとに最初に呼んできた局を、タップなしで受けます。
 - DistillCW 0.2.0、モデルは H0b（2026-12-18）。デモで同じシードの 0.1.0 と比べると、1 時間あたりの交信数はパイルアップで 20.6、シングルモードで 19.8 多くなりました。パイルアップではおよそ半分がピッカー、半分がモデルによるものです（[results.md](docs/ja/results.md)）。DistillCW 0.1.0（モデル st96la_c、2026-12-12）はそのリリースページに残しています。
