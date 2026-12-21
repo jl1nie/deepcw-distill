@@ -526,7 +526,8 @@ minute (busted, wrong state; `ST?`, `AGN?`, wrong picks):
 
 In the contest a station answers our partial call (`0ZK?`) with its whole call and its
 exchange (`KU0ZK 5NN IA`), and answers our exchange with `TU` or `R` (user, 2026-12-21). It
-takes a partial one character off a part of its call as its own (`J6QM?` → AG6QMX). Our
+takes a partial as its own when 2 characters or more of it in a row are in its call (`JN4?`
+→ KN4JS; user, 2026-12-21; first tried: one character off, which gave the table below). Our
 operator waits for that whole over, answers with `KU0ZK 5NN ATT`, keeps the state it heard,
 and logs on `TU`, `R` or `QSL` only: anything else may be its call sent back to correct
 ours. Held-out seeds 100-129, 2 a minute:
@@ -541,6 +542,8 @@ ours. Held-out seeds 100-129, 2 a minute:
 - A first version took any word after our exchange as the station's acknowledgement: +6.5
   for the app, with 13 busted QSOs instead of 7 (its call sent back, correcting a call we
   had cut short, was logged as `TU`).
+- With 2 characters enough (as now): the app 89.4 (8 busted), +1.7 on one character off
+  (95% −3.3 to +6.2); the human 99.1 (−0.4). App − human: −9.7 (−17.9 to −0.7).
 
 ## CoreS3: both sides of a QSO, and the caller after our CQ, without a tap (2026-12-19)
 

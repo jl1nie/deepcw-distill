@@ -869,8 +869,8 @@ impl World {
     fn call_round(&mut self, t_end: f64, frag: Option<&str>) {
         self.update_pool(t_end);
         let mut cand = vec![];
-        // contest: a station takes a partial one character off as its own too (it hears what
-        // we sent and knows its call)
+        // contest: a station takes a partial as its own when 2 characters or more of it agree
+        // with its call
         let contest = self.contest.is_some();
         let fits = |call: &str, f: &str| call.contains(f) || (contest && partial_fits(call, f));
         for i in 0..self.pool.len() {
@@ -2657,13 +2657,11 @@ impl Operator {
     }
 }
 
-/// A partial call one character off a part of `call` (3 characters or more).
+/// A partial call with 2 characters or more in a row in `call` (user, 2026-12-21: a station
+/// answers a partial when two or more characters agree with its call).
 fn partial_fits(call: &str, frag: &str) -> bool {
-    let (c, f): (Vec<char>, Vec<char>) = (call.chars().collect(), frag.chars().collect());
-    if f.len() < 3 || f.len() > c.len() {
-        return false;
-    }
-    c.windows(f.len()).any(|w| w.iter().zip(&f).filter(|(a, b)| a != b).count() <= 1)
+    let f: Vec<char> = frag.chars().collect();
+    f.windows(2).any(|w| call.contains(&w.iter().collect::<String>()))
 }
 
 /// Contest: a state copied at least this sure needs no other check (outside the call area).
@@ -2840,7 +2838,7 @@ mod tests {
 
     #[test]
     fn calls_and_fragments() {
-        assert!(partial_fits("AG6QMX", "J6QM") && partial_fits("KU0ZK", "0ZK") && !partial_fits("KU0ZK", "0Z") && !partial_fits("WD0XZV", "KN4"));
+        assert!(partial_fits("AG6QMX", "J6QM") && partial_fits("KU0ZK", "0Z") && partial_fits("KN4JS", "JN4") && !partial_fits("WD0XZV", "KN4") && !partial_fits("KU0ZK", "Z"));
         assert!(is_call("JA1ABC", "XX9DX"));
         assert!(is_call("7L2GQD/P", "XX9DX"));
         assert!(!is_call("5NN", "XX9DX"));
