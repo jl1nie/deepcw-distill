@@ -6,7 +6,7 @@ DistillCW は、受信機の音声から CW をデコードするアプリです
 
 ## 1. インストール
 
-[リリースページ](https://github.com/jl1nie/deepcw-distill/releases/tag/distillcw-v0.3.0)から入手します。
+[リリースページ](https://github.com/jl1nie/deepcw-distill/releases/tag/distillcw-v0.4.0)から入手します。
 
 | OS | ファイル | 備考 |
 |---|---|---|
@@ -164,3 +164,42 @@ npx vite preview --mode web   # http://localhost:4173/ で開く
 ```
 
 モデルは、同じチェックポイントの `.dcwt`（`models/s3/h0/h0.dcwt`）を `distillcw-tiny`（純 Rust、float32）で動かします。`main` に push すると GitHub Pages に公開されます（`.github/workflows/distillcw-pages.yml`）。
+
+## 11. コンテスト用スキマー（コマンドライン）
+
+`distillcw-skim` は、SpyServer（Airspy HF+、Airspy、HF 対応の RTL-SDR）から CW のバンド全体を一度にデコードします。7.000〜7.060 MHz の全局を、それぞれのチャネルで、アプリと同じモデルで読みます。局を特定するたびにスポットを出し、画面と、telnet でつないだロギングソフトの全部に DX クラスタの形式で送ります（N1MM+、zLog、CTESTWIN などが読めます）。
+
+```
+DX de JL1NIE-#:   7012.3  JA1ABC       CW  25 dB  CQ                 1234Z
+```
+
+リリースページから `distillcw-skim-<版>-windows-x64.zip` か `-macos-aarch64.tar.gz` を取って展開します（macOS では一度 `xattr -d com.apple.quarantine distillcw-skim distillcw-fake-spyserver` を実行してください）。あとはターミナルで
+
+```
+distillcw-skim --spyserver HOST:PORT --call 自局のコール
+```
+
+を実行し、ロギングソフトの telnet クラスタをこの PC の 7300 番に向けます。オプション：
+
+| オプション | 既定値 | |
+|---|---|---|
+| `--spyserver HOST:PORT` | | SpyServer。切れたら自分でつなぎ直します |
+| `--span LO HI` | `7000 7060` | 受ける範囲（kHz）。そこに届くいちばん低いレートを求めます（HF+ なら 114 kS/s） |
+| `--centre KHZ` | 範囲の中央 | 受信機の中心周波数 |
+| `--gain N` | そのまま | 機器のゲイン番号（サーバーがこのクライアントに設定を許す場合） |
+| `--call CALL` | `JL1NIE` | 自局のコール。スポットには `CALL-#` と出ます |
+| `--port N` | `7300` | telnet のポート。`0` で使いません |
+| `--threads N` | 全コア − 1 | |
+| `--iq FILE --iq-fs HZ --iq-centre KHZ` | | サーバーの代わりに録音（複素 float32 のまま）を読みます。`--realtime` で実時間で流します |
+
+コールは、同じチャネルで 2 分以内に同じ形で 2 回受信されたらスポットします（誤りが同じ形で 2 回出ることはまれです）。`CQ` か `TEST` と一緒に送られていれば `CQ` と付け、500 Hz 以内では 10 分間出し直しません。SNR は 2500 Hz の値で、その局がコールを送っていた間に測ります。コールを 1 回しか送らない呼び出し局はスポットされません。10 秒ごとに実時間に対する速さを表示します。1.0 倍を下回ると追いつけません（混んだコンテストのバンドで、Apple M シリーズの約 2.5 コア、175〜185 チャネル）。
+
+**無線機なしで試す**：`distillcw-fake-spyserver` は、40 m の ALL JA コンテストを合成して流す代わりの SpyServer です（CQ を出す 80 局とその呼び出し局。数、強さ、速さは 2026 年の Reverse Beacon Network のデータに合わせています）。
+
+```
+distillcw-fake-spyserver                      # 127.0.0.1:5555 で待ち受け
+distillcw-skim --spyserver 127.0.0.1:5555     # 別のターミナルで
+telnet 127.0.0.1 7300                         # さらに別のターミナルか、ロギングソフトで
+```
+
+`--seed N` で別のバンド、`--runners N` で局数を変えられます。`--truth FILE` はバンドにいる局を書き出します（スポットの答え合わせ用）。

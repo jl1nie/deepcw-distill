@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 //! A stand-in SpyServer serving the synthetic ALL JA band ([`crate::scene`]), to try the skimmer
-//! end to end over a real socket without a radio (`examples/fake_spyserver.rs`).
+//! end to end over a real socket without a radio (`distillcw-fake-spyserver`).
 //!
 //! From mfsk-core's `apps/skimmer/core/src/fake.rs` (GPL-3.0 there), by the same author, who
 //! relicensed it MIT for DistillCW. Kept: the server side of the protocol, as small as a client

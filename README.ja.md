@@ -4,7 +4,7 @@
 
 [DeepCW](https://github.com/e04/deepcw-engine) から蒸留した小さなストリーミング CW（モールス）デコーダーと、それを使った DX パイルアップ向けのデスクトップの CW スキマー **DistillCW** です。
 
-- **モデル**（H0b。DistillCW 0.2.0 と 0.3.0 が使うもの）は、音声を 0.48 秒ずつ受け取りながらデコードします。大きさは DeepCW の約 4 分の 1 です。強い信号はほとんど誤りなく読み、弱い信号とパイルアップでは DeepCW より誤りが少なくなっています。
+- **モデル**（H0b。DistillCW 0.2.0〜0.4.0 が使うもの）は、音声を 0.48 秒ずつ受け取りながらデコードします。大きさは DeepCW の約 4 分の 1 です。強い信号はほとんど誤りなく読み、弱い信号とパイルアップでは DeepCW より誤りが少なくなっています。
 - **アプリ** DistillCW は、受信機の帯域にある CW をすべて同時にデコードする（Skimmer）か、1 局を追ってデコードし（Single）、パイルアップではピッカーがどの局を取るかを勧めます。Windows 版と macOS 版はダウンロードしてすぐに使えます。Linux ではソースからビルドしてください。インストール不要の [Web 版](https://jl1nie.github.io/deepcw-distill/)もあり、ブラウザで動きます。
 - **CoreS3 版のデコーダー**（プレビュー）は、同じ系統の小さいモデル（S1b）を M5Stack CoreS3 で動かし、IC-705 で受信している局を Wi-Fi 経由で解読します。PC は要りません。
 
@@ -39,13 +39,14 @@ DistillCW 0.3.0 が誤ったコールで記録した交信は、Single の 60 �
 | したいこと | 読む文書 |
 |---|---|
 | 受信機の CW をデコードする | [アプリのガイド](docs/ja/app.md)：インストール、無線機との接続、Skimmer と Single、ピッカー、デモ |
+| SpyServer からコンテストのバンド全体を受ける | [コンテスト用スキマー](docs/ja/app.md#11-コンテスト用スキマーコマンドライン)：telnet でロギングソフトにスポット、試すための ALL JA の合成バンドを流す代わりのサーバー |
 | PC なしで M5Stack CoreS3 で CW をデコードする | [CoreS3 のガイド](docs/ja/cores3.md)：ファームウェアの書き込み、Wi-Fi と IC-705 の設定、使い方 |
 | 自分のプログラムで CW をデコードする | [モデルの使い方](docs/ja/model.md)：入出力の約束、スペクトログラム、ストリーミングの状態、一部のモデルに要る初期化、Python と Rust の例 |
 | モデルをさらに学習させる | [学習](docs/ja/training.md)：準備、レシピ（st96la_c、H0b と S1b、試して採らなかったもの）、フラグ、モデルの評価のしかた |
 
 ### すぐに試すには
 
-**アプリ**：[リリース](https://github.com/jl1nie/deepcw-distill/releases/tag/distillcw-v0.3.0)から `DistillCW.exe`（Windows）か `.dmg`（macOS、Apple Silicon）をダウンロードし、サウンドカードを選んで ▶ Start を押します。最初に Demo を選ぶと、仮想のパイルアップをさばく様子を見られます。[Web 版](https://jl1nie.github.io/deepcw-distill/)なら、同じエンジンとモデルがブラウザで動きます。
+**アプリ**：[リリース](https://github.com/jl1nie/deepcw-distill/releases/tag/distillcw-v0.4.0)から `DistillCW.exe`（Windows）か `.dmg`（macOS、Apple Silicon）をダウンロードし、サウンドカードを選んで ▶ Start を押します。最初に Demo を選ぶと、仮想のパイルアップをさばく様子を見られます。[Web 版](https://jl1nie.github.io/deepcw-distill/)なら、同じエンジンとモデルがブラウザで動きます。
 
 **モデル**（Python。numpy と onnxruntime だけで動きます）：
 
@@ -68,13 +69,14 @@ python -m deepcw_distill.train --preset st96la --prosign-tokens --alpha 0.5 --kd
 
 ## ダウンロード
 
-[DistillCW 0.3.0 のリリース](https://github.com/jl1nie/deepcw-distill/releases/tag/distillcw-v0.3.0)にあるもの：
+[DistillCW 0.4.0 のリリース](https://github.com/jl1nie/deepcw-distill/releases/tag/distillcw-v0.4.0)にあるもの：
 
 | ファイル | 中身 |
 |---|---|
 | `DistillCW.exe` | Windows 用のアプリ。インストールせずに動きます |
 | `DistillCW_<版>_x64-setup.exe` | Windows 用のアプリのインストーラー |
 | `DistillCW_<版>_aarch64.dmg` | macOS（Apple Silicon）用のアプリ（公証していないので、アプリのガイドを参照） |
+| `distillcw-skim-<版>-windows-x64.zip`、`-macos-aarch64.tar.gz` | コンテスト用スキマー（コマンドライン）と、それを試すための代わりの SpyServer |
 | `h0b_stream.onnx` ＋ `.json` | モデルのストリーミング版（アプリが使うもの。このリポジトリの `apps/distillcw/models/model_stream.onnx` と同じ） |
 | `h0b.onnx` ＋ `.json` | モデルの全区間版。入出力は DeepCW の `model.onnx` と同じです |
 
@@ -91,6 +93,7 @@ docs/en, docs/ja  ドキュメント（英語が原本、日本語は翻訳）
 
 ## 現状
 
+- DistillCW 0.4.0（2026-12-21）。モデルは同じです。強い局（+20 dB 以上）を正しく読むようになりました。打鍵が 4 分の 1 を超える局を受信機の通過帯域と取り違え、その語間を自局の送信と見ていたためです。新しく、SpyServer から 40 m 全体を受けて telnet でロギングソフトにスポットを送るコンテスト用スキマー `distillcw-skim` と、それを試すための ALL JA の合成バンドを流す `distillcw-fake-spyserver` を加えました。そのバンドの 5 分間で、ランナーは全局（89 局中 89 局）をスポットし、誤ったコールは 376 件中 4 件でした（[results](docs/ja/results.md)）。
 - DistillCW 0.3.0（2026-12-19）。モデルは同じです。アプリは、受信機の通過帯域が 40 dB 下がったことで自局の送信を判定し（IC-705 のネットワーク音声は送信中は無音になります）、その間はデコーダーに帯域のノイズを流すので、帯域の音が戻ったところを文字と読みません。デモは無線機と同じく、自局の送信からブレークインのディレイがたつまで受信機をミュートします。そのため交信数は 0.2.0 より低く、そのディレイで変わります（上の表）。CoreS3 のファームウェア 0.2.0 は、合わせた場所から 100 Hz 以内で、交信の両側と、CQ のあとに最初に呼んできた局を、タップなしで受けます。
 - DistillCW 0.2.0、モデルは H0b（2026-12-18）。デモで同じシードの 0.1.0 と比べると、1 時間あたりの交信数はパイルアップで 20.6、シングルモードで 19.8 多くなりました。パイルアップではおよそ半分がピッカー、半分がモデルによるものです（[results.md](docs/ja/results.md)）。DistillCW 0.1.0（モデル st96la_c、2026-12-12）はそのリリースページに残しています。
 - H0b は、過去 2 チャンクの `st120la` を、複数の送信を含む長いクリップで学習し、さらにキャリアと、flutter を含むフェージングで学習したものです。無音のあとの初期化なしで連続した音声を読めます（模擬交信のコーパスでの文字誤り率は 17.8%。初期化が必要だった以前のアプリの `st120la` は 29.9%）。数秒前に別の送信があったときに送信の頭が落ちることもなくなり、チューニングのキャリアを `0` と読むこともほとんどなくなり、弱いフェージングの信号をよく読みます。st96la_c は `apps/distillcw/models/st96la_c_stream.onnx` としてリポジトリに残しています。

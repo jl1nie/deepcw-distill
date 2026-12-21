@@ -6,7 +6,7 @@ A small, streaming CW (Morse) decoder distilled from
 [DeepCW](https://github.com/e04/deepcw-engine), and **DistillCW**, a desktop CW skimmer
 built on it for DX pileups.
 
-- **The model** (H0b, in DistillCW 0.2.0 and 0.3.0) decodes as the audio arrives, 0.48 s at a time,
+- **The model** (H0b, in DistillCW 0.2.0 to 0.4.0) decodes as the audio arrives, 0.48 s at a time,
   and is about a quarter of DeepCW's size. It reads strong signals almost without error, and
   makes fewer errors than DeepCW on weak signals and in pileups.
 - **The app**, DistillCW, decodes every CW signal in the receiver's passband at once
@@ -58,6 +58,7 @@ were measured, and what was tried on the way: [docs/en/results.md](docs/en/resul
 | You want to | Read |
 |---|---|
 | Decode CW from your receiver | [The app guide](docs/en/app.md): install, connect the radio, Skimmer and Single, the picker, the demo |
+| Skim a whole contest band from a SpyServer | [The contest skimmer](docs/en/app.md#11-the-contest-skimmer-command-line): spots to your logger over telnet; a stand-in server with a synthetic ALL JA band to try it |
 | Decode CW on an M5Stack CoreS3, with no PC | [The CoreS3 guide](docs/en/cores3.md): write the firmware, set up Wi-Fi and the IC-705, use it |
 | Decode CW in your own program | [Using the model](docs/en/model.md): the I/O contract, the spectrogram, the streaming state, the reset some models need, examples in Python and Rust |
 | Train the model further | [Training](docs/en/training.md): setup, the recipes (st96la_c; H0b and S1b, with what was tried and dropped), flags, how a model is judged |
@@ -65,7 +66,7 @@ were measured, and what was tried on the way: [docs/en/results.md](docs/en/resul
 ### Quick start
 
 **App**: download `DistillCW.exe` (Windows) or the `.dmg` (macOS, Apple Silicon) from the
-[release](https://github.com/jl1nie/deepcw-distill/releases/tag/distillcw-v0.3.0), choose
+[release](https://github.com/jl1nie/deepcw-distill/releases/tag/distillcw-v0.4.0), choose
 your sound card and press ▶ Start. Try Demo first to watch it work a simulated pileup.
 Or open [the web version](https://jl1nie.github.io/deepcw-distill/) (the same engine and model, in the browser).
 
@@ -90,13 +91,14 @@ python -m deepcw_distill.train --preset st96la --prosign-tokens --alpha 0.5 --kd
 
 ## Downloads
 
-The [DistillCW 0.3.0 release](https://github.com/jl1nie/deepcw-distill/releases/tag/distillcw-v0.3.0):
+The [DistillCW 0.4.0 release](https://github.com/jl1nie/deepcw-distill/releases/tag/distillcw-v0.4.0):
 
 | File | What it is |
 |---|---|
 | `DistillCW.exe` | The app for Windows, runs without installing |
 | `DistillCW_<version>_x64-setup.exe` | The app for Windows, installer |
 | `DistillCW_<version>_aarch64.dmg` | The app for macOS on Apple Silicon (not notarized: see the app guide) |
+| `distillcw-skim-<version>-windows-x64.zip`, `-macos-aarch64.tar.gz` | The contest skimmer (command line) and the stand-in SpyServer to try it |
 | `h0b_stream.onnx` + `.json` | The model, streaming version (what the app uses; also in this repository as `apps/distillcw/models/model_stream.onnx`) |
 | `h0b.onnx` + `.json` | The model, whole-window version: same inputs and outputs as DeepCW's `model.onnx` |
 
@@ -115,6 +117,12 @@ docs/en, docs/ja  documentation (English is the original; Japanese is a translat
 
 ## Status
 
+- DistillCW 0.4.0 (2026-12-21), same model. Strong stations (+20 dB and up) are copied right:
+  the app had taken a station keying over a quarter of the time for the receiver's passband and
+  its word gaps for our own transmission. New: `distillcw-skim`, a contest skimmer for the whole
+  40 m band from a SpyServer, spots to a logger over telnet, and `distillcw-fake-spyserver`, a
+  synthetic ALL JA band to try it; on five minutes of that band every runner was spotted
+  (89 of 89), 4 of 376 spots busted ([results](docs/en/results.md)).
 - DistillCW 0.3.0 (2026-12-19), same model. The app tells our own transmission from the
   receiver's passband falling 40 dB (the IC-705's network audio is silent while it sends) and
   plays the band's noise to its decoders in the gap, so the band's return is not read as a

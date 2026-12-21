@@ -10,7 +10,7 @@ transmitter or control the radio.
 ## 1. Install
 
 Download from the
-[release page](https://github.com/jl1nie/deepcw-distill/releases/tag/distillcw-v0.3.0).
+[release page](https://github.com/jl1nie/deepcw-distill/releases/tag/distillcw-v0.4.0).
 
 | System | File | Notes |
 |---|---|---|
@@ -243,3 +243,56 @@ npx vite preview --mode web   # serve it at http://localhost:4173/
 It runs the model with `distillcw-tiny` (pure Rust, float32) from the same checkpoint's
 `.dcwt` (`models/s3/h0/h0.dcwt`). Pushes to `main` publish it on GitHub Pages
 (`.github/workflows/distillcw-pages.yml`).
+
+## 11. The contest skimmer (command line)
+
+`distillcw-skim` decodes a whole CW band at once from a SpyServer (Airspy HF+, Airspy, RTL-SDR
+with its HF option): every station of 7.000-7.060 MHz, each on its own channel, with the same
+model as the app. It writes a spot for each station it identifies, to the screen and, in the DX
+cluster's format, to every logger connected over telnet (N1MM+, zLog, CTESTWIN and others read
+that):
+
+```
+DX de JL1NIE-#:   7012.3  JA1ABC       CW  25 dB  CQ                 1234Z
+```
+
+Download `distillcw-skim-<version>-windows-x64.zip` or `-macos-aarch64.tar.gz` from the release
+page and unpack it (on macOS run `xattr -d com.apple.quarantine distillcw-skim
+distillcw-fake-spyserver` once). Then, in a terminal:
+
+```
+distillcw-skim --spyserver HOST:PORT --call YOURCALL
+```
+
+and point the logger's telnet cluster at the PC, port 7300. The options:
+
+| Option | Default | |
+|---|---|---|
+| `--spyserver HOST:PORT` | | the SpyServer; it reconnects by itself |
+| `--span LO HI` | `7000 7060` | the band, kHz; the lowest rate reaching it is asked for (114 kS/s on an HF+) |
+| `--centre KHZ` | the middle of the span | where the receiver is tuned |
+| `--gain N` | as it is | the device's gain index, if the server lets this client set it |
+| `--call CALL` | `JL1NIE` | your call, in the spots as `CALL-#` |
+| `--port N` | `7300` | the telnet port; `0` for none |
+| `--threads N` | all cores but one | |
+| `--iq FILE --iq-fs HZ --iq-centre KHZ` | | a recording (raw complex float32) instead of a server; `--realtime` plays it at its own pace |
+
+A call is spotted once it has been copied the same twice on a channel within 2 minutes (a bust
+seldom comes out the same twice), marked `CQ` when `CQ` or `TEST` was sent with it, and not again
+within 500 Hz for 10 minutes. The SNR is in 2500 Hz, taken while the station sent its call.
+A caller sending his call only once is not spotted. Every 10 s it shows how fast it runs against
+real time; under 1.0x it cannot keep up (a busy contest band needs about 2.5 cores of an Apple
+M-series, 175-185 channels).
+
+**Try it without a radio**: `distillcw-fake-spyserver` is a stand-in SpyServer with a synthetic
+ALL JA contest on 40 m (80 stations calling CQ and their callers, as many, as strong and as fast
+as the Reverse Beacon Network saw in 2026):
+
+```
+distillcw-fake-spyserver                      # serves 127.0.0.1:5555
+distillcw-skim --spyserver 127.0.0.1:5555     # in another terminal
+telnet 127.0.0.1 7300                         # and a third, or your logger
+```
+
+`--seed N` gives another band, `--runners N` more or fewer stations, `--truth FILE` writes the
+stations on the band (to check the spots against).

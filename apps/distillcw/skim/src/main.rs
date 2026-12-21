@@ -2,7 +2,7 @@
 //!
 //!     distillcw-skim --spyserver HOST:PORT [--span 7000 7060] [--centre KHZ] [--gain N]
 //!     distillcw-skim --iq FILE.cf32 [--iq-fs 114000] [--iq-centre 7030] [--realtime]
-//!       [--call JL1NIE] [--port 7300] [--model PATH] [--threads N]
+//!       [--call JL1NIE] [--port 7300] [--threads N] [--model PATH (default: the one built in)]
 //!
 //! Spots go to stdout and, in the DX cluster's format, to every logger connected over telnet
 //! (`--port`, 0 for none). Frequencies are in kHz on the command line.
@@ -27,7 +27,8 @@ struct Args {
     realtime: bool,
     call: String,
     port: u16,
-    model: String,
+    /// a model file; none: the one built in
+    model: Option<String>,
     threads: usize,
 }
 
@@ -48,7 +49,7 @@ fn args() -> Args {
         realtime: false,
         call: "JL1NIE".into(),
         port: 7300,
-        model: default_model(),
+        model: None,
         threads: std::thread::available_parallelism().map_or(4, |n| n.get().saturating_sub(1).max(1)),
     };
     let v: Vec<String> = std::env::args().skip(1).collect();
@@ -70,7 +71,7 @@ fn args() -> Args {
             "--realtime" => a.realtime = true,
             "--call" => a.call = next(&mut i).to_uppercase(),
             "--port" => a.port = next(&mut i).parse().unwrap_or_else(|_| usage()),
-            "--model" => a.model = next(&mut i),
+            "--model" => a.model = Some(next(&mut i)),
             "--threads" => a.threads = next(&mut i).parse().unwrap_or_else(|_| usage()),
             _ => usage(),
         }
@@ -82,20 +83,16 @@ fn args() -> Args {
     a
 }
 
-/// `models/` beside the executable, else the source tree's (the ONNX model, or with the `tiny`
-/// feature the `.dcwt` of the same checkpoint).
-fn default_model() -> String {
-    let name = if cfg!(feature = "tiny") && !cfg!(feature = "ort") { "s3/h0/h0.dcwt" } else { "model_stream.onnx" };
-    let exe = std::env::current_exe().ok();
-    if let Some(p) = exe.as_ref().and_then(|e| e.parent()).map(|p| p.join("models").join(name))
-        && p.exists()
+/// The model built in: the app's (H0b), as ONNX for ONNX Runtime, or the same checkpoint as a
+/// `.dcwt` for the pure-Rust build (`--no-default-features --features tiny`).
+fn builtin_model() -> Result<std::sync::Arc<Model>, Error> {
+    #[cfg(feature = "ort")]
     {
-        return p.display().to_string();
+        Model::from_memory(include_bytes!("../../models/model_stream.onnx"), include_bytes!("../../models/model_stream.onnx.json"))
     }
-    if name.starts_with("s3") {
-        concat!(env!("CARGO_MANIFEST_DIR"), "/../../../models/s3/h0/h0.dcwt").into()
-    } else {
-        format!("{}/../models/{name}", env!("CARGO_MANIFEST_DIR"))
+    #[cfg(not(feature = "ort"))]
+    {
+        Model::from_dcwt(include_bytes!("../../../../models/s3/h0/h0.dcwt"))
     }
 }
 
@@ -146,7 +143,10 @@ impl Status {
 
 fn main() -> Result<(), Error> {
     let a = args();
-    let model = Model::load(&a.model)?;
+    let model = match &a.model {
+        Some(p) => Model::load(p)?,
+        None => builtin_model()?,
+    };
     let cluster = if a.port == 0 {
         None
     } else {

@@ -1,6 +1,6 @@
 //! A synthetic 40 m band in the ALL JA contest, as complex IQ, for the skimmer to be tried and
 //! scored on without a radio: written to a file (`examples/allja_iq.rs`) or served live by the
-//! stand-in SpyServer (`fake`, `examples/fake_spyserver.rs`).
+//! stand-in SpyServer (`fake`, `distillcw-fake-spyserver`).
 //!
 //! The numbers are RBN's for the 2026 contest (JA skimmers spotting JA stations on 40 m CW,
 //! 2026-04-25 12:00 to 04-26 12:00 UTC, 41 725 spots; JARL's 2025 results for scale: 1 869

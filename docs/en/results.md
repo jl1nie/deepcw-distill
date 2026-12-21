@@ -683,7 +683,7 @@ most); speed median 25 wpm with the demo's keying (jitter, weighted dahs, ramps)
 (about 65 QSOs an hour a runner; JARL's top 7 MHz CW entry made 822 in 24 h), sometimes by two
 callers near his frequency; the QSO goes `JH1XYZ` / `JH1XYZ 5NN 10H` / `R 5NN 25M` / `TU`, the
 number matching the call area. `examples/allja_iq` writes it with a truth file (40 times real
-time); `examples/fake_spyserver` serves it live.
+time); `distillcw-fake-spyserver` serves it live.
 
 Five minutes (521 callers), H0b (tiny), this Mac (M5), 9 threads: 175-184 channels open, 1.75
 times real time (about 2.4 cores).

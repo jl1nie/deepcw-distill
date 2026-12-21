@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish = false
+default-run = "distillcw-skim"
 description = "DistillCW's contest skimmer: a whole CW band from a SpyServer (or an IQ recording), spots served over telnet in the DX cluster's format."
 
 [dependencies]

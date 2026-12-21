@@ -6,6 +6,9 @@
 #   DistillCW_<version>_x64-setup.exe   Windows installer (NSIS)
 #   DistillCW.exe                       Windows program alone (the model is built in; no DLLs)
 #   DistillCW_<version>_aarch64.dmg     macOS, Apple Silicon (ad-hoc signed, not notarized)
+#   distillcw-skim-<version>-windows-x64.zip, -macos-aarch64.tar.gz
+#                                       the contest skimmer (command line) and the stand-in
+#                                       SpyServer with a synthetic ALL JA band to try it
 # Run it by hand (Actions > DistillCW release > Run workflow) to get the same files as
 # workflow artifacts, without a release.
 name: DistillCW release
@@ -63,15 +66,26 @@ jobs:
             npx tauri build --bundles nsis
           fi
 
+      # pure Rust (the model as .dcwt, built in): the build every skimmer figure was measured on
+      - name: Build the contest skimmer
+        run: cargo build --release -p distillcw-skim --no-default-features --features tiny --bins
+
       - name: Collect the files
         shell: bash
         run: |
           mkdir -p ../../dist-release
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          mkdir -p skim-pack
+          cp ../../LICENSE skim-pack/ 2>/dev/null || true
           if [ "${{ matrix.name }}" = macos ]; then
             cp target/release/bundle/dmg/*.dmg ../../dist-release/
+            cp target/release/distillcw-skim target/release/distillcw-fake-spyserver skim-pack/
+            tar -czf ../../dist-release/distillcw-skim-$version-macos-aarch64.tar.gz -C skim-pack .
           else
             cp target/release/distillcw.exe ../../dist-release/DistillCW.exe
             cp target/release/bundle/nsis/*-setup.exe ../../dist-release/
+            cp target/release/distillcw-skim.exe target/release/distillcw-fake-spyserver.exe skim-pack/
+            (cd skim-pack && 7z a ../../../dist-release/distillcw-skim-$version-windows-x64.zip .)
           fi
           ls -la ../../dist-release
 
@@ -108,6 +122,16 @@ jobs:
           ```
 
           The first time you pick a sound card, allow microphone access.
+
+          **Contest skimmer (command line, new in 0.4.0)**: `distillcw-skim-*.zip` / `.tar.gz` holds `distillcw-skim`, which takes the whole 40 m CW band from a SpyServer (an Airspy HF+ at 114 kS/s) and serves spots to your logger over telnet (port 7300, the DX cluster's format), and `distillcw-fake-spyserver`, a stand-in SpyServer with a synthetic ALL JA contest to try it without a radio:
+
+          ```
+          distillcw-fake-spyserver                          # one terminal
+          distillcw-skim --spyserver 127.0.0.1:5555         # another; then: telnet 127.0.0.1 7300
+          distillcw-skim --spyserver HOST:PORT --call YOURCALL   # your own SpyServer
+          ```
+
+          On macOS remove the quarantine flag first: `xattr -d com.apple.quarantine distillcw-skim distillcw-fake-spyserver`.
           EOF
           )
           gh release view "$tag" >/dev/null 2>&1 \
