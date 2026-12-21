@@ -789,8 +789,19 @@ On an x86-64 CPU with AVX2 (an N100 has it) the int8 products are AVX2's (`core/
 installed at run time into distillcw-tiny as the CoreS3 installs its own; the release is built
 for plain x86-64): `vpmaddubsw` on |a| and b with a's sign, exact since the int8 values stay
 within ±127. Under Rosetta 2 (which runs AVX2 but does not report it: `DISTILLCW_SIMD=avx2`) the
-spots were the same as with the plain products on the 1.5 minutes and on a peak band; how much
-faster it is on a real x86 CPU is not measured yet (`DISTILLCW_SIMD=off` for the plain ones).
+spots were the same as with the plain products on the 1.5 minutes and on a peak band
+(`DISTILLCW_SIMD=off` for the plain ones). On a real x86 CPU (AMD Ryzen 7 3700X, 8 cores, under
+WSL2; 2026-12-22), the same three five-minute bands (seeds 2-4, 80 runners), 9 threads:
+
+| | plain int8 products | AVX2 |
+|---|---|---|
+| Time, 9 threads | 139-150 s | 63-69 s |
+| CPU time | 548-572 s | 236-253 s |
+| Spots | 377, 345, 361 | the same, line for line |
+
+AVX2 makes the skimmer 2.2-2.3 times as fast there: 4.3-4.8 times real time instead of 2.0-2.2.
+Without it, more than half of the CPU time had been the int8 products (a third on the Mac). This
+CPU is about half as fast as the Mac here (31-34 s); one thread was not timed.
 
 ### The apps on int8, without ONNX Runtime
 
