@@ -6,7 +6,7 @@ DistillCW は、受信機の音声から CW をデコードするアプリです
 
 ## 1. インストール
 
-[リリースページ](https://github.com/jl1nie/deepcw-distill/releases/tag/distillcw-v0.4.1)から入手します。
+[リリースページ](https://github.com/jl1nie/deepcw-distill/releases/tag/distillcw-v0.4.2)から入手します。
 
 | OS | ファイル | 備考 |
 |---|---|---|

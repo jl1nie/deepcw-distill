@@ -92,7 +92,7 @@ python -m deepcw_distill.train --preset st96la --prosign-tokens --alpha 0.5 --kd
 
 ## Downloads
 
-The [DistillCW 0.4.1 release](https://github.com/jl1nie/deepcw-distill/releases/tag/distillcw-v0.4.1):
+The [DistillCW 0.4.2 release](https://github.com/jl1nie/deepcw-distill/releases/tag/distillcw-v0.4.2):
 
 | File | What it is |
 |---|---|
@@ -100,6 +100,7 @@ The [DistillCW 0.4.1 release](https://github.com/jl1nie/deepcw-distill/releases/
 | `DistillCW_<version>_x64-setup.exe` | The app for Windows, installer |
 | `DistillCW_<version>_aarch64.dmg` | The app for macOS on Apple Silicon (not notarized: see the app guide) |
 | `distillcw-skim-<version>-windows-x64.zip`, `-macos-aarch64.tar.gz` | The contest skimmer (command line) and the stand-in SpyServer to try it |
+| `distillcw-capi-<version>-windows-x64.zip`, `-macos-aarch64.tar.gz` | The C API for loggers: the receiver as a library (`distillcw.dll` / `libdistillcw.dylib`, and static), `distillcw.h` and an example ([integration](docs/en/integration.md)) |
 | `h0b_stream.onnx` + `.json` | The model, streaming version, for ONNX Runtime (in this repository as `apps/distillcw/models/model_stream.onnx`; the apps run the same checkpoint's `models/s3/h0/h0.dcwt` in int8) |
 | `h0b.onnx` + `.json` | The model, whole-window version: same inputs and outputs as DeepCW's `model.onnx` |
 
@@ -118,6 +119,14 @@ docs/en, docs/ja  documentation (English is the original; Japanese is a translat
 
 ## Status
 
+- DistillCW 0.4.2 (2026-12-22), same model. New: a C API for loggers and a guide to building
+  the decoder into one ([integration](docs/en/integration.md)); a search-and-pounce demo with
+  the decoder's peek (a runner's last characters 0.2 s after he stops; the demo does not
+  search: each runner starts a CQ as we tune to him). On x86 the contest skimmer is 2.5 times
+  as fast as 0.4.1: five minutes of the synthetic ALL JA band in 26 s on 9 threads of a Ryzen 7
+  3700X (0.4.0: 112 s), 30 s without AVX2 (the Atoms without it had been slower than 0.4.0),
+  with the same spots. It now takes half the CPUs by default and never all of them, so a logger
+  on the same PC keeps running ([results](docs/en/results.md)).
 - DistillCW 0.4.1 (2026-12-21), same model, now run in int8 in pure Rust by every program:
   no ONNX Runtime, the app's program 16.6 MB instead of 43.7 MB, the same demo QSOs and spots
   as before. The contest skimmer is 5 times as fast as 0.4.0's (SIMD lanes, then int8): five
