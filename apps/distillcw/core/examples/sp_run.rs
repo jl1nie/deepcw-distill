@@ -1,0 +1,57 @@
+//! The contest demo in search and pounce (`sp`): QSOs an hour and calls won, by when we call.
+//!
+//!     cargo run --release -p distillcw-core --example sp_run -- [MINUTES] [SEEDS] [human,confirmed,peek]
+use distillcw_core::decoder::Model;
+use distillcw_core::demo::Pitch;
+use distillcw_core::engine::{Config, Engine};
+use distillcw_core::resample::Resampler;
+use distillcw_core::sp::{Sp, When};
+
+fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let a: Vec<String> = std::env::args().collect();
+    let minutes: f64 = a.get(1).map_or(20.0, |v| v.parse().unwrap());
+    let seeds: u64 = a.get(2).map_or(3, |v| v.parse().unwrap());
+    let modes: Vec<When> = a.get(3).map_or("human,confirmed,peek", |v| v.as_str()).split(',').map(|m| m.parse().unwrap()).collect();
+    let model = Model::from_dcwt_int8(include_bytes!("../../../../models/s3/h0/h0.dcwt"))?;
+    let band = Pitch::single().band();
+    println!("{minutes} min x {seeds} seeds each");
+    println!("{:>10} {:>6} {:>6} {:>6} {:>7} {:>6} {:>6} {:>8} {:>10} {:>9}", "when", "QSO/h", "QSOs", "busts", "chances", "calls", "won", "won %", "delay p50", "off-turn");
+    for when in modes {
+        let (mut q, mut b, mut c, mut wn, mut off, mut d, mut t, mut ch) = (0, 0, 0, 0, 0, vec![], 0.0, 0);
+        for seed in 0..seeds {
+            let mut sp = Sp::new(seed, "JL1NIE", 28.0, when);
+            let mut e = Engine::new(model.clone(), Config { lo: band.0, hi: band.1, ..Config::default() });
+            let mut rs = Resampler::new(distillcw_core::FS as f64);
+            while sp.t() < minutes * 60.0 {
+                let (x, _) = sp.audio();
+                e.push(&rs.process(&x))?;
+                sp.listen(&mut e)?;
+            }
+            let s = &sp.stats;
+            q += s.qsos;
+            b += s.busts;
+            c += s.calls;
+            wn += s.wins;
+            off += s.off_turn;
+            ch += s.chances;
+            d.extend(s.delays.iter().copied());
+            t += sp.t();
+        }
+        d.sort_by(f64::total_cmp);
+        let med = if d.is_empty() { f64::NAN } else { d[d.len() / 2] };
+        println!(
+            "{:>10} {:>6.1} {:>6} {:>6} {:>7} {:>6} {:>6} {:>7.0}% {:>9.2}s {:>9}",
+            format!("{when:?}"),
+            q as f64 * 3600.0 / t,
+            q,
+            b,
+            ch,
+            c,
+            wn,
+            100.0 * wn as f64 / c.max(1) as f64,
+            med,
+            off
+        );
+    }
+    Ok(())
+}

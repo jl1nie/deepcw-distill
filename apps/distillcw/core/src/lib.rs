@@ -11,6 +11,7 @@ pub mod monitor;
 pub mod resample;
 #[cfg(feature = "tiny")]
 pub mod simd;
+pub mod sp;
 pub mod steer;
 pub mod stitch;
 pub mod ui;

@@ -128,6 +128,7 @@ pub struct Model<'a> {
 /// The int8 key/value caches of one layer (int8 attention): per head, keys [L][dk] rotated by
 /// their absolute position (dk = dh rounded up to 16), values transposed [dh][L]; one scale
 /// per cached row. Slots form the same ring as the float caches.
+#[derive(Clone)]
 pub struct QCache {
     k: Vec<A16q>,
     ks: Vec<f32>,
@@ -142,7 +143,8 @@ impl QCache {
 }
 
 /// Everything the model carries from one chunk to the next (see `state_shapes` in
-/// streaming.py), plus scratch.
+/// streaming.py), plus scratch. Cloned to look ahead without changing it (`peek` in the app).
+#[derive(Clone)]
 pub struct State {
     fe: [Vec<f32>; 3],
     k: Vec<Vec<f32>>,

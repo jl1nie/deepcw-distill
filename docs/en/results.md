@@ -808,6 +808,68 @@ The differences go both ways and are within what ten seeds give. The test of our
 transmission (`tests/single_tx.rs`) passes in int8; the tests against the Python reference stay
 in float32.
 
+## Search and pounce: calling a runner as his CQ ends (2026-12-21)
+
+The model puts a character out once the next chunk has been heard (0.48 s chunks, one chunk of
+look-ahead): a station's last character comes 0.5-1 s after he stops. In search and pounce,
+where the first to call a runner tends to be the one he answers, that is the whole race.
+
+**The peek** (`StreamingDecoder::peek`): once the station's carrier is off, the input frames
+waiting for a chunk and the look-ahead chunk are filled from the quietest frames of the last 6 s
+and run on a copy of the model's state (the decoder itself unchanged); characters it puts past
+the audio heard are dropped (`heard_end_frame`). It runs once the carrier has been off 2 of
+his own units (`keying`: his unit from the shorter of his on and off runs at the decoder's 15
+ms frames; `keying_at` takes the carrier at the channel's pitch, not a stronger station
+beside him). A fixed gate (0.1 s) does not do: at 12 wpm one unit is 0.1 s.
+`core/examples/peek_latency.rs`, synthetic contest transmissions (`CQ TEST JA1ABC JA1ABC
+TEST`, `TU ... TEST`, `... 5NN 13M`), 20/8/2 dB, 12-40 wpm, 120 transmissions, audio a frame at
+a time:
+
+| | as is | with the peek |
+|---|---|---|
+| last character out after he stops (median) | 0.77 s | 0.17 s (0.12-0.26 by speed) |
+| the copy right when the gate first opens | | 120 of 120 |
+| while he sends, the peek not a prefix of the final copy | | 0 of 9163 frames |
+
+The unit estimate is rough (0.6-2x: the 80 ms STFT window blurs a fast dot), so the gate is
+1.5-4 of his true units, still between the gap inside a character (1) and his last character.
+Without the 1-frame runs dropped from the estimate, 7 peeks gave a partial character.
+
+**The S&P demo** (`core/src/sp.rs`, ARRL DX from Japan, `core/examples/sp_run.rs`): one W/VE
+runner at a time (RBN's runners' levels and speeds; a CQ style each: `CQ TEST W1XX`,
+`TEST W1XX`, `W1XX TEST`, `CQ W1XX TEST`; after a QSO `TU W1XX TEST`, `TU W1XX`, `TU`,
+`W1XX TEST`); 0-5 other JA stations waiting for him, each calling 0.2-0.6 s after his over
+(a human's reaction) with probability 0.8, within 60 Hz of him. He answers once every call
+heard has ended, picking by start and strength at his end: weight exp(-(start - first)/0.25
+s + SNR/6 dB) (assumptions, the user's choice: early and strong both count). We know his call
+from the band map, call when we judge his over has ended, answer `5NN ATT`, and move on after
+a QSO, 3 losses or 45 s, 5-10 s to the next runner. The modes differ only in when we call:
+
+- `human`: his over's true end plus 0.2-0.6 s (as the rivals; it never misses an end);
+- `confirmed`: the decoder's final copy shows his over ended (it ends in his call, TEST or TU,
+  his call read with one character wrong taken as his; 2 units of his silence after TEST
+  following his call, after his call following TEST, or after the word his overs ended with
+  before; else 8 units, past a word gap), within 1 s of his silence (later he is answering);
+- `peek`: the same on the copy completed by the peek.
+
+30 minutes x 6 seeds each:
+
+| | QSO/h | chances | calls | won | delay (median) | calls while he was not listening |
+|---|---|---|---|---|---|---|
+| human | 44.7 | 436 | 499 | 29% | 0.47 s | 0 |
+| confirmed | 23.7 | 534 | 245 | 30% | 0.52 s | 5 |
+| peek | **33.7** | 495 | 361 | 31% | 0.33 s | 8 |
+
+The peek takes 73% of the chances against 46% without it, and 1.4x the QSOs. Without it most
+ends are read too late to call (the delay is that of the calls made). `human` knows every end
+and calls each time: the peek misses 27% of the ends, mostly weak runners (0 dB and under) whose
+call or TEST is misread, and rivals' calls run into his over. Won per call is the same in
+every mode (29-31%); that the early call does not show there is not yet explained (the calls
+too late to win are not made, and the weights may count for little). On the way: before the
+word his overs end with was learnt, and before another's `TU 5NN ATT` was waited out after he
+answered another, the decoder modes called mid-CQ or into others' exchanges (44 calls off turn
+in 30 minutes x 6).
+
 ## CoreS3: both sides of a QSO, and the caller after our CQ, without a tap (2026-12-19)
 
 The operator decides the CoreS3's station (design A: no switch mid-QSO), but the user found

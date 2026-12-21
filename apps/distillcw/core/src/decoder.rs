@@ -97,6 +97,7 @@ enum Backend {
 }
 
 /// One channel's model state.
+#[derive(Clone)]
 pub enum State {
     /// the ONNX's state tensors, in `Meta::state_names` order
     Tensors(Vec<Vec<f32>>),
@@ -545,6 +546,138 @@ impl StreamingDecoder {
         }
         self.replaying = false;
         Ok(())
+    }
+
+    /// What the decoder would put out if the audio from now on held no signal: the characters
+    /// not yet put out, with their output frames. The input frames waiting for a chunk are
+    /// completed, and the look-ahead chunk(s) made, from the quietest frames of the last 6 s
+    /// (the channel's own noise, shaped by its filter), and run on a copy of the model's state;
+    /// the decoder itself is unchanged. Once a station has stopped sending this gives his last
+    /// characters a chunk or two (0.5-1 s) before the audio that follows would.
+    pub fn peek(&self) -> Result<Vec<CharEvent>, Error> {
+        let m = &self.model.meta;
+        if self.stitch.is_some() || self.hist.is_empty() {
+            return Ok(vec![]);
+        }
+        // the quietest third of the recent frames, in time order
+        let mut energy: Vec<(f32, usize)> = self.hist.iter().enumerate().map(|(i, r)| (r.iter().sum::<f32>(), i)).collect();
+        energy.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut quiet: Vec<usize> = energy[..energy.len().div_ceil(3)].iter().map(|x| x.1).collect();
+        quiet.sort_unstable();
+        let mut q = quiet.iter().cycle().map(|&i| self.hist[i]);
+        let n = m.chunk_input_frames;
+        let mut chunks: Vec<Vec<[f32; BINS]>> = vec![];
+        if !self.raw.is_empty() {
+            let mut c = self.raw.clone();
+            c.extend(q.by_ref().take(n - c.len()));
+            chunks.push(c);
+        }
+        for _ in 0..m.lookahead_chunks {
+            chunks.push(q.by_ref().take(n).collect());
+        }
+        let noise = self.noise();
+        let mut state = self.state.clone();
+        let (mut skip, mut prev, mut frame) = (self.skip, self.prev, self.frames_out);
+        let mut out = vec![];
+        for raw in chunks {
+            let flat: Vec<f32> = raw.iter().flat_map(|r| r.map(|v| (v / noise).ln_1p())).collect();
+            let (lp, classes) = self.model.run(&flat, &mut state)?;
+            if skip > 0 {
+                skip -= 1;
+                continue;
+            }
+            for row in lp.chunks(classes) {
+                let mut i = 0;
+                for (k, &v) in row.iter().enumerate() {
+                    if v > row[i] {
+                        i = k;
+                    }
+                }
+                let i = i as i64;
+                if i != prev && i != m.blank_index as i64 {
+                    out.push(CharEvent { ch: m.chars[i as usize].clone(), frame, prob: row[i as usize].exp() });
+                }
+                prev = i;
+                frame += 1;
+            }
+        }
+        Ok(out)
+    }
+
+    /// The station's keying, from the input frames of the last 6 s (15 ms each): how long (s) his
+    /// carrier has been off, and his unit (s, a dot's length) from the shorter of his on and off
+    /// runs. His carrier is the bin pair richest over those frames; a frame is on above the
+    /// midpoint (dB) between their lower fifth and the 98th percentile. None while the frames
+    /// hold no keying 6 dB over the noise or under 8 on-runs.
+    pub fn keying(&self) -> Option<(f64, f64)> {
+        self.keying_at(None)
+    }
+
+    /// `keying`, the carrier taken at `hz` (the bin pair there richest), not the richest pair of
+    /// all: a channel's station is at its output pitch, a stronger one beside him is not his.
+    pub fn keying_at(&self, hz: Option<f64>) -> Option<(f64, f64)> {
+        let frames: Vec<&[f32; BINS]> = self.hist.iter().chain(self.raw.iter()).collect();
+        if frames.len() < 40 {
+            return None;
+        }
+        let mut sum = [0f32; BINS];
+        for r in &frames {
+            for (s, v) in sum.iter_mut().zip(r.iter()) {
+                *s += v * v;
+            }
+        }
+        let range = match hz {
+            Some(hz) => {
+                let c = ((hz * FFT as f64 / crate::FS as f64).round() as usize).clamp(BIN0 + 1, BIN0 + BINS - 2) - BIN0;
+                c - 1..c + 1
+            }
+            None => 0..BINS - 1,
+        };
+        let k = range.max_by(|&a, &b| (sum[a] + sum[a + 1]).total_cmp(&(sum[b] + sum[b + 1]))).unwrap();
+        let env: Vec<f32> = frames.iter().map(|r| 10.0 * (r[k] * r[k] + r[k + 1] * r[k + 1] + 1e-12).log10()).collect();
+        let mut sorted = env.clone();
+        sorted.sort_by(f32::total_cmp);
+        let (floor, peak) = (sorted[sorted.len() / 5], sorted[sorted.len() * 98 / 100]);
+        if peak - floor < 6.0 {
+            return None;
+        }
+        let thr = 0.5 * (floor + peak);
+        // runs of on and off frames, the first and last (cut by the window) left out
+        let mut runs: Vec<(bool, usize)> = vec![];
+        for &e in &env {
+            let on = e >= thr;
+            match runs.last_mut() {
+                Some((o, n)) if *o == on => *n += 1,
+                _ => runs.push((on, 1)),
+            }
+        }
+        let off_frames = match runs.last() {
+            Some(&(false, n)) => n,
+            _ => 0,
+        };
+        let inner = &runs[1..runs.len().saturating_sub(1).max(1)];
+        if inner.iter().filter(|r| r.0).count() < 8 {
+            return None;
+        }
+        // a dot and the gap inside a character are one unit; the shorter third of the runs. A
+        // run of one frame (15 ms; a unit is 30 ms at 40 wpm) is the noise crossing the threshold.
+        let mut len: Vec<usize> = inner.iter().map(|r| r.1).filter(|&n| n > 1).collect();
+        if len.len() < 8 {
+            return None;
+        }
+        len.sort_unstable();
+        let unit = len[..len.len().div_ceil(3)].iter().sum::<usize>() as f64 / len.len().div_ceil(3) as f64;
+        let frame_s = HOP as f64 / crate::FS as f64;
+        Some((off_frames as f64 * frame_s, unit * frame_s))
+    }
+
+    /// The output frame where the audio heard so far ends: the frames put out, the look-ahead
+    /// chunk(s) the model holds, and the input frames waiting for a chunk.
+    pub fn heard_end_frame(&self) -> i64 {
+        let m = &self.model.meta;
+        self.frames_out
+            + (m.lookahead_chunks * m.chunk_encoder_frames) as i64
+            + (self.raw.len() * m.chunk_encoder_frames / m.chunk_input_frames) as i64
     }
 
     /// Push 1.5 s of silence so the last chunk runs.

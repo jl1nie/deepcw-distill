@@ -287,14 +287,14 @@ pub fn envelope(r: &mut Rng, text: &str, k: &Keying) -> (Vec<f32>, Vec<usize>) {
 // ------------------------------------------------------------------ fading
 /// Rayleigh fading as a sum of eight sinusoids at Doppler fd·cos(α) (Jakes-like); unit power.
 #[derive(Clone)]
-struct Fading {
+pub(crate) struct Fading {
     w: [(f64, f64); 8],
     /// Doppler spread, Hz (over 3 Hz: auroral flutter)
     fd: f64,
 }
 
 impl Fading {
-    fn new(r: &mut Rng, fd: f64) -> Self {
+    pub(crate) fn new(r: &mut Rng, fd: f64) -> Self {
         let mut w = [(0.0, 0.0); 8];
         for x in w.iter_mut() {
             *x = (2.0 * PI * fd * (2.0 * PI * r.random()).cos(), 2.0 * PI * r.random());
@@ -828,6 +828,56 @@ impl World {
             x.t1 = cut;
             x.word_ends.retain(|&e| e <= cut);
         }
+    }
+
+    /// A station's transmission put on the air from outside the demo's own callers (the S&P
+    /// demo's runner and the other callers; `who` starts with '#', so our transmission does not
+    /// stop it): returns its end.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn put(&mut self, who: String, text: &str, t0: f64, f: f64, snr: f64, k: &Keying, fade: Option<Fading>, r: &mut Rng) -> f64 {
+        let (env, ends) = envelope(r, text, k);
+        let ps = 10f64.powf(snr / 10.0) * 2500.0 / (FS as f64 / 2.0);
+        let t1 = t0 + env.len() as f64 / FS as f64;
+        self.txs.push_back(Tx {
+            who,
+            text: text.into(),
+            t0,
+            t1,
+            f,
+            snr,
+            wpm: k.wpm,
+            word_ends: ends.iter().map(|&e| t0 + e as f64 / FS as f64).collect(),
+            seen: 0,
+            i0: (t0 * FS as f64) as usize,
+            env,
+            amp: (4.0 * ps).sqrt(),
+            phase: 2.0 * PI * r.random(),
+            fade,
+        });
+        t1
+    }
+
+    /// Our own transmission in S&P: the stations we call do not stop for it (`put`'s).
+    pub(crate) fn send_own(&mut self, text: &str, t0: f64, k: &Keying) -> f64 {
+        let (env, _) = envelope(&mut self.r, text, k);
+        let t1 = t0 + env.len() as f64 / FS as f64;
+        self.txs.push_back(Tx {
+            who: String::new(),
+            text: text.into(),
+            t0,
+            t1,
+            f: self.pitch.center,
+            snr: 0.0,
+            wpm: k.wpm,
+            word_ends: vec![],
+            seen: 0,
+            i0: (t0 * FS as f64) as usize,
+            env,
+            amp: 1.0,
+            phase: 0.0,
+            fade: None,
+        });
+        t1
     }
 
     /// Our own transmission (heard as sidetone only).
@@ -1374,7 +1424,7 @@ const CALL_MIN_S: f64 = 0.4;
 /// The receiver stays muted this long (s) after our transmission (semi break-in delay; the
 /// user's rig, set from 0.5 to 0.3 s on 2026-12-19: at 0.5 s callers lose their first dots).
 /// DISTILLCW_BREAK_IN=S another.
-fn break_in_s() -> f64 {
+pub(crate) fn break_in_s() -> f64 {
     static G: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
     *G.get_or_init(|| std::env::var("DISTILLCW_BREAK_IN").ok().and_then(|v| v.parse().ok()).unwrap_or(0.3))
 }
