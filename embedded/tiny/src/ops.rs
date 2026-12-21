@@ -12,12 +12,61 @@ pub fn linear(w: &[f32], b: &[f32], x: &[f32], rows: usize, din: usize, dout: us
     let xs = as_f32(&mut xa);
     xs[..rows * din].copy_from_slice(&x[..rows * din]);
     let xs = &xs[..rows * din];
+    // no device product installed (a PC, the browser): four frames at a time, eight lanes each
+    let blocked = DOT.load(core::sync::atomic::Ordering::Relaxed) == 0;
+    let done = if blocked { linear4(w, b, xs, rows, din, dout, y) } else { 0 };
     for o in 0..dout {
         let wr = &w[o * din..(o + 1) * din];
-        for t in 0..rows {
+        for t in done..rows {
             y[t * dout + o] = b[o] + dot(wr, &xs[t * din..(t + 1) * din]);
         }
     }
+}
+
+/// Lanes of [`linear4`]: two NEON or one AVX register per sum.
+const L: usize = 8;
+
+/// [`linear`] for the frames in whole groups of four; returns how many it did. Each weight row
+/// is read once per four frames, and each of the four sums is kept in `L` lanes, which the
+/// compiler maps onto SIMD registers (the four scalar sums of [`dot_plain`] stay scalar, as
+/// floats may not be reordered). The order of the additions differs from `dot_plain`'s, so the
+/// results differ in the last bits.
+fn linear4(w: &[f32], b: &[f32], xs: &[f32], rows: usize, din: usize, dout: usize, y: &mut [f32]) -> usize {
+    let main = din / L * L;
+    let mut t = 0;
+    while t + 4 <= rows {
+        let x0 = &xs[t * din..(t + 1) * din];
+        let x1 = &xs[(t + 1) * din..(t + 2) * din];
+        let x2 = &xs[(t + 2) * din..(t + 3) * din];
+        let x3 = &xs[(t + 3) * din..(t + 4) * din];
+        for o in 0..dout {
+            let wr = &w[o * din..(o + 1) * din];
+            let mut a = [[0.0f32; L]; 4];
+            for ((((wc, c0), c1), c2), c3) in wr[..main]
+                .chunks_exact(L)
+                .zip(x0[..main].chunks_exact(L))
+                .zip(x1[..main].chunks_exact(L))
+                .zip(x2[..main].chunks_exact(L))
+                .zip(x3[..main].chunks_exact(L))
+            {
+                for k in 0..L {
+                    a[0][k] += wc[k] * c0[k];
+                    a[1][k] += wc[k] * c1[k];
+                    a[2][k] += wc[k] * c2[k];
+                    a[3][k] += wc[k] * c3[k];
+                }
+            }
+            for (j, (acc, x)) in a.iter().zip([x0, x1, x2, x3]).enumerate() {
+                let mut s = ((acc[0] + acc[4]) + (acc[1] + acc[5])) + ((acc[2] + acc[6]) + (acc[3] + acc[7]));
+                for i in main..din {
+                    s += wr[i] * x[i];
+                }
+                y[(t + j) * dout + o] = b[o] + s;
+            }
+        }
+        t += 4;
+    }
+    t
 }
 
 /// Four floats on a 16-byte boundary.
@@ -378,7 +427,25 @@ pub fn dot(a: &[f32], b: &[f32]) -> f32 {
         let f: fn(&[f32], &[f32]) -> f32 = unsafe { core::mem::transmute(f) };
         return f(a, b);
     }
-    dot_plain(a, b)
+    dot_lanes(a, b)
+}
+
+/// The product in `L` lanes (SIMD registers), for a PC or the browser; the device's own is
+/// installed with [`set_dot`].
+#[inline]
+pub fn dot_lanes(a: &[f32], b: &[f32]) -> f32 {
+    let n = a.len().min(b.len()) / L * L;
+    let mut acc = [0.0f32; L];
+    for (ac, bc) in a[..n].chunks_exact(L).zip(b[..n].chunks_exact(L)) {
+        for k in 0..L {
+            acc[k] += ac[k] * bc[k];
+        }
+    }
+    let mut s = ((acc[0] + acc[4]) + (acc[1] + acc[5])) + ((acc[2] + acc[6]) + (acc[3] + acc[7]));
+    for i in n..a.len() {
+        s += a[i] * b[i];
+    }
+    s
 }
 
 #[inline]

@@ -367,10 +367,12 @@ impl StreamingDecoder {
             return 1e-5; // nothing but digital silence yet
         }
         let mut flat: Vec<f32> = self.hist.iter().flat_map(|r| r.iter().copied()).collect();
-        flat.sort_by(|a, b| a.partial_cmp(b).unwrap());
         let i = (0.9 * (flat.len() - 1) as f64).floor() as usize;
-        let q = flat[i] / RAYLEIGH;
-        q.max(flat[flat.len() - 1] * 1e-3).max(1e-5)
+        // the value a full sort would put at i, and the largest (a sort took a tenth of the skimmer)
+        let (_, &mut qi, above) = flat.select_nth_unstable_by(i, |a, b| a.partial_cmp(b).unwrap());
+        let top = above.iter().copied().fold(qi, f32::max);
+        let q = qi / RAYLEIGH;
+        q.max(top * 1e-3).max(1e-5)
     }
 
     /// Feed audio (3200 Hz); returns newly decoded text.
