@@ -190,6 +190,7 @@ impl Model {
         let b = Blob::parse(bytes).map_err(|e| format!("dcwt: {e:?}"))?;
         let mut m = distillcw_tiny::model::Model::new(&b).map_err(|e| format!("dcwt: {e:?}"))?;
         if int8 {
+            crate::simd::install();
             m.quantize(distillcw_tiny::model::Quant::All);
             m.quantize_attention();
         }

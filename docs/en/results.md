@@ -785,6 +785,13 @@ peak band ran at 4.5 times real time on this Mac (4.7 times in its busiest last 
 same spots as on 9. An Intel N100 core is perhaps a third to two fifths of an M5 core, which
 would leave the default 3 threads there 1.5-1.9 times real time at the peak: not measured.
 
+On an x86-64 CPU with AVX2 (an N100 has it) the int8 products are AVX2's (`core/src/simd.rs`,
+installed at run time into distillcw-tiny as the CoreS3 installs its own; the release is built
+for plain x86-64): `vpmaddubsw` on |a| and b with a's sign, exact since the int8 values stay
+within ±127. Under Rosetta 2 (which runs AVX2 but does not report it: `DISTILLCW_SIMD=avx2`) the
+spots were the same as with the plain products on the 1.5 minutes and on a peak band; how much
+faster it is on a real x86 CPU is not measured yet (`DISTILLCW_SIMD=off` for the plain ones).
+
 ### The apps on int8, without ONNX Runtime
 
 The app, the command line and the web version then left ONNX Runtime too: all run H0b's `.dcwt`

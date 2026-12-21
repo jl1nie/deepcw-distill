@@ -120,7 +120,8 @@ docs/en, docs/ja  documentation (English is the original; Japanese is a translat
 - DistillCW 0.4.1 (2026-12-21), same model, now run in int8 in pure Rust by every program:
   no ONNX Runtime, the app's program 16.6 MB instead of 43.7 MB, the same demo QSOs and spots
   as before. The contest skimmer is 5 times as fast as 0.4.0's (SIMD lanes, then int8): five
-  minutes of the synthetic ALL JA band in 31-34 s on 9 threads ([results](docs/en/results.md)).
+  minutes of the synthetic ALL JA band in 31-34 s on 9 threads, the int8 products in AVX2 on x86
+  CPUs that have it ([results](docs/en/results.md)).
 - DistillCW 0.4.0 (2026-12-21), same model. Strong stations (+20 dB and up) are copied right:
   the app had taken a station keying over a quarter of the time for the receiver's passband and
   its word gaps for our own transmission. New: `distillcw-skim`, a contest skimmer for the whole

@@ -149,6 +149,7 @@ fn main() -> Result<(), Error> {
         Some(p) => dcwt(&std::fs::read(p).map_err(|e| format!("{p}: {e}"))?, a.float)?,
         None => builtin_model(a.float)?,
     };
+    eprintln!("model: {}", if a.float { "float32".to_string() } else { format!("int8, {} products", distillcw_core::simd::name()) });
     let cluster = if a.port == 0 {
         None
     } else {
