@@ -230,7 +230,10 @@ npx tauri build --no-bundle                                 # Linux: just the pr
 ```
 
 You need Rust and Node.js; on Linux also the WebKitGTK and ALSA development packages that
-Tauri asks for. The model in `apps/distillcw/models/` is built into the binary.
+Tauri asks for. The model (H0b, `models/s3/h0/h0.dcwt`) is built into every binary and run in
+int8 by distillcw-tiny, in pure Rust: there is no ONNX Runtime to link. `cargo run -p
+distillcw-cli --features ort -- --model x_stream.onnx` runs an ONNX model (DeepCW's own, other
+students).
 
 The web version (needs `wasm-pack` and the `wasm32-unknown-unknown` Rust target):
 

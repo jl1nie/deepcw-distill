@@ -15,8 +15,9 @@ const FS: f64 = distillcw_core::FS as f64;
 fn model() -> std::sync::Arc<Model> {
     let p = std::env::var_os("DISTILLCW_MODEL")
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../models/model_stream.onnx"));
-    Model::load(p).unwrap()
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../models/s3/h0/h0.dcwt"));
+    // as the app runs it
+    Model::load_as(p, false).unwrap()
 }
 
 /// `text` keyed at `wpm` from `t0` s: (start sample, envelope).

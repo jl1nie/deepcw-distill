@@ -63,17 +63,19 @@ struct AppState {
     model: Mutex<Option<Arc<Model>>>,
 }
 
-// The model is built into the program, so the exe runs on its own;
-// DISTILLCW_MODEL=path/to/x_stream.onnx (with its .json) tries another one.
-const MODEL_ONNX: &[u8] = include_bytes!("../../../models/model_stream.onnx");
-const MODEL_META: &[u8] = include_bytes!("../../../models/model_stream.onnx.json");
+// The model is built into the program, so the exe runs on its own: H0b as a .dcwt, run by
+// distillcw-tiny in int8 (DISTILLCW_FLOAT=1: float32); DISTILLCW_MODEL=path/to/x.dcwt tries
+// another one.
+const MODEL: &[u8] = include_bytes!("../../../../../models/s3/h0/h0.dcwt");
 
 fn model(_app: &AppHandle, state: &AppState) -> Result<Arc<Model>, String> {
     let mut m = state.model.lock().unwrap();
     if m.is_none() {
+        let float = std::env::var("DISTILLCW_FLOAT").is_ok_and(|v| v == "1");
         let loaded = match std::env::var_os("DISTILLCW_MODEL") {
-            Some(p) => Model::load(PathBuf::from(p)),
-            None => Model::from_memory(MODEL_ONNX, MODEL_META),
+            Some(p) => Model::load_as(PathBuf::from(p), float),
+            None if float => Model::from_dcwt(MODEL),
+            None => Model::from_dcwt_int8(MODEL),
         };
         *m = Some(loaded.map_err(|e| e.to_string())?);
     }

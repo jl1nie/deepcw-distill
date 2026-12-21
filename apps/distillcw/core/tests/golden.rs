@@ -12,12 +12,13 @@ fn f32s(name: &str) -> Vec<f32> {
 fn golden() -> serde_json::Value {
     serde_json::from_reader(std::fs::File::open(data("golden.json")).unwrap()).unwrap()
 }
-/// The app's model; DISTILLCW_MODEL=path (a *_stream.onnx, or a .dcwt of the same checkpoint
-/// with `--features tiny`) runs the tests on another file.
+/// The app's model, in float32 (the Python reference's numbers): H0b's .dcwt, or with the `ort`
+/// feature its *_stream.onnx; DISTILLCW_MODEL=path runs the tests on another file.
 pub fn model_path() -> PathBuf {
+    let own = if cfg!(feature = "ort") { "../models/model_stream.onnx" } else { "../../../models/s3/h0/h0.dcwt" };
     std::env::var_os("DISTILLCW_MODEL")
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../models/model_stream.onnx"))
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(own))
 }
 fn max_diff(a: &[f32], b: &[f32]) -> f32 {
     assert_eq!(a.len(), b.len(), "length");

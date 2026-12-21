@@ -765,6 +765,22 @@ Twice as fast for the same copy: the five minutes take 31-34 s on 9 threads (9 t
 the 1.5 minutes 12 s on 4 threads (7.5 times). In int8 a third of the time is the int8 products
 (plain Rust, not yet SIMD), 14% the channel filters.
 
+### The apps on int8, without ONNX Runtime
+
+The app, the command line and the web version then left ONNX Runtime too: all run H0b's `.dcwt`
+in int8 (`DISTILLCW_FLOAT=1` in the app, `--float` in the CLI: float32). The core's `ort`
+feature stays, off by default, for ONNX models. The app's program went from 43.7 MB to 16.6 MB
+(onnxruntime is no longer linked in). The demo, 10 minutes, seeds 0-9, paired by seed:
+
+| | float32 (the same QSOs as ONNX Runtime) | int8 |
+|---|---|---|
+| Pileup, 10 callers | 180.0 QSO/h (300), 0 busted, 38 corrections | 178.2 QSO/h (297), 0 busted, 43 corrections |
+| Single, 3 callers | 115.2 QSO/h (192), 0 busted, 44 corrections | 117.6 QSO/h (196), 0 busted, 40 corrections |
+
+The differences go both ways and are within what ten seeds give. The test of our own
+transmission (`tests/single_tx.rs`) passes in int8; the tests against the Python reference stay
+in float32.
+
 ## CoreS3: both sides of a QSO, and the caller after our CQ, without a tap (2026-12-19)
 
 The operator decides the CoreS3's station (design A: no switch mid-QSO), but the user found

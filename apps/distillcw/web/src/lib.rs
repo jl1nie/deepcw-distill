@@ -37,7 +37,7 @@ fn model() -> Result<Arc<Model>, JsError> {
     std::panic::set_hook(Box::new(|p| console_error(&p.to_string())));
     // as the app: a word ends once its channel's carrier is off
     distillcw_core::demo::set_quiet_end(true);
-    let m = Model::from_dcwt(MODEL).map_err(|e| JsError::new(&e.to_string()))?;
+    let m = Model::from_dcwt_int8(MODEL).map_err(|e| JsError::new(&e.to_string()))?;
     Ok(M.get_or_init(|| m).clone())
 }
 

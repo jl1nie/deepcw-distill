@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish = false
-description = "DistillCW engine: channel detection and AFC, per-channel streaming CTC decoding (ONNX Runtime), resampling, waterfall. Shared by the CLI and the Tauri GUI."
+description = "DistillCW engine: channel detection and AFC, per-channel streaming CTC decoding (distillcw-tiny in pure Rust; ONNX Runtime optional), resampling, waterfall. Shared by the CLI, the Tauri GUI, the web version and the contest skimmer."
 
 [dependencies]
 ort = { version = "=2.0.0-rc.15", optional = true }
@@ -15,11 +15,12 @@ num-complex = "0.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 hound = "3.5"
-# pure-Rust model backend (WASM, or no ONNX Runtime): the .dcwt blob run by distillcw-tiny
+# the model backend: the .dcwt blob run by distillcw-tiny in pure Rust (int8 in the apps)
 distillcw-tiny = { path = "../../../embedded/tiny", optional = true }
 
 [features]
-default = ["ort"]
+default = ["tiny"]
+# ONNX Runtime, for *.onnx models (DeepCW's own, other students); not in any app since 2026-12-21
 ort = ["dep:ort", "dep:ndarray"]
 tiny = ["dep:distillcw-tiny"]
 

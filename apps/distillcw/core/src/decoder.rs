@@ -119,10 +119,15 @@ pub type Error = Box<dyn std::error::Error + Send + Sync>;
 impl Model {
     /// `path` is the `*_stream.onnx` (its metadata is `path` + ".json") or a `.dcwt` blob.
     pub fn load(path: impl AsRef<Path>) -> Result<Arc<Self>, Error> {
+        Self::load_as(path, true)
+    }
+
+    /// As [`Model::load`], a `.dcwt` in int8 ([`Model::from_dcwt_int8`]) unless `float`.
+    pub fn load_as(path: impl AsRef<Path>, float: bool) -> Result<Arc<Self>, Error> {
         let path = path.as_ref();
         let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
         if path.extension().is_some_and(|x| x == "dcwt") {
-            return Self::from_dcwt(&bytes);
+            return if float { Self::from_dcwt(&bytes) } else { Self::from_dcwt_int8(&bytes) };
         }
         let meta = std::fs::read(format!("{}.json", path.display()))?;
         Self::from_memory(&bytes, &meta)

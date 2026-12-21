@@ -1,6 +1,9 @@
 //! distillcw-cli: decode a WAV file with the DeepCW skimmer engine.
 //!
-//!     distillcw-cli file.wav [--model models/model_stream.onnx] [--single HZ] [--no-reset]
+//!     distillcw-cli file.wav [--model x.dcwt] [--float] [--single HZ] [--no-reset]
+//!
+//! The model is H0b's .dcwt (`models/s3/h0/h0.dcwt`), run in int8 as the app does; `--float`
+//! runs it in float32. A `*_stream.onnx` needs the `ort` feature.
 //!
 //! Prints each channel (frequency and one line per transmission, with the time in the file),
 //! for channels closed during the file and those still open at the end.
@@ -39,6 +42,7 @@ fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let mut calls_path: Option<String> = None;
     let mut rounds = distillcw_core::demo::Rounds::Tx;
     let mut seed = 0u64;
+    let mut float = false;
     let mut score = false;
     let mut crowd = distillcw_core::demo::Crowd::off();
     let mut shortcut: Option<f32> = None;
@@ -61,6 +65,7 @@ fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     while let Some(a) = args.next() {
         match a.as_str() {
             "--model" => model = args.next(),
+            "--float" => float = true,
             "--single" => single = Some(args.next().ok_or("--single needs a frequency")?.parse::<f64>()?),
             "--no-reset" => reset = None,
             // as the app's Single button on live audio: lock onto whoever sends, follow over by over
@@ -114,7 +119,7 @@ fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             "--threads" => threads = args.next().ok_or("--threads needs a number")?.parse()?,
             "--demo" => demo = Some(args.next().ok_or("--demo needs minutes")?.parse::<f64>()?),
             "-h" | "--help" => {
-                println!("usage: distillcw-cli FILE.wav [--model M_stream.onnx] [--single HZ | --single-auto] [--no-reset]\n       distillcw-cli --demo MINUTES [--my CALL] [--contest] [--rate PER_MIN] [--few] [--oracle] [--wpm N] [--calls ALLCALL7.TXT] [--rounds tx|gap[:S]] [--seed N]\n       [--score] [--pitch real|legacy] [--span HZ] [--on-frac F] [--callers N]\n       [--crowd HZ] [--crowd-conf C] [--crowd-once] [--prefer-clear] [--reliable-first] [--no-twice] [--conf-first] [--no-late] [--shortcut CONF]\n       [--thresh DB] [--max-ch N] [--bw HZ] [--close-after S] [--band LO HI] [--filter PITCH WIDTH]   (--score: the copy against the truth)\n       (a simulated pileup worked from the skimmer's copy; --few: a few callers, worked in single mode;\n        --rounds: where the picker starts a round of calls: our transmission's end (tx, default) or\n        the first character after S seconds with none on the band (gap, 1.6 s), as a receive-only decoder)");
+                println!("usage: distillcw-cli FILE.wav [--model M.dcwt] [--float] [--single HZ | --single-auto] [--no-reset]\n       distillcw-cli --demo MINUTES [--my CALL] [--contest] [--rate PER_MIN] [--few] [--oracle] [--wpm N] [--calls ALLCALL7.TXT] [--rounds tx|gap[:S]] [--seed N]\n       [--score] [--pitch real|legacy] [--span HZ] [--on-frac F] [--callers N]\n       [--crowd HZ] [--crowd-conf C] [--crowd-once] [--prefer-clear] [--reliable-first] [--no-twice] [--conf-first] [--no-late] [--shortcut CONF]\n       [--thresh DB] [--max-ch N] [--bw HZ] [--close-after S] [--band LO HI] [--filter PITCH WIDTH]   (--score: the copy against the truth)\n       (a simulated pileup worked from the skimmer's copy; --few: a few callers, worked in single mode;\n        --rounds: where the picker starts a round of calls: our transmission's end (tx, default) or\n        the first character after S seconds with none on the band (gap, 1.6 s), as a receive-only decoder)");
                 return Ok(());
             }
             _ => wav = Some(a),
@@ -126,10 +131,10 @@ fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     }
     let model = model.unwrap_or_else(|| {
         let exe = std::env::current_exe().unwrap_or_default();
-        let near = exe.parent().map(|p| p.join("models/model_stream.onnx"));
+        let near = exe.parent().map(|p| p.join("models/h0.dcwt"));
         match near {
             Some(p) if p.exists() => p.display().to_string(),
-            _ => concat!(env!("CARGO_MANIFEST_DIR"), "/../models/model_stream.onnx").to_string(),
+            _ => concat!(env!("CARGO_MANIFEST_DIR"), "/../../../models/s3/h0/h0.dcwt").to_string(),
         }
     });
     if let Some(minutes) = demo {
@@ -140,15 +145,15 @@ fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             None => vec![],
         };
         eprintln!("callsigns: {}", path.as_ref().map(|p| format!("{} from {}", calls.len(), p.display())).unwrap_or("made up".into()));
-        return run_demo(&model, &my, contest, rate, minutes, reset, oracle, wpm, calls, snp || contest, rounds, seed, score, tune, (legacy_pitch, span, on_frac, callers), crowd, shortcut, theta);
+        return run_demo((&model, float), &my, contest, rate, minutes, reset, oracle, wpm, calls, snp || contest, rounds, seed, score, tune, (legacy_pitch, span, on_frac, callers), crowd, shortcut, theta);
     }
     if let Some(path) = iq {
-        return run_iq(&model, &path, iq_fs, iq_centre, iq_span, threads, Config { reset_after: reset, ..tune });
+        return run_iq((&model, float), &path, iq_fs, iq_centre, iq_span, threads, Config { reset_after: reset, ..tune });
     }
     let wav = wav.ok_or("no input file (distillcw-cli --help)")?;
     let mut src = WavReader::open(&wav)?;
     let mut rs = Resampler::new(src.sample_rate as f64);
-    let mut e = Engine::new(Model::load(&model)?, Config { reset_after: reset, ..tune });
+    let mut e = Engine::new(Model::load_as(&model, float)?, Config { reset_after: reset, ..tune });
     if let Some(f) = single {
         e.set_single(f)?;
     } else if single_auto {
@@ -181,11 +186,11 @@ fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 }
 
 /// Every signal of a recorded IQ stream (raw interleaved little-endian f32), by `distillcw_core::wide`.
-fn run_iq(model: &str, path: &str, fs: u32, centre: f64, span: (f64, f64), threads: usize, cfg: Config) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+fn run_iq((model, float): (&str, bool), path: &str, fs: u32, centre: f64, span: (f64, f64), threads: usize, cfg: Config) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     use distillcw_core::wide::Wide;
     use num_complex::Complex32;
     use std::io::Read;
-    let mut w = Wide::new(Model::load(model)?, cfg, fs, centre, span.0, span.1)?;
+    let mut w = Wide::new(Model::load_as(model, float)?, cfg, fs, centre, span.0, span.1)?;
     eprintln!(
         "{} sub-bands {:.1} Hz apart (M {}, K {}, {:.0} Hz each), {:.3}-{:.3} MHz, {threads} threads",
         w.subs.len(), w.plan.spacing, w.plan.m, w.plan.k, w.plan.sub_rate,
@@ -244,7 +249,7 @@ fn run_iq(model: &str, path: &str, fs: u32, centre: f64, span: (f64, f64), threa
     Ok(())
 }
 
-fn run_demo(model: &str, my: &str, contest: bool, rate: Option<f64>, minutes: f64, reset: Option<f64>, oracle: bool, wpm: f64, calls: Vec<String>, few: bool, rounds: distillcw_core::demo::Rounds, seed: u64, score: bool, tune: Config, pitch: (bool, Option<f64>, Option<f64>, Option<usize>), crowd: distillcw_core::demo::Crowd, shortcut: Option<f32>, theta: Option<f32>) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+fn run_demo((model, float): (&str, bool), my: &str, contest: bool, rate: Option<f64>, minutes: f64, reset: Option<f64>, oracle: bool, wpm: f64, calls: Vec<String>, few: bool, rounds: distillcw_core::demo::Rounds, seed: u64, score: bool, tune: Config, pitch: (bool, Option<f64>, Option<f64>, Option<usize>), crowd: distillcw_core::demo::Crowd, shortcut: Option<f32>, theta: Option<f32>) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     use distillcw_core::demo::Demo;
     use distillcw_core::demo::Pitch;
     let mut p = if pitch.0 { Pitch::legacy() } else if few { Pitch::single() } else { Pitch::pileup() };
@@ -252,7 +257,7 @@ fn run_demo(model: &str, my: &str, contest: bool, rate: Option<f64>, minutes: f6
     p.on_frac = pitch.2.unwrap_or(p.on_frac);
     let (lo, hi) = p.band();
     eprintln!("callers' pitch: {p:?}, band {lo:.0}-{hi:.0} Hz");
-    let mut e = Engine::new(Model::load(model)?, Config { reset_after: reset, lo, hi, ..tune });
+    let mut e = Engine::new(Model::load_as(model, float)?, Config { reset_after: reset, lo, hi, ..tune });
     // few: a quiet frequency worked with the single decoder
     let max = pitch.3.unwrap_or(if few { 3 } else { 10 });
     let mut d = if contest {

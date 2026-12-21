@@ -153,7 +153,7 @@ cd gui && npm install && npx tauri build                    # アプリ（Window
 npx tauri build --no-bundle                                 # Linux：プログラムだけ（target/release/distillcw）
 ```
 
-Rust と Node.js が必要です。Linux では、Tauri が求める WebKitGTK と ALSA の開発パッケージも入れてください。`apps/distillcw/models/` のモデルは実行ファイルに組み込まれます。
+Rust と Node.js が必要です。Linux では、Tauri が求める WebKitGTK と ALSA の開発パッケージも入れてください。モデル（H0b、`models/s3/h0/h0.dcwt`）はどの実行ファイルにも組み込まれ、distillcw-tiny が Rust だけで int8 で動かします。ONNX Runtime をリンクする必要はありません。ONNX のモデル（DeepCW のものや、ほかの生徒モデル）は `cargo run -p distillcw-cli --features ort -- --model x_stream.onnx` で動かせます。
 
 Web 版（`wasm-pack` と Rust の `wasm32-unknown-unknown` ターゲットが必要です）：
 

@@ -13,5 +13,7 @@ hound = "3.5"
 distillcw-core = { path = "../core" }
 
 [features]
-# pure-Rust model backend: --model x.dcwt
+# ONNX Runtime: --model x_stream.onnx (DeepCW's model.onnx, other students)
+ort = ["distillcw-core/ort"]
+# kept so earlier command lines still build; the core has it by default
 tiny = ["distillcw-core/tiny"]
