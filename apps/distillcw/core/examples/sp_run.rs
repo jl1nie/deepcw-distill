@@ -1,6 +1,8 @@
 //! The contest demo in search and pounce (`sp`): QSOs an hour and calls won, by when we call.
 //!
-//!     cargo run --release -p distillcw-core --example sp_run -- [MINUTES] [SEEDS] [oracle,human,confirmed,peek]
+//!     cargo run --release -p distillcw-core --example sp_run -- [MINUTES] [SEEDS] [oracle,human,confirmed,peek] [alone]
+//!
+//! `alone`: no operator zero-beats the runner; the decoder finds him by his call (`Sp::alone`).
 use distillcw_core::decoder::Model;
 use distillcw_core::demo::Pitch;
 use distillcw_core::engine::{Config, Engine};
@@ -22,6 +24,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let (mut runners, mut nf, mut wl, mut fs) = (0, 0, 0, vec![]);
         for seed in 0..seeds {
             let mut sp = Sp::new(seed, "JL1NIE", 28.0, when);
+            sp.alone = a.get(4).is_some_and(|v| v == "alone");
             let mut e = Engine::new(model.clone(), Config { lo: band.0, hi: band.1, ..Config::default() });
             let mut rs = Resampler::new(distillcw_core::FS as f64);
             while sp.t() < minutes * 60.0 {

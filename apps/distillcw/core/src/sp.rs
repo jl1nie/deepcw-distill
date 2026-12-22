@@ -34,12 +34,13 @@
 //!
 //! Arriving from a spot: when our 5-10 s of tuning end, the next runner has been on the air for
 //! 5-40 s already (his CQs and QSOs with the others run from then, `Runner::step`), so we land
-//! anywhere in his cycle and hear nothing he sent before. The spot gives his frequency to 0.1
-//! kHz: he is up to 50 Hz off our pitch. The decoder modes find him as an ear does (`Ours::Find`):
-//! every station within 70 Hz of our pitch decoded at once (the skimmer), he is the one whose
-//! copy holds the spotted call or a W's exchange (`is_him`); that channel is kept, copy and all.
-//! The human and the oracle hear him anywhere in the passband. His call is known (the spot). Not
-//! simulated:
+//! anywhere in his cycle and hear nothing he sent before. The operator zero-beats him by ear:
+//! he is within 10 Hz of our pitch, where the channel sits. `Sp::alone`: no operator; the spot
+//! gives his frequency to 0.1 kHz (up to 50 Hz off) and the decoder modes find him as an ear
+//! does (`Ours::Find`): every station within 70 Hz of our pitch decoded at once (the skimmer),
+//! he is the one whose copy holds the spotted call or a W's exchange (`is_him`); that channel
+//! is kept, copy and all. The human and the oracle hear him anywhere in the passband. His call
+//! is known (the spot). Not simulated:
 //! the spot's delay, runners that have moved, choosing which spot to go to.
 
 use std::str::FromStr;
@@ -160,7 +161,8 @@ const CQ: &[&str] = &["CQ TEST {c}", "TEST {c}", "{c} TEST", "CQ {c} TEST"];
 const TU: &[&str] = &["TU {c} TEST", "TU {c}", "TU", "{c} TEST"];
 
 impl Runner {
-    fn new(r: &mut Rng, pitch: &Pitch, t: f64) -> Self {
+    /// `off`: how far from our pitch he may be (Hz).
+    fn new(r: &mut Rng, pitch: &Pitch, t: f64, off: f64) -> Self {
         let c = Contest { snr_shift: 0.0, ..Contest::default() };
         let call = contest::wve_call(r);
         let qth = contest::state_of(r, &call);
@@ -175,8 +177,7 @@ impl Runner {
             let fd = r.uniform(0.05f64.ln(), 1.0f64.ln()).exp();
             Some(Fading::new(r, fd))
         };
-        // the spot gives his frequency to 0.1 kHz: tuned there, he is up to 50 Hz off our pitch
-        let f = pitch.center + r.uniform(-SPOT_HZ, SPOT_HZ);
+        let f = pitch.center + r.uniform(-off, off);
         let n = r.below(6);
         let rivals = (0..n).map(|_| Rival::new(r, f)).collect();
         let cq = CQ[r.below(CQ.len())];
@@ -508,6 +509,9 @@ struct Ch {
 pub struct Sp {
     pub world: World,
     pub when: When,
+    /// the machine works alone: no operator zero-beats the runner, it finds him by his call
+    /// (`Ours::Find`); else he is zero-beaten, within `ZERO_BEAT_HZ` of our pitch
+    pub alone: bool,
     pub my: String,
     pub runner: Option<Runner>,
     pub stats: Stats,
@@ -552,8 +556,11 @@ pub struct Sp {
 }
 
 
-/// The spot's rounding (0.1 kHz): how far from our pitch the runner is once tuned to it.
+/// The spot's rounding (0.1 kHz): how far from our pitch the runner is once tuned to it
+/// (`Sp::alone`) ...
 const SPOT_HZ: f64 = 50.0;
+/// ... and once the operator has zero-beaten him by ear.
+const ZERO_BEAT_HZ: f64 = 10.0;
 /// Where the machine looks for him: the stations within this of our pitch.
 const FIND_HZ: f64 = 70.0;
 /// It gives up after this long.
@@ -626,6 +633,7 @@ impl Sp {
         Self {
             world,
             when,
+            alone: false,
             my: my.into(),
             runner: None,
             stats: Stats::default(),
@@ -941,7 +949,8 @@ impl Sp {
                     // 5-40 s back, and we land wherever in them we land (what was sent before
                     // now is not heard)
                     let t0 = ((t - self.r.uniform(5.0, 40.0)) * 10.0).round() / 10.0;
-                    let mut run = Runner::new(&mut self.r, &self.world.pitch, t0);
+                    let off = if self.alone { SPOT_HZ } else { ZERO_BEAT_HZ };
+                    let mut run = Runner::new(&mut self.r, &self.world.pitch, t0, off);
                     // our calls to the last runner are not to him
                     run.seen_ours = t;
                     let mut tt = t0;
@@ -959,9 +968,9 @@ impl Sp {
                     self.done_before = t;
                     self.since = t;
                     self.losses = 0;
-                    if matches!(self.when, When::Peek | When::Confirmed) {
-                        // the machine knows his call and the spot, not his pitch: it decodes every
-                        // station near our pitch until one is he
+                    if self.alone && matches!(self.when, When::Peek | When::Confirmed) {
+                        // no one to zero-beat him: the machine knows his call and the spot, not
+                        // his pitch; it decodes every station near our pitch until one is he
                         e.set_skimmer();
                         let ids: Vec<u64> = e.channels.iter().map(|c| c.id).collect();
                         for id in ids {
@@ -970,7 +979,8 @@ impl Sp {
                         self.heard.clear();
                         self.ours = Ours::Find;
                     } else {
-                        // the ear hears him anywhere in the passband
+                        // zero-beaten (the operator's ear): he is on our pitch; the human and the
+                        // oracle hear him anywhere in the passband anyway
                         e.set_single(self.world.pitch.center)?;
                         self.ours = Ours::Hunt;
                     }

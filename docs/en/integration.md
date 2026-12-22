@@ -255,9 +255,9 @@ model that sends 0.1-0.3 s after the word it expected; without it 0.94 s.
 
 Measured in DistillCW's S&P demo (ARRL DX from Japan, a W/VE runner at a time, 0-5 other JA
 callers spread ±150 Hz) against a human model and an oracle under the same conditions
-[Search and pounce]. The decoder with the peek reaches 48 QSO/h against the human model's
-55; without the peek 38. We arrive from a spot: anywhere in the runner's CQ-QSO cycle, up to 50
-Hz off his pitch, and the decoder must first find him by his call (8 s, median). Not simulated: the spot's delay, runners that have moved, which spot to go
+[Search and pounce]. The decoder with the peek reaches 52 QSO/h against the human model's
+61; without the peek 42. We arrive from a spot anywhere in the runner's CQ-QSO cycle and
+zero-beat him; a machine working alone must first find him by his call (48 QSO/h). Not simulated: the spot's delay, runners that have moved, which spot to go
 to. What made the difference, largest first:
 
 1. **The peek** (section 6): 1.9 times the QSOs.
@@ -286,12 +286,13 @@ to. What made the difference, largest first:
    peaks counted in 5 Hz bins, calling where the fewest were within 60 Hz) gave 41.3 QSO/h
    where the true pitches of the last round's callers gave 47.3. It is a weak lever next to
    the timing above.
-8. **Finding him.** A spot's frequency is rounded to 0.1 kHz, so after tuning to it the runner
-   is up to 50 Hz off your pitch, among his callers. Find him by his call, as an ear does:
-   decode every station within 70 Hz and keep the one whose copy holds the spotted call (or a
-   W's exchange). DistillCW found 97% of runners this way, 8 s after arriving (median), and
-   reached 48 QSO/h against 54 with his pitch given. Picking the carrier keyed most (he sends
-   more than any caller) gave 39: callers were taken for him and weak runners missed.
+8. **Finding him.** Zero-beat the runner (by ear, or the rig's CW auto-tune) and put the
+   channel on your pitch. Without an operator, a spot's frequency is rounded to 0.1 kHz, so
+   he is up to 50 Hz off, among his callers: find him by his call, as an ear does. Decode every
+   station within 70 Hz and keep the one whose copy holds the spotted call (or a W's
+   exchange). DistillCW found 97% of runners this way, 8 s after arriving (median): 48 QSO/h
+   against 52 zero-beaten. Picking the carrier keyed most (he sends more than any caller) gave
+   39: callers were taken for him and weak runners missed.
 
 The human model hears only what the receiver heard, as the machine does; but it never tires,
 and its copy is that of a skilled operator (to −15 dB in 2500 Hz at 20 wpm). The remaining
