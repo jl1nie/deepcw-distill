@@ -138,7 +138,7 @@
     const demoKey = demoContest ? (demoSnp ? 'snp' : 'run') : demoFew ? 'single' : 'pileup';
     const src =
       source === 'wav' ? { kind: 'wav', path: wavPath, speed }
-      : source === 'demo' ? { kind: 'demo', seed: demoSeed, rate: demoContest ? contestRate : demoFew ? 2 : demoRate, wpm: demoWpm, speed, few: demoFew && !demoContest, contest: demoContest, my: demoMy, snp: demoContest && demoSnp, peek: demoPeek, callers: callers[demoKey], nearby: callers.nearby, power: demoPower }
+      : source === 'demo' ? { kind: 'demo', seed: demoSeed, rate: demoContest ? contestRate : demoFew ? 2 : demoRate, wpm: demoWpm, speed, few: demoFew && !demoContest, contest: demoContest, my: demoMy, snp: demoContest && demoSnp, peek: demoPeek, callers: $state.snapshot(callers[demoKey]), nearby: $state.snapshot(callers.nearby), power: demoPower }
       : { kind: 'device', name: device || null };
     try {
       // the demo has its own receiver and band: the radio filter is for live audio and WAV files
