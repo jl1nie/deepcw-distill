@@ -5,8 +5,9 @@
 //! (`Contest::snr` with no shift, `Contest::wpm`), on our pitch within 20 Hz (we tuned to him).
 //! He sends a CQ (`CQ TEST W1XX`, `TEST W1XX`, ...: one style each) or, after a QSO, a TU
 //! (`TU W1XX TEST`, `TU W1XX` or `TU`: always a TU), then listens. Other JA stations (`Rival`, 1-5 waiting at first,
-//! more now and then, never none) each call with probability 0.8, spread over 150 Hz either side of
-//! him (each where he habitually calls, ±20 Hz), as our human
+//! more now and then, never none) each call with probability 0.8, spread over 100 Hz either side of
+//! him (each where he habitually calls, ±20 Hz; he hears through a filter 250-500 Hz wide,
+//! `filter_loss`, and is no louder than +15 dB here), as our human
 //! does: ready as the word that ends his over comes (`Sp::invites`), 0.1-0.3 s after its last
 //! element (`REACT`); past a word gap (10 of his units) when nothing he sent says it ends. He answers once every call heard has ended, 0.2-0.4
 //! s later, picking among the calls by when they began and how strong they are at his end:
@@ -161,6 +162,8 @@ pub struct Runner {
     pub te: f64,
     /// on the band map (spotted)
     pub spotted: bool,
+    /// his receiver's filter, Hz wide (`filter_loss`)
+    pub bw: f64,
 }
 
 const CQ: &[&str] = &["CQ TEST {c}", "TEST {c}", "{c} TEST", "CQ {c} TEST"];
@@ -173,8 +176,11 @@ impl Runner {
         let c = Contest { snr_shift: 0.0, ..Contest::default() };
         let call = contest::wve_call(r);
         let qth = contest::state_of(r, &call);
-        let snr = c.snr(r);
+        // RBN's skimmers hear the runners on big antennas: as the ear of a JA station with a
+        // modest one hears them, no louder than this in 2500 Hz (DISTILLCW_SP_RUN_MAX)
+        let snr = c.snr(r).min(crate::demo::env_f("DISTILLCW_SP_RUN_MAX", RUN_MAX_DB));
         let kp = Keying::exact(c.wpm(r));
+        let bw = FILTERS[r.below(FILTERS.len())];
         let fade = if contest::east_coast(&call) && r.random() < c.flutter {
             let fd = r.uniform(5.0, 15.0);
             Some(Fading::new(r, fd))
@@ -211,6 +217,7 @@ impl Runner {
             worked_us: false,
             te: f64::NEG_INFINITY,
             spotted: true,
+            bw,
         }
     }
 
@@ -303,7 +310,11 @@ impl Runner {
                 // the rivals not yet begun hear him and keep quiet
                 self.drop_rival_calls(w, t);
                 trace(|| format!("{t:7.2} runner picks among {:?}", started.iter().map(|c| (c.who, (c.t0 * 100.0).round() / 100.0, c.snr_run.round(), c.df.round())).collect::<Vec<_>>()));
-                let Some(c) = pick(r, &started) else {
+                let heard: Vec<Call> = started
+                    .iter()
+                    .map(|c| Call { snr_run: c.snr_run - filter_loss(c.df, self.bw), ..c.clone() })
+                    .collect();
+                let Some(c) = pick(r, &heard) else {
                     self.phase = Phase::Invite { at: t, tu: false };
                     return;
                 };
@@ -409,10 +420,31 @@ fn trace(f: impl FnOnce() -> String) {
     }
 }
 
+/// A runner no louder than this, dB in 2500 Hz.
+const RUN_MAX_DB: f64 = 15.0;
+/// The runners' receive filters, Hz wide (one each; an assumption).
+const FILTERS: [f64; 4] = [250.0, 300.0, 400.0, 500.0];
+/// Where we call, Hz from him at most: inside the flat middle of the narrowest filter.
+const OUR_MAX_DF: f64 = 60.0;
+
+/// A call `df` Hz from him through his filter `bw` wide: no loss over its middle 60%, then down
+/// to 15 dB at its edge; outside it, not heard.
+fn filter_loss(df: f64, bw: f64) -> f64 {
+    let (flat, edge) = (0.3 * bw, 0.5 * bw);
+    let d = df.abs();
+    if d <= flat {
+        0.0
+    } else if d <= edge {
+        15.0 * (d - flat) / (edge - flat)
+    } else {
+        f64::INFINITY
+    }
+}
+
 /// The runner's pick: earlier and stronger calls weigh more; one under -6 dB is not heard.
 const SEP_HZ: f64 = 40.0;
 /// the callers spread themselves over ±this from his pitch (each where he habitually calls)
-const SPREAD_HZ: f64 = 150.0;
+const SPREAD_HZ: f64 = 100.0;
 /// ... give or take this each call (so a pitch clear of where a caller was by `SEP_HZ` may not
 /// be the next time: the machine keeps this much more away)
 const JITTER_HZ: f64 = 20.0;
@@ -428,7 +460,8 @@ fn our_df(prev: &[f64]) -> f64 {
         return 0.0;
     }
     let mut best: (f64, f64) = (f64::NEG_INFINITY, 0.0);
-    for k in -15..=15 {
+    let n = (OUR_MAX_DF / 10.0) as i32;
+    for k in -n..=n {
         let df = 10.0 * k as f64;
         let d = prev.iter().map(|p| (p - df).abs()).fold(f64::INFINITY, f64::min).min(SEP_HZ * 2.0);
         if d > best.0 + 1e-9 || (d > best.0 - 1e-9 && df.abs() < best.1.abs()) {
@@ -663,12 +696,13 @@ fn pile_spectrum(x: &[f32], f: f64) -> Vec<f64> {
         .collect()
 }
 
-/// Where the machine calls: within ±150 Hz of him, the pitch with the fewest callers seen
+/// Where the machine calls: within ±`OUR_MAX_DF` of him, the pitch with the fewest callers seen
 /// within `SEP_HZ` of it (the pile map counts a caller's peak each half second he is heard), the nearest to him of equals.
 fn pile_df(pile: &[f64]) -> f64 {
     let floor = 0.0;
     let mut best: (f64, f64) = (f64::INFINITY, 0.0);
-    for k in -15..=15 {
+    let n = (OUR_MAX_DF / 10.0) as i32;
+    for k in -n..=n {
         let df = 10.0 * k as f64;
         let cost: f64 = pile
             .iter()
@@ -1152,7 +1186,11 @@ impl Sp {
             // there then is others calling (our own transmission mutes the receiver: nothing then)
             let hint = self.unit_hint();
             let quiet = e.channels.first().and_then(|c| his_keying(c, hint)).is_some_and(|(off, _)| off >= 0.5);
-            if let Some(f) = e.channels.first().map(|c| c.f) {
+            // only while he is silent: the others call while he listens, and a strong runner's
+            // keying spreads tens of Hz either side of him, which would count as callers and
+            // move our call away every time (DISTILLCW_SP_PILE_TX=1: counted while he sends too)
+            let listen_only = std::env::var("DISTILLCW_SP_PILE_TX").map_or(true, |v| v != "1");
+            if let Some(f) = e.channels.first().map(|c| c.f).filter(|_| quiet || !listen_only) {
                 self.pile_t = t;
                 let x = e.recent_audio(crate::FS / 2);
                 if x.len() == crate::FS / 2 {

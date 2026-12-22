@@ -1638,7 +1638,7 @@ pub fn set_quiet_end(on: bool) {
 }
 
 /// Dit length from a word's characters, each dated at its end.
-fn env_f(name: &str, default: f64) -> f64 {
+pub(crate) fn env_f(name: &str, default: f64) -> f64 {
     std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
 }
 
