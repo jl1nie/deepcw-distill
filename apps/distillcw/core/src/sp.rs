@@ -35,9 +35,11 @@
 //! Arriving from a spot: when our 5-10 s of tuning end, the next runner has been on the air for
 //! 5-40 s already (his CQs and QSOs with the others run from then, `Runner::step`), so we land
 //! anywhere in his cycle and hear nothing he sent before. The spot gives his frequency to 0.1
-//! kHz: he is up to 50 Hz off our pitch. The decoder modes find his carrier first (`Ours::Find`,
-//! `find_him`: the one keyed most around our pitch) and lock the channel there; the human and
-//! the oracle hear him anywhere in the passband. His call is known (the spot). Not simulated:
+//! kHz: he is up to 50 Hz off our pitch. The decoder modes find him as an ear does (`Ours::Find`):
+//! every station within 70 Hz of our pitch decoded at once (the skimmer), he is the one whose
+//! copy holds the spotted call or a W's exchange (`is_him`); that channel is kept, copy and all.
+//! The human and the oracle hear him anywhere in the passband. His call is known (the spot). Not
+//! simulated:
 //! the spot's delay, runners that have moved, choosing which spot to go to.
 
 use std::str::FromStr;
@@ -478,8 +480,8 @@ pub struct Stats {
     pub time_in: [f64; 4],
     pub left: [usize; 3],
     pub last_listen: f64,
-    /// the machine: runners whose carrier it did not find in `FIND_S`, found on another's
-    /// carrier (15 Hz or more from his), and the time to find him, s
+    /// the machine: runners it did not find in `FIND_S`, found on another's carrier (15 Hz or
+    /// more from his), and the time to find him, s
     pub not_found: usize,
     pub wrong_lock: usize,
     pub find_s: Vec<f64>,
@@ -530,8 +532,8 @@ pub struct Sp {
     /// ±`PILE_HZ`, summed from our receiver's audio while he listens; and when it was last added to
     pile: Vec<f64>,
     pile_t: f64,
-    /// `Ours::Find`: each half second's carriers around our pitch (pile bins), newest last
-    find: Vec<Vec<bool>>,
+    /// `Ours::Find`: what each channel near our pitch has copied (channel id)
+    heard: std::collections::HashMap<u64, Vec<Ch>>,
     /// a chance being watched (trace)
     chance: Option<f64>,
     /// the human's ear (`When::Human`)
@@ -552,15 +554,9 @@ pub struct Sp {
 
 /// The spot's rounding (0.1 kHz): how far from our pitch the runner is once tuned to it.
 const SPOT_HZ: f64 = 50.0;
-/// Where the machine looks for him: our pitch ± this.
+/// Where the machine looks for him: the stations within this of our pitch.
 const FIND_HZ: f64 = 70.0;
-/// It locks onto the carrier keyed in the most of the last `FIND_LOOKS` half seconds around our
-/// pitch, once that is this many and 1.5 times any other's (he keys more than his callers) ...
-const FIND_ON: usize = 8;
-const FIND_LOOKS: usize = 32;
-/// A carrier: this far (power ratio, 10 dB) over the half second's median in 2 Hz.
-const FIND_DB: f64 = 10.0;
-/// ... and gives up after this long.
+/// It gives up after this long.
 const FIND_S: f64 = STAY_S;
 
 /// The machine's pile map: bins of `PILE_BIN` Hz over ±`PILE_HZ` from his pitch.
@@ -648,7 +644,7 @@ impl Sp {
             unit_over: f64::NEG_INFINITY,
             pile: vec![0.0; 2 * PILE_N + 1],
             pile_t: f64::NEG_INFINITY,
-            find: vec![],
+            heard: Default::default(),
             chance: None,
             await_exch: None,
             ear: std::env::var("DISTILLCW_HUMAN").ok().and_then(|v| crate::demo::Human::parse(&v)).unwrap_or(crate::demo::Human { t: -15.0, sep: 40.0, cap: 6.0, miss: 0.3, flutter: 0.0 }),
@@ -871,6 +867,18 @@ impl Sp {
         w == my || (w.ends_with(my) && w.len() <= my.len() + 2) || (w.len() >= 4 && crate::demo::edit_distance(w, my) <= 1) || (w.len() >= 3 && my.contains(w))
     }
 
+    /// A copy is the runner's: the spotted call in it (spaces dropped, one letter off), or an
+    /// exchange with a state (`5NN MA`: the JA callers send their power).
+    fn is_him(text: &str, call: &str) -> bool {
+        let words: Vec<&str> = text.split_whitespace().collect();
+        if words.windows(2).any(|w| w[0].ends_with("5NN") && contest::STATES.contains(&w[1])) {
+            return true;
+        }
+        let s: Vec<char> = text.chars().filter(|c| *c != ' ').collect();
+        let n = call.chars().count();
+        (n.saturating_sub(1)..=n + 1).any(|m| s.windows(m).any(|w| crate::demo::edit_distance(&w.iter().collect::<String>(), call) <= 1))
+    }
+
     /// His overs after a QSO (TU first) end apart from his CQs (`TU W1XX TEST` after `CQ TEST
     /// W1XX`): which one an over is.
     fn kind(words: &[String]) -> usize {
@@ -942,7 +950,6 @@ impl Sp {
                         run.step(&mut self.world, &mut self.r, tt, &self.my);
                     }
                     self.runner = Some(run);
-                    self.find = vec![];
                     // the oracle too calls only on overs ending after we came
                     self.human.0 = t;
                     self.stats.runners += 1;
@@ -953,9 +960,14 @@ impl Sp {
                     self.since = t;
                     self.losses = 0;
                     if matches!(self.when, When::Peek | When::Confirmed) {
-                        // the machine knows his call and the spot, not his pitch: it finds him
-                        // (the channel waits on our pitch meanwhile)
-                        e.set_single(self.world.pitch.center)?;
+                        // the machine knows his call and the spot, not his pitch: it decodes every
+                        // station near our pitch until one is he
+                        e.set_skimmer();
+                        let ids: Vec<u64> = e.channels.iter().map(|c| c.id).collect();
+                        for id in ids {
+                            e.close(id);
+                        }
+                        self.heard.clear();
                         self.ours = Ours::Find;
                     } else {
                         // the ear hears him anywhere in the passband
@@ -971,14 +983,40 @@ impl Sp {
                     trace(|| format!("{t:7.2} his carrier not found"));
                     return self.move_on(t);
                 }
-                if let Some(f) = self.find_him(e) {
-                    e.set_single(f)?;
+                // every station within FIND_HZ decoded (the skimmer): he is the one whose copy
+                // holds the spotted call, or a W's exchange (`is_him`)
+                let c = self.world.pitch.center;
+                let call = self.runner.as_ref().unwrap().call.clone();
+                let mut his = None;
+                for ch in e.channels.iter_mut().filter(|ch| (ch.f - c).abs() <= FIND_HZ) {
+                    let evs = std::mem::take(ch.dec.events.get_or_insert_with(Vec::new));
+                    let v = self.heard.entry(ch.id).or_default();
+                    for ev in evs {
+                        if let Some(x) = ev.ch.chars().next() {
+                            v.push(Ch { t: ch.frame_time(ev.frame), c: x });
+                        }
+                    }
+                    let text: String = v.iter().map(|x| x.c).collect();
+                    if his.is_none() && Self::is_him(&text, &call) {
+                        his = Some((ch.id, ch.f));
+                    }
+                }
+                if ((t * 10.0).round() as i64) % 20 == 0 {
                     let truth = self.runner.as_ref().unwrap().f;
-                    trace(|| format!("{t:7.2} found at {f:.1} Hz (he is at {truth:.1})"));
+                    let v: Vec<String> = e.channels.iter().map(|ch| format!("{:.0}:{:?}", ch.f, self.heard.get(&ch.id).map(|v| v.iter().map(|x| x.c).collect::<String>()).unwrap_or_default())).collect();
+                    trace(|| format!("{t:7.2} finding (he is at {truth:.0}): {}", v.join(" ")));
+                }
+                if let Some((id, f)) = his {
+                    let truth = self.runner.as_ref().unwrap().f;
+                    trace(|| format!("{t:7.2} {call} found at {f:.1} Hz (he is at {truth:.1})"));
                     if (f - truth).abs() > 15.0 {
                         self.stats.wrong_lock += 1;
                     }
                     self.stats.find_s.push(t - self.since);
+                    // that channel on, its copy so far ours
+                    self.copied = self.heard.remove(&id).unwrap_or_default();
+                    self.heard.clear();
+                    e.single_on(id);
                     self.ours = Ours::Hunt;
                 }
                 return Ok(());
@@ -1348,60 +1386,6 @@ impl Sp {
             self.human_at = Some(t + self.r.uniform(REACT.0, REACT.1));
         }
         false
-    }
-
-    /// The machine tuned to the spot: each half second, the carriers within `FIND_HZ` of our
-    /// pitch (10 dB over the window's median, the highest within 15 Hz); his is
-    /// the one on in the most of the last `FIND_LOOKS` looks, once `FIND_ON` or more and 1.5 times
-    /// any other.
-    /// His pitch: that bin, refined between its neighbours.
-    fn find_him(&mut self, e: &Engine) -> Option<f64> {
-        if ((self.t * 10.0).round() as i64) % 5 != 0 {
-            return None;
-        }
-        let c = self.world.pitch.center;
-        let x = e.recent_audio(crate::FS / 2);
-        if x.len() < crate::FS / 2 {
-            return None;
-        }
-        let sp = pile_spectrum(&x, c);
-        let mut v = sp.clone();
-        v.sort_by(f64::total_cmp);
-        let floor = v[v.len() / 2];
-        let on: Vec<bool> = (0..sp.len())
-            .map(|i| {
-                let near = &sp[i.saturating_sub(3)..(i + 4).min(sp.len())];
-                let hz = (i as f64 - PILE_N as f64) * PILE_BIN;
-                hz.abs() <= FIND_HZ && sp[i] > floor * FIND_DB && near.iter().all(|&y| y <= sp[i])
-            })
-            .collect();
-        self.find.push(on);
-        if self.find.len() > FIND_LOOKS {
-            self.find.remove(0);
-        }
-        // a carrier moves a bin between looks (5 Hz bins): a look counts for a bin if it or a
-        // neighbour was on. He keys more than anyone around him (each of his QSOs, against one
-        // call and one exchange from each caller): the bin on in the most looks is his, once
-        // that is FIND_ON or more and half as many again as any bin 15 Hz or more from it
-        let n = 2 * PILE_N + 1;
-        let count = |i: usize| self.find.iter().filter(|l| l[i.saturating_sub(1)..(i + 2).min(n)].iter().any(|&b| b)).count();
-        let k: Vec<usize> = (0..n).map(count).collect();
-        let best = (0..n).max_by(|&a, &b| k[a].cmp(&k[b]).then(sp[a].total_cmp(&sp[b])))?;
-        let other = (0..n).filter(|&i| (i as f64 - best as f64).abs() * PILE_BIN >= 15.0).map(|i| k[i]).max().unwrap_or(0);
-        trace(|| format!("{:7.2} find: {:+.0} Hz on {} looks, others {other}", self.t, (best as f64 - PILE_N as f64) * PILE_BIN, k[best]));
-        if k[best] < FIND_ON || 2 * k[best] < 3 * other {
-            return None;
-        }
-        // the strongest bin of the three over the looks so far: this look's spectrum
-        let i = (best.saturating_sub(1)..(best + 2).min(n)).max_by(|&a, &b| sp[a].total_cmp(&sp[b]))?;
-        let d = if i > 0 && i + 1 < n {
-            let (a, b, g) = (sp[i - 1].ln(), sp[i].ln(), sp[i + 1].ln());
-            let den = a - 2.0 * b + g;
-            if den < 0.0 { (0.5 * (a - g) / den).clamp(-0.5, 0.5) } else { 0.0 }
-        } else {
-            0.0
-        };
-        Some(c + (i as f64 - PILE_N as f64 + d) * PILE_BIN)
     }
 
     fn lost(&mut self, t: f64) {

@@ -912,6 +912,19 @@ impl Engine {
         }
     }
 
+    /// Single-channel mode on the channel `id` as it is (its decoder and copy kept), pinned; the
+    /// others closed.
+    pub fn single_on(&mut self, id: u64) {
+        self.mode = Mode::Single;
+        let ids: Vec<u64> = self.channels.iter().filter(|c| c.id != id).map(|c| c.id).collect();
+        for i in ids {
+            self.close(i);
+        }
+        if let Some(c) = self.channels.first_mut() {
+            c.pinned = true;
+        }
+    }
+
     /// Single-channel mode: one pinned channel at f (Hz), replacing any other.
     pub fn set_single(&mut self, f: f64) -> Result<u64, Error> {
         self.mode = Mode::Single;
