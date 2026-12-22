@@ -33,7 +33,7 @@ Every figure is from a simulation or a synthetic band, measured as described in
 | DX pileup, 10 callers at once, callers who do not spread out on AGN? (QSOs an hour, 30 runs of 10 minutes) | **139** | a modelled human operator 160; a perfect decoder 262 |
 | Single, a few callers (60 runs) | **112** | human 126; perfect 145 |
 | A run in the ARRL DX CW from Japan, three other JA stations running nearby (valid QSOs an hour, 30 runs) | **97** | human 133; perfect 171 |
-| Search and pounce on a 40 m band of 60 W/VE runners, each with 1-5 other JA callers (15 runs) | **51** with the peek | human 55; perfect 71 |
+| Search and pounce on a 40 m band of 60 W/VE runners, each with 1-5 other JA callers (15 runs) | **50** with the peek | human 55; perfect 72 |
 | Contest skimmer, 5 minutes of a synthetic ALL JA 40 m band | **89 of 89** runners spotted, 4 of 376 spots busted | |
 | Its speed on a Ryzen 7 3700X, 9 threads | **26 s** for the 5 minutes (11 times real time) | 0.4.0: 112 s |
 

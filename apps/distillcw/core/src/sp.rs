@@ -452,23 +452,31 @@ const SEP_DB: f64 = 6.0;
 /// what a call heard nowhere clear is worth to him against one heard clear all through
 const MASKED: f64 = 0.15;
 
-/// Where we call him, Hz from his pitch: away from where the others called last time (the
-/// farthest point within 150 Hz, the nearest to him of equals), or on his pitch with
-/// `DISTILLCW_SP_SPREAD=0` or nobody heard yet.
-fn our_df(prev: &[f64]) -> f64 {
-    if prev.is_empty() || std::env::var("DISTILLCW_SP_SPREAD").is_ok_and(|v| v == "0") {
+/// Where we call him, Hz from his pitch, from callers heard there (pitch from him, weight), as a
+/// contester does: on his pitch when nobody was heard within `SEP_HZ` of it; else the pitch
+/// nearest him, within ±`OUR_MAX_DF`, with the least weight heard within `SEP_HZ` (he tells
+/// calls that far apart). `DISTILLCW_SP_SPREAD=0`: always on his pitch.
+fn place(heard: &[(f64, f64)]) -> f64 {
+    if std::env::var("DISTILLCW_SP_SPREAD").is_ok_and(|v| v == "0") {
         return 0.0;
     }
-    let mut best: (f64, f64) = (f64::NEG_INFINITY, 0.0);
     let n = (OUR_MAX_DF / 10.0) as i32;
-    for k in -n..=n {
-        let df = 10.0 * k as f64;
-        let d = prev.iter().map(|p| (p - df).abs()).fold(f64::INFINITY, f64::min).min(SEP_HZ * 2.0);
-        if d > best.0 + 1e-9 || (d > best.0 - 1e-9 && df.abs() < best.1.abs()) {
-            best = (d, df);
+    let mut cands: Vec<f64> = (-n..=n).map(|k| 10.0 * k as f64).collect();
+    cands.sort_by(|a, b| a.abs().total_cmp(&b.abs()));
+    let cost = |df: f64| heard.iter().filter(|h| (h.0 - df).abs() < SEP_HZ).map(|h| h.1).sum::<f64>();
+    let mut best = (f64::INFINITY, 0.0);
+    for df in cands {
+        let c = cost(df);
+        if c < best.0 - 1e-9 {
+            best = (c, df);
         }
     }
     best.1
+}
+
+/// `place` from the pitches of the callers heard last time (the perfect ear's and our human's)
+fn our_df(prev: &[f64]) -> f64 {
+    place(&prev.iter().map(|&p| (p, 1.0)).collect::<Vec<_>>())
 }
 
 fn pick(r: &mut Rng, calls: &[Call]) -> Option<Call> {
@@ -696,26 +704,10 @@ fn pile_spectrum(x: &[f32], f: f64) -> Vec<f64> {
         .collect()
 }
 
-/// Where the machine calls: within ±`OUR_MAX_DF` of him, the pitch with the fewest callers seen
-/// within `SEP_HZ` of it (the pile map counts a caller's peak each half second he is heard), the nearest to him of equals.
+/// Where the machine calls: `place` from its pile map (each bin's count of peaks heard while he
+/// listened).
 fn pile_df(pile: &[f64]) -> f64 {
-    let floor = 0.0;
-    let mut best: (f64, f64) = (f64::INFINITY, 0.0);
-    let n = (OUR_MAX_DF / 10.0) as i32;
-    for k in -n..=n {
-        let df = 10.0 * k as f64;
-        let cost: f64 = pile
-            .iter()
-            .enumerate()
-            .map(|(i, &p)| ((i as f64 - PILE_N as f64) * PILE_BIN, p))
-            .filter(|&(hz, _)| (hz - df).abs() < SEP_HZ + JITTER_HZ)
-            .map(|(_, p)| (p - floor).max(0.0))
-            .sum();
-        if cost < best.0 * 0.999 || (cost <= best.0 * 1.001 && df.abs() < best.1.abs()) {
-            best = (cost, df);
-        }
-    }
-    best.1
+    place(&pile.iter().enumerate().filter(|x| *x.1 > 0.0).map(|(i, &p)| ((i as f64 - PILE_N as f64) * PILE_BIN, p)).collect::<Vec<_>>())
 }
 
 /// When the channel last heard a carrier (anyone's: 8 dB over the floor of its last 8 s).
@@ -1473,7 +1465,9 @@ impl Sp {
                         trace(|| format!("{t:7.2} we call {df:+.0} Hz from him (heard {heard:.0?})"));
                         self.runner.as_mut().unwrap().next_df = Some(df);
                     }
-                    if matches!(self.when, When::Peek | When::Confirmed) && self.pile.iter().any(|&p| p > 0.0) && std::env::var("DISTILLCW_SP_PILE").map_or(true, |v| v != "0") {
+                    // the machine places its call from what it heard itself: on his pitch when its
+                    // map is empty (never from where the others really called)
+                    if matches!(self.when, When::Peek | When::Confirmed) && std::env::var("DISTILLCW_SP_PILE").map_or(true, |v| v != "0") {
                         let df = pile_df(&self.pile);
                         let marks: Vec<String> = self.pile.iter().enumerate().filter(|x| *x.1 > 0.0).map(|(i, &p)| format!("{:+.0}:{p:.0}", (i as f64 - PILE_N as f64) * PILE_BIN)).collect();
                         let rf = self.runner.as_ref().unwrap().f;
