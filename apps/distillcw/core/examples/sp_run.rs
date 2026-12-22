@@ -19,6 +19,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let mut lines = vec![];
     for when in modes {
         let (mut q, mut b, mut c, mut wn, mut off, mut d, mut t, mut ch) = (0, 0, 0, 0, 0, vec![], 0.0, 0);
+        let (mut runners, mut nf, mut wl, mut fs) = (0, 0, 0, vec![]);
         for seed in 0..seeds {
             let mut sp = Sp::new(seed, "JL1NIE", 28.0, when);
             let mut e = Engine::new(model.clone(), Config { lo: band.0, hi: band.1, ..Config::default() });
@@ -37,6 +38,10 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             lines.push((s.exch_wrong, s.agn, s.no_state, s.missed_answer));
             eprintln!("{when:?} seed {seed}: time tuning/hunting/calling/logged {:.0}/{:.0}/{:.0}/{:.0} s", s.time_in[0], s.time_in[1], s.time_in[2], s.time_in[3]);
             ch += s.chances;
+            runners += s.runners;
+            nf += s.not_found;
+            wl += s.wrong_lock;
+            fs.extend(s.find_s.iter().copied());
             d.extend(s.delays.iter().copied());
             t += sp.t();
         }
@@ -58,6 +63,10 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let sum = |f: fn(&(usize, usize, usize, usize)) -> usize| lines.iter().map(f).sum::<usize>();
         println!("{:>10} after a win: wrong state {}, AGN? {}, no state after AGN? {}, answer not read {}", "", sum(|x| x.0), sum(|x| x.1), sum(|x| x.2), sum(|x| x.3) - sum(|x| x.2));
         lines.clear();
+        if !fs.is_empty() || nf > 0 {
+            fs.sort_by(f64::total_cmp);
+            println!("{:>10} runners {runners}: found {} (median {:.1} s after we came), on another's carrier {wl}, not found {nf}", "", fs.len(), fs[fs.len() / 2]);
+        }
     }
     Ok(())
 }

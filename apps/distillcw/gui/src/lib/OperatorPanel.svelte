@@ -9,7 +9,7 @@
   const rate = $derived(t > 30 ? (d.stats.qsos * 3600) / t : 0);
   const STATE: Record<DemoDto['state'], string> = {
     idle: 'idle', calls: 'listening for calls', exchange: 'exchange',
-    tuning: 'tuning to the next runner', hunt: 'waiting for his CQ to end', calling: 'called: his answer?', logged: 'logged',
+    tuning: 'tuning to the next runner', finding: 'finding his carrier near the spot', hunt: 'waiting for his CQ to end', calling: 'called: his answer?', logged: 'logged',
   };
   const sp = $derived(d.snp);
   let logEl = $state<HTMLDivElement>();

@@ -121,8 +121,8 @@ docs/en, docs/ja  documentation (English is the original; Japanese is a translat
 
 - DistillCW 0.4.2 (2026-12-22), same model. New: a C API for loggers and a guide to building
   the decoder into one ([integration](docs/en/integration.md)); a search-and-pounce demo with
-  the decoder's peek (a runner's last characters 0.2 s after he stops; the demo does not
-  search: each runner starts a CQ as we tune to him). On x86 the contest skimmer is 2.5 times
+  the decoder's peek (a runner's last characters 0.2 s after he stops): we arrive from a spot,
+  anywhere in his CQ-QSO cycle and up to 50 Hz off, and the decoder finds his carrier itself. On x86 the contest skimmer is 2.5 times
   as fast as 0.4.1: five minutes of the synthetic ALL JA band in 26 s on 9 threads of a Ryzen 7
   3700X (0.4.0: 112 s), 30 s without AVX2 (the Atoms without it had been slower than 0.4.0),
   with the same spots. It now takes half the CPUs by default and never all of them, so a logger

@@ -255,10 +255,11 @@ model that sends 0.1-0.3 s after the word it expected; without it 0.94 s.
 
 Measured in DistillCW's S&P demo (ARRL DX from Japan, a W/VE runner at a time, 0-5 other JA
 callers spread ±150 Hz) against a human model and an oracle under the same conditions
-[Search and pounce]. The decoder with the peek reaches 52 QSO/h against the human model's
-60; without the peek 27. The demo does not search: each runner starts a CQ just after we tune
-to him (as if a skimmer had shown where he calls CQ), so these rates are for the pounce, an
-upper bound for S&P on the air. What made the difference, largest first:
+[Search and pounce]. The decoder with the peek reaches 39 QSO/h against the human model's
+55; without the peek 32. We arrive from a spot: anywhere in the runner's CQ-QSO cycle, up to 50
+Hz off his pitch, and the decoder must first find his carrier (7 s, median; the main part of the
+gap to the human). Not simulated: the spot's delay, runners that have moved, which spot to go
+to. What made the difference, largest first:
 
 1. **The peek** (section 6): 1.9 times the QSOs.
 2. **Read your own call loosely, and keep waiting while there is signal** (section 7):
@@ -286,6 +287,12 @@ upper bound for S&P on the air. What made the difference, largest first:
    peaks counted in 5 Hz bins, calling where the fewest were within 60 Hz) gave 41.3 QSO/h
    where the true pitches of the last round's callers gave 47.3. It is a weak lever next to
    the timing above.
+8. **Finding him.** A spot's frequency is rounded to 0.1 kHz, so after tuning to it the runner
+   is up to 50 Hz off your pitch, among his callers. DistillCW takes the carrier keyed most
+   within 70 Hz over the last 16 s (he sends more than any caller), which costs 7 s after
+   arriving (median), locks on a caller for 7% of runners and misses 6%: the largest part of
+   the gap to the human, who hears him anywhere in the passband. Checking the spotted call in
+   the copy before settling would cut both.
 
 The human model hears only what the receiver heard, as the machine does; but it never tires,
 and its copy is that of a skilled operator (to −15 dB in 2500 Hz at 20 wpm). The remaining

@@ -916,15 +916,18 @@ runners' levels and speeds; a CQ style each: `CQ TEST W1XX`, `TEST W1XX`, `W1XX 
 stations waiting for him (more now and then), each calling with probability 0.8.
 
 Conditions (each a choice of the user's or set on his correction):
-- **We arrive as his CQ begins: the search itself is not simulated.** When our tuning ends (a
-  fixed 5-10 s after the last runner), a new runner is put on our pitch (±20 Hz) and starts
-  his first CQ 0.5-3 s later; his call is known (the band map). We never land in the middle of
-  his QSO with another, in the middle of his CQ, or on a frequency he has left. It stands for
-  a skimmer or band map that shows where a runner is calling CQ, and our tuning there as he
-  starts one. A real search costs more (a spot comes after his call has been copied, his
-  CQ-QSO cycle is under way when we arrive, he may have moved), so the QSO/h below are for the
-  pounce, an upper bound for S&P on the air; the human model, the oracle and the decoder all
-  arrive alike, so the comparison between them stands.
+- **We arrive from a spot, anywhere in his cycle, up to 50 Hz off.** When our tuning ends (a
+  fixed 5-10 s after the last runner), the next runner has been on the air for 5-40 s already:
+  his CQs and QSOs with the others have run from then, so we may land in his QSO with another,
+  in his CQ or as he listens, and nothing sent before we came is heard. The spot gives his
+  frequency to 0.1 kHz, so he is up to 50 Hz off our pitch; his call is known (the spot). The
+  machine finds his carrier first: each half second the carriers within 70 Hz of our pitch
+  (10 dB over the window's median in 2 Hz), and he is the one keyed in the most of the last 16
+  s, once 4 s or more and 1.5 times any other (he keys more than his callers); the channel
+  locks there. The human and the oracle hear him anywhere in the passband. Not simulated: the
+  spot's delay, runners that have moved, which spot to go to. (Until 2026-12-22 the runner was
+  put on our pitch ±20 Hz and started his first CQ as we arrived, and the channel was set on
+  his true pitch: the machine was given his frequency.)
 - **Everyone hears the end as a human does.** A caller who expects the word that ends the over
   (TEST after the call, the call after TEST) sends 0.1-0.3 s after its last element, ready as
   it comes; past a word gap (10 units) when nothing says the over ends. The rivals, our human
@@ -955,19 +958,25 @@ Conditions (each a choice of the user's or set on his correction):
   1.5 units off (past the gap inside a letter: the others start 0.1-0.3 s after him, a letter's
   gap would let them in); a word's start is not taken for the word (TES is not TEST yet).
 
-30 minutes x 6 seeds each:
+30 minutes x 6 seeds each (Ryzen 7 3700X; the first column the arrival before 2026-12-22 on
+the same machine):
 
-| | QSO/h | chances | calls (of the chances) | won | delay (median) | answers not read |
-|---|---|---|---|---|---|---|
-| human (ear) | 60.0 | 501 | 442 (88%) | 42% | 0.29 s | 13 |
-| peek | **52.0** | 491 | 401 (82%) | 41% | 0.26 s | 14 |
-| confirmed | 27.3 | 558 | 304 (54%) | 29% | 0.94 s | 13 |
+| | QSO/h (CQ on arrival, his pitch given) | QSO/h | chances | calls (of the chances) | won | delay (median) | answers not read |
+|---|---|---|---|---|---|---|---|
+| human (ear) | 60.0 | 55.0 | 442 | 376 (85%) | 44% | 0.57 s | 22 |
+| peek | 49.7 | **39.3** | 292 | 249 (85%) | 49% | 0.28 s | 13 |
+| confirmed | 27.3 | 32.3 | 329 | 189 (57%) | 54% | 0.90 s | 13 |
 
-The peek calls as soon as the human (0.26 s against 0.29 s) and wins as often; the rest of the
-gap is the chances it lets pass, mostly runners of -9 dB and under whose call the decoder does
-not read (the human model copies to -15 dB at 20 wpm). Without the peek most ends are read too
-late (0.94 s) and the QSOs halve. Between runs of different code the figures move by about ±4
-QSO/h (the random paths change); the same code gives the same figures.
+Finding him: of 222 runners the peek's machine found 208, 7.1 s after arriving (median), 15 of
+them on another's carrier (a caller's, 15 Hz or more from his: it then reads the wrong station
+until it gives up at 45 s), and 14 not within 45 s (weak or fading runners). Those seconds and
+runners are most of the gap to the human (16 QSO/h now, 10 before): the chances fall from 498 to
+292 while the human's fall from 501 to 442. Once on him the peek calls as fast as before (0.28
+s) and wins more (49%: a runner found has been heard for a while, his unit learnt). Without the
+peek QSOs rise (32.3): arriving mid-cycle, the decoder has heard him before his first chance. The
+human's median delay grows to 0.57 s as more of its calls follow overs it judged by a word gap.
+Between runs of different code the figures move by about ±4 QSO/h (the random paths change);
+the same code gives the same figures.
 
 What the trace showed on the way, each a rule the operator follows and the code had not:
 the answer to our call taken as over at the word gap after our call (AGN? sent before his

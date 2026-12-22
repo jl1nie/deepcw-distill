@@ -25,8 +25,8 @@ export interface DemoDto {
   contest: boolean;
   my: string;
   wpm: number;
-  /** run: idle / calls / exchange; snp: tuning / hunt / calling / logged */
-  state: 'idle' | 'calls' | 'exchange' | 'tuning' | 'hunt' | 'calling' | 'logged';
+  /** run: idle / calls / exchange; snp: tuning / finding / hunt / calling / logged */
+  state: 'idle' | 'calls' | 'exchange' | 'tuning' | 'finding' | 'hunt' | 'calling' | 'logged';
   stats: { qsos: number; busts: number; corrections: number; agn: number; partials: number; cq: number; exch_wrong: number; st_asks: number; exch_lost: number };
   sending: Sent | null;
   sends: Sent[];

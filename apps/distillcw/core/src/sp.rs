@@ -32,11 +32,13 @@
 //! when the state is missing; a QSO counts when he had answered us and the state we logged is
 //! his. We move on once his TU after a QSO has been heard, after 3 calls lost or 45 s, and take 5-10 s to find the next runner.
 //!
-//! The search is not simulated: when our 5-10 s of tuning end, the next runner is put on our
-//! pitch and starts his first CQ 0.5-3 s later (`Runner::new`, `Phase::Invite`), as if a
-//! skimmer had shown where he calls CQ and we tuned there as he began. We never arrive in the
-//! middle of his QSO or his CQ, nor after he has moved: QSO/h here are for the pounce, an upper
-//! bound for S&P on the air (results.md, Search and pounce). Every `When` arrives alike.
+//! Arriving from a spot: when our 5-10 s of tuning end, the next runner has been on the air for
+//! 5-40 s already (his CQs and QSOs with the others run from then, `Runner::step`), so we land
+//! anywhere in his cycle and hear nothing he sent before. The spot gives his frequency to 0.1
+//! kHz: he is up to 50 Hz off our pitch. The decoder modes find his carrier first (`Ours::Find`,
+//! `find_him`: the one keyed most around our pitch) and lock the channel there; the human and
+//! the oracle hear him anywhere in the passband. His call is known (the spot). Not simulated:
+//! the spot's delay, runners that have moved, choosing which spot to go to.
 
 use std::str::FromStr;
 
@@ -171,7 +173,8 @@ impl Runner {
             let fd = r.uniform(0.05f64.ln(), 1.0f64.ln()).exp();
             Some(Fading::new(r, fd))
         };
-        let f = pitch.center + r.uniform(-20.0, 20.0);
+        // the spot gives his frequency to 0.1 kHz: tuned there, he is up to 50 Hz off our pitch
+        let f = pitch.center + r.uniform(-SPOT_HZ, SPOT_HZ);
         let n = r.below(6);
         let rivals = (0..n).map(|_| Rival::new(r, f)).collect();
         let cq = CQ[r.below(CQ.len())];
@@ -475,10 +478,17 @@ pub struct Stats {
     pub time_in: [f64; 4],
     pub left: [usize; 3],
     pub last_listen: f64,
+    /// the machine: runners whose carrier it did not find in `FIND_S`, found on another's
+    /// carrier (15 Hz or more from his), and the time to find him, s
+    pub not_found: usize,
+    pub wrong_lock: usize,
+    pub find_s: Vec<f64>,
 }
 
 enum Ours {
     Tuning { until: f64 },
+    /// tuned to the spot (the decoder modes): looking for his carrier near our pitch
+    Find,
     Hunt,
     /// our call went out, ending at `end`
     Calling { end: f64, agn: bool },
@@ -520,6 +530,8 @@ pub struct Sp {
     /// ±`PILE_HZ`, summed from our receiver's audio while he listens; and when it was last added to
     pile: Vec<f64>,
     pile_t: f64,
+    /// `Ours::Find`: each half second's carriers around our pitch (pile bins), newest last
+    find: Vec<Vec<bool>>,
     /// a chance being watched (trace)
     chance: Option<f64>,
     /// the human's ear (`When::Human`)
@@ -537,6 +549,19 @@ pub struct Sp {
     t: f64,
 }
 
+
+/// The spot's rounding (0.1 kHz): how far from our pitch the runner is once tuned to it.
+const SPOT_HZ: f64 = 50.0;
+/// Where the machine looks for him: our pitch ± this.
+const FIND_HZ: f64 = 70.0;
+/// It locks onto the carrier keyed in the most of the last `FIND_LOOKS` half seconds around our
+/// pitch, once that is this many and 1.5 times any other's (he keys more than his callers) ...
+const FIND_ON: usize = 8;
+const FIND_LOOKS: usize = 32;
+/// A carrier: this far (power ratio, 10 dB) over the half second's median in 2 Hz.
+const FIND_DB: f64 = 10.0;
+/// ... and gives up after this long.
+const FIND_S: f64 = STAY_S;
 
 /// The machine's pile map: bins of `PILE_BIN` Hz over ±`PILE_HZ` from his pitch.
 const PILE_BIN: f64 = 5.0;
@@ -623,6 +648,7 @@ impl Sp {
             unit_over: f64::NEG_INFINITY,
             pile: vec![0.0; 2 * PILE_N + 1],
             pile_t: f64::NEG_INFINITY,
+            find: vec![],
             chance: None,
             await_exch: None,
             ear: std::env::var("DISTILLCW_HUMAN").ok().and_then(|v| crate::demo::Human::parse(&v)).unwrap_or(crate::demo::Human { t: -15.0, sep: 40.0, cap: 6.0, miss: 0.3, flutter: 0.0 }),
@@ -865,7 +891,7 @@ impl Sp {
     pub fn listen(&mut self, e: &mut Engine) -> Result<(), Error> {
         let t = self.t;
         let k = match self.ours {
-            Ours::Tuning { .. } => 0,
+            Ours::Tuning { .. } | Ours::Find => 0,
             Ours::Hunt => 1,
             Ours::Calling { .. } => 2,
             Ours::Logged { .. } => 3,
@@ -878,7 +904,7 @@ impl Sp {
             // there then is others calling (our own transmission mutes the receiver: nothing then)
             let hint = self.unit_hint();
             let quiet = e.channels.first().and_then(|c| his_keying(c, hint)).is_some_and(|(off, _)| off >= 0.5);
-            if let Some(f) = self.runner.as_ref().map(|r| r.f) {
+            if let Some(f) = e.channels.first().map(|c| c.f) {
                 self.pile_t = t;
                 let x = e.recent_audio(crate::FS / 2);
                 if x.len() == crate::FS / 2 {
@@ -903,9 +929,22 @@ impl Sp {
         match self.ours {
             Ours::Tuning { until } => {
                 if t >= until {
-                    let run = Runner::new(&mut self.r, &self.world.pitch, t);
-                    e.set_single(run.f)?;
+                    // he has been running before we came: his CQs and QSOs go on from a time
+                    // 5-40 s back, and we land wherever in them we land (what was sent before
+                    // now is not heard)
+                    let t0 = ((t - self.r.uniform(5.0, 40.0)) * 10.0).round() / 10.0;
+                    let mut run = Runner::new(&mut self.r, &self.world.pitch, t0);
+                    // our calls to the last runner are not to him
+                    run.seen_ours = t;
+                    let mut tt = t0;
+                    while tt < t - 1e-6 {
+                        tt = ((tt + 0.1) * 10.0).round() / 10.0;
+                        run.step(&mut self.world, &mut self.r, tt, &self.my);
+                    }
                     self.runner = Some(run);
+                    self.find = vec![];
+                    // the oracle too calls only on overs ending after we came
+                    self.human.0 = t;
                     self.stats.runners += 1;
                     self.copied.clear();
                     self.end_word = [None, None];
@@ -913,6 +952,33 @@ impl Sp {
                     self.done_before = t;
                     self.since = t;
                     self.losses = 0;
+                    if matches!(self.when, When::Peek | When::Confirmed) {
+                        // the machine knows his call and the spot, not his pitch: it finds him
+                        // (the channel waits on our pitch meanwhile)
+                        e.set_single(self.world.pitch.center)?;
+                        self.ours = Ours::Find;
+                    } else {
+                        // the ear hears him anywhere in the passband
+                        e.set_single(self.world.pitch.center)?;
+                        self.ours = Ours::Hunt;
+                    }
+                }
+                return Ok(());
+            }
+            Ours::Find => {
+                if t - self.since > FIND_S {
+                    self.stats.not_found += 1;
+                    trace(|| format!("{t:7.2} his carrier not found"));
+                    return self.move_on(t);
+                }
+                if let Some(f) = self.find_him(e) {
+                    e.set_single(f)?;
+                    let truth = self.runner.as_ref().unwrap().f;
+                    trace(|| format!("{t:7.2} found at {f:.1} Hz (he is at {truth:.1})"));
+                    if (f - truth).abs() > 15.0 {
+                        self.stats.wrong_lock += 1;
+                    }
+                    self.stats.find_s.push(t - self.since);
                     self.ours = Ours::Hunt;
                 }
                 return Ok(());
@@ -1284,6 +1350,60 @@ impl Sp {
         false
     }
 
+    /// The machine tuned to the spot: each half second, the carriers within `FIND_HZ` of our
+    /// pitch (10 dB over the window's median, the highest within 15 Hz); his is
+    /// the one on in the most of the last `FIND_LOOKS` looks, once `FIND_ON` or more and 1.5 times
+    /// any other.
+    /// His pitch: that bin, refined between its neighbours.
+    fn find_him(&mut self, e: &Engine) -> Option<f64> {
+        if ((self.t * 10.0).round() as i64) % 5 != 0 {
+            return None;
+        }
+        let c = self.world.pitch.center;
+        let x = e.recent_audio(crate::FS / 2);
+        if x.len() < crate::FS / 2 {
+            return None;
+        }
+        let sp = pile_spectrum(&x, c);
+        let mut v = sp.clone();
+        v.sort_by(f64::total_cmp);
+        let floor = v[v.len() / 2];
+        let on: Vec<bool> = (0..sp.len())
+            .map(|i| {
+                let near = &sp[i.saturating_sub(3)..(i + 4).min(sp.len())];
+                let hz = (i as f64 - PILE_N as f64) * PILE_BIN;
+                hz.abs() <= FIND_HZ && sp[i] > floor * FIND_DB && near.iter().all(|&y| y <= sp[i])
+            })
+            .collect();
+        self.find.push(on);
+        if self.find.len() > FIND_LOOKS {
+            self.find.remove(0);
+        }
+        // a carrier moves a bin between looks (5 Hz bins): a look counts for a bin if it or a
+        // neighbour was on. He keys more than anyone around him (each of his QSOs, against one
+        // call and one exchange from each caller): the bin on in the most looks is his, once
+        // that is FIND_ON or more and half as many again as any bin 15 Hz or more from it
+        let n = 2 * PILE_N + 1;
+        let count = |i: usize| self.find.iter().filter(|l| l[i.saturating_sub(1)..(i + 2).min(n)].iter().any(|&b| b)).count();
+        let k: Vec<usize> = (0..n).map(count).collect();
+        let best = (0..n).max_by(|&a, &b| k[a].cmp(&k[b]).then(sp[a].total_cmp(&sp[b])))?;
+        let other = (0..n).filter(|&i| (i as f64 - best as f64).abs() * PILE_BIN >= 15.0).map(|i| k[i]).max().unwrap_or(0);
+        trace(|| format!("{:7.2} find: {:+.0} Hz on {} looks, others {other}", self.t, (best as f64 - PILE_N as f64) * PILE_BIN, k[best]));
+        if k[best] < FIND_ON || 2 * k[best] < 3 * other {
+            return None;
+        }
+        // the strongest bin of the three over the looks so far: this look's spectrum
+        let i = (best.saturating_sub(1)..(best + 2).min(n)).max_by(|&a, &b| sp[a].total_cmp(&sp[b]))?;
+        let d = if i > 0 && i + 1 < n {
+            let (a, b, g) = (sp[i - 1].ln(), sp[i].ln(), sp[i + 1].ln());
+            let den = a - 2.0 * b + g;
+            if den < 0.0 { (0.5 * (a - g) / den).clamp(-0.5, 0.5) } else { 0.0 }
+        } else {
+            0.0
+        };
+        Some(c + (i as f64 - PILE_N as f64 + d) * PILE_BIN)
+    }
+
     fn lost(&mut self, t: f64) {
         self.done_before = t;
         self.lost_keep(t);
@@ -1319,6 +1439,7 @@ impl Sp {
     pub fn state_name(&self) -> &'static str {
         match self.ours {
             Ours::Tuning { .. } => "tuning",
+            Ours::Find => "finding",
             Ours::Hunt => "hunt",
             Ours::Calling { .. } => "calling",
             Ours::Logged { .. } => "logged",
