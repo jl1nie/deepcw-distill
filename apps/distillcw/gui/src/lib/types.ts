@@ -57,6 +57,9 @@ export interface SnpDto {
   delay: number | null;
   /** our last call to him: its pitch from his, Hz (moved away from the others calling him), and when, s */
   call_df: [number, number] | null;
+  /** the frequency we are on, kHz, and whether we came from a spot */
+  freq_khz: number;
+  by_spot: boolean;
 }
 
 /** A call or fragment of the current round (the picker's view). conf is 0..1. */

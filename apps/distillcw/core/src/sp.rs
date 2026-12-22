@@ -4,8 +4,8 @@
 //! The runner (`Runner`): a W/VE station as RBN heard the runners on the contest weekend
 //! (`Contest::snr` with no shift, `Contest::wpm`), on our pitch within 20 Hz (we tuned to him).
 //! He sends a CQ (`CQ TEST W1XX`, `TEST W1XX`, ...: one style each) or, after a QSO, a TU
-//! (`TU W1XX TEST`, `TU W1XX` or `TU`: always a TU), then listens. Other JA stations (`Rival`, 0-5 waiting when we
-//! arrive, more now and then) each call with probability 0.8, spread over 150 Hz either side of
+//! (`TU W1XX TEST`, `TU W1XX` or `TU`: always a TU), then listens. Other JA stations (`Rival`, 1-5 waiting at first,
+//! more now and then, never none) each call with probability 0.8, spread over 150 Hz either side of
 //! him (each where he habitually calls, ±20 Hz), as our human
 //! does: ready as the word that ends his over comes (`Sp::invites`), 0.1-0.3 s after its last
 //! element (`REACT`); past a word gap (10 of his units) when nothing he sent says it ends. He answers once every call heard has ended, 0.2-0.4
@@ -159,6 +159,8 @@ pub struct Runner {
     pub worked_us: bool,
     /// end of his last inviting over (the truth, for the record)
     pub te: f64,
+    /// on the band map (spotted)
+    pub spotted: bool,
 }
 
 const CQ: &[&str] = &["CQ TEST {c}", "TEST {c}", "{c} TEST", "CQ {c} TEST"];
@@ -183,7 +185,8 @@ impl Runner {
             Some(Fading::new(r, fd))
         };
         let f = pitch.center + r.uniform(-off, off);
-        let n = r.below(6);
+        // at peak time nobody runs to an empty band: 1-5 stations waiting for him
+        let n = 1 + r.below(5);
         let rivals = (0..n).map(|_| Rival::new(r, f)).collect();
         let cq = CQ[r.below(CQ.len())];
         let tu = TU[r.below(TU.len())];
@@ -207,11 +210,29 @@ impl Runner {
             seen_ours: t,
             worked_us: false,
             te: f64::NEG_INFINITY,
+            spotted: true,
         }
     }
 
     fn who(&self) -> String {
         format!("#R{}", self.call)
+    }
+
+    /// Our VFO moved up by `dv`: he and his callers sound `dv` lower.
+    fn shift(&mut self, dv: f64) {
+        self.f -= dv;
+        for rv in &mut self.rivals {
+            rv.f -= dv;
+        }
+    }
+
+    /// We tuned away: he goes on running without us (an answer to us is given up).
+    fn left(&mut self, t: f64) {
+        self.seen_ours = f64::INFINITY;
+        self.next_df = None;
+        if self.answering() == Some(Who::Us) {
+            self.phase = Phase::Invite { at: t + 3.0, tu: false };
+        }
     }
 
     fn over(&self, w: &mut World, r: &mut Rng, text: &str, t0: f64) -> f64 {
@@ -344,7 +365,8 @@ impl Runner {
 
     fn enter_listen(&mut self, w: &mut World, r: &mut Rng, te: f64, heard_after: f64) {
         self.te = te;
-        if r.random() < 0.3 {
+        // a new one now and then, and never none waiting (DISTILLCW_SP_EMPTY=1: may be none)
+        if r.random() < 0.3 || (self.rivals.is_empty() && std::env::var("DISTILLCW_SP_EMPTY").map_or(true, |v| v != "1")) {
             let rv = Rival::new(r, self.f);
             self.rivals.push(rv);
         }
@@ -368,12 +390,6 @@ impl Runner {
     fn drop_rival_calls(&mut self, w: &mut World, t: f64) {
         w.txs.retain(|x| !(x.who.starts_with("#C") && x.t0 > t));
         self.calls.retain(|c| c.t0 <= t);
-    }
-
-    /// Gone: his and his rivals' transmissions leave our receiver.
-    fn leave(&self, w: &mut World) {
-        let me = self.who();
-        w.txs.retain(|x| x.who != me && !x.who.starts_with("#C"));
     }
 }
 
@@ -498,6 +514,8 @@ pub struct Stats {
     /// the machine: runners it did not find in `FIND_S`, found on another's carrier (15 Hz or
     /// more from his), and the time to find him, s
     pub not_found: usize,
+    /// tuning: runners found already worked once their call was heard (a dupe, passed by)
+    pub dupes_passed: usize,
     pub wrong_lock: usize,
     pub find_s: Vec<f64>,
 }
@@ -529,6 +547,17 @@ pub struct Sp {
     pub alone: bool,
     pub my: String,
     pub runner: Option<Runner>,
+    /// the other runners on the band (`BAND_HZ` from 7.000 MHz), running whether we listen or
+    /// not; our VFO (Hz above 7.000 MHz, where our pitch sits) moves among them
+    band: Vec<Runner>,
+    pub vfo: f64,
+    /// how we find the next runner: from the spots (the band map: the nearest one not worked)
+    /// or, `tune`, by tuning up the band (down at its top) to the next one, whose call is heard
+    /// before we know he is worked
+    pub tune: bool,
+    sweep: f64,
+    /// tuning to a runner: VFO from, to, from when to when, and his call
+    tuning: Option<(f64, f64, f64, f64, String)>,
     pub stats: Stats,
     /// what we sent, and the QSOs logged (`ok`: he had answered us; `exch_ok`: his state)
     pub sends: Vec<Sent>,
@@ -583,6 +612,21 @@ pub struct Sp {
     t: f64,
 }
 
+
+/// The band (40 m in ARRL DX from Japan): W/VE runners from 7.000 MHz up, most below 7.030
+/// (the CW segment of the JA band plan; W/VE Extras from 7.000, Generals from 7.025), fewer to
+/// 7.045; `BAND_RUNNERS` of them at peak time, no two closer than `BAND_MIN_HZ`.
+const BAND_HZ: f64 = 45_000.0;
+const BAND_DENSE_HZ: f64 = 30_000.0;
+const BAND_RUNNERS: usize = 60;
+const BAND_MIN_HZ: f64 = 300.0;
+/// Tuning to the next runner: a second or two to start and settle, then this many seconds a
+/// kHz (turning the knob past the stations between); a spot's click is instant (the settling
+/// only).
+const TUNE_S_PER_KHZ: f64 = 0.6;
+const TUNE_SETTLE_S: (f64, f64) = (1.0, 2.0);
+/// How many runners are spotted (the band map shows them), the rest found only by tuning.
+const SPOTTED: f64 = 0.85;
 
 /// The spot's rounding (0.1 kHz): how far from our pitch the runner is once tuned to it
 /// (`Sp::alone`) ...
@@ -657,13 +701,20 @@ pub(crate) fn last_signal(ch: &crate::engine::Channel) -> f64 {
 
 impl Sp {
     pub fn new(seed: u64, my: &str, wpm: f64, when: When) -> Self {
-        let world = World::with_contest(seed, my, 0.0, 0, 0, vec![], Pitch::single(), Some(Contest::default()));
+        // the QRM is the band itself (the other runners and their callers), not the run demo's
+        // JA stations placed around us
+        let world = World::with_contest(seed, my, 0.0, 0, 0, vec![], Pitch::single(), Some(Contest { qrm: 0.0, ..Contest::default() }));
         Self {
             world,
             when,
             alone: false,
             my: my.into(),
             runner: None,
+            band: vec![],
+            vfo: 0.0,
+            tune: false,
+            sweep: 1.0,
+            tuning: None,
             stats: Stats::default(),
             sends: vec![],
             log: vec![],
@@ -700,9 +751,102 @@ impl Sp {
         self.t
     }
 
+    /// The runners on the band (`BAND_HZ`), each already running (his first over within 30 s),
+    /// and the first one to go to.
+    fn make_band(&mut self) {
+        let mut fs: Vec<f64> = vec![];
+        while fs.len() < BAND_RUNNERS {
+            let f = if self.r.random() < 0.7 { self.r.uniform(0.0, BAND_DENSE_HZ) } else { self.r.uniform(BAND_DENSE_HZ, BAND_HZ) };
+            if fs.iter().all(|&g| (g - f).abs() >= BAND_MIN_HZ) {
+                fs.push(f);
+            }
+        }
+        fs.sort_by(f64::total_cmp);
+        self.vfo = 0.0;
+        for fa in fs {
+            let mut run = Runner::new(&mut self.r, &self.world.pitch, 0.0, 0.0);
+            run.shift(-(fa - self.vfo));
+            run.phase = Phase::Invite { at: self.r.uniform(0.0, 30.0), tu: false };
+            run.seen_ours = f64::INFINITY;
+            run.spotted = self.r.random() < SPOTTED;
+            self.band.push(run);
+        }
+        self.next_runner(0.0);
+    }
+
+    /// The frequency we are on, kHz (7000 + our VFO; the runner we are on is within
+    /// `ZERO_BEAT_HZ` of it).
+    pub fn freq_khz(&self) -> f64 {
+        7000.0 + self.vfo / 1000.0
+    }
+
+    /// Where a runner is on the band, Hz above 7.000 MHz.
+    fn fa(&self, run: &Runner) -> f64 {
+        run.f - self.world.pitch.center + self.vfo
+    }
+
+    /// The VFO to `v`: every station moves by as much.
+    fn retune_to(&mut self, v: f64) {
+        let dv = v - self.vfo;
+        if dv == 0.0 {
+            return;
+        }
+        self.vfo = v;
+        self.world.shift(dv);
+        for run in self.band.iter_mut().chain(self.runner.as_mut()) {
+            run.shift(dv);
+        }
+    }
+
+    /// Choose the next runner and start tuning to him: from the spots the nearest one spotted
+    /// and not in our log; tuning, the next one up the band (down once at its top), worked or not
+    /// (his call tells).
+    fn next_runner(&mut self, t: f64) {
+        let worked = |c: &str, log: &[Qso]| log.iter().any(|q| q.call == c);
+        let fas: Vec<(f64, String, bool)> = self.band.iter().map(|r| (self.fa(r), r.call.clone(), r.spotted)).collect();
+        let pick = if self.tune {
+            let ahead = |dir: f64| fas.iter().filter(|x| (x.0 - self.vfo) * dir > BAND_MIN_HZ / 2.0).min_by(|a, b| ((a.0 - self.vfo) * dir).total_cmp(&((b.0 - self.vfo) * dir))).cloned();
+            match ahead(self.sweep) {
+                Some(x) => Some(x),
+                None => {
+                    self.sweep = -self.sweep;
+                    ahead(self.sweep)
+                }
+            }
+        } else {
+            let near = |all: bool| fas.iter().filter(|x| (all || x.2) && !worked(&x.1, &self.log)).min_by(|a, b| (a.0 - self.vfo).abs().total_cmp(&(b.0 - self.vfo).abs())).cloned();
+            near(false).or_else(|| near(true))
+        };
+        let Some((fa, call, _)) = pick else {
+            self.ours = Ours::Tuning { until: t + 10.0 };
+            return;
+        };
+        // zero-beaten by the operator (or, alone, as the spot rounds it)
+        let off = if self.alone { SPOT_HZ } else { ZERO_BEAT_HZ };
+        let to = fa + self.r.uniform(-off, off);
+        let settle = self.r.uniform(TUNE_SETTLE_S.0, TUNE_SETTLE_S.1);
+        let dur = settle + if self.tune { TUNE_S_PER_KHZ * (to - self.vfo).abs() / 1000.0 } else { 0.0 };
+        // from a spot the rig jumps there at once (a click on the band map); tuning, the band
+        // slides by
+        let from = if self.tune { self.vfo } else { to };
+        self.tuning = Some((from, to, t, t + dur, call));
+        self.ours = Ours::Tuning { until: t + dur };
+    }
+
     /// Advance 0.1 s: the receiver audio and our sidetone (as `Demo::audio`).
     pub fn audio(&mut self) -> (Vec<f32>, Vec<f32>) {
         self.t = ((self.t + 0.1) * 10.0).round() / 10.0;
+        if self.band.is_empty() && self.runner.is_none() {
+            self.make_band();
+        }
+        // tuning: the VFO moves on to him over the tuning time (the band slides by)
+        if let Some((from, to, t0, t1, _)) = self.tuning.clone() {
+            let k = ((self.t - t0) / (t1 - t0).max(0.1)).clamp(0.0, 1.0);
+            self.retune_to(from + (to - from) * k);
+        }
+        for run in &mut self.band {
+            run.step(&mut self.world, &mut self.r, self.t, &self.my);
+        }
         if let Some(run) = self.runner.as_mut() {
             let te = run.te;
             run.step(&mut self.world, &mut self.r, self.t, &self.my);
@@ -1033,21 +1177,21 @@ impl Sp {
         match self.ours {
             Ours::Tuning { until } => {
                 if t >= until {
-                    // he has been running before we came: his CQs and QSOs go on from a time
-                    // 5-40 s back, and we land wherever in them we land (what was sent before
-                    // now is not heard)
-                    let t0 = ((t - self.r.uniform(5.0, 40.0)) * 10.0).round() / 10.0;
-                    let off = if self.alone { SPOT_HZ } else { ZERO_BEAT_HZ };
-                    let mut run = Runner::new(&mut self.r, &self.world.pitch, t0, off);
+                    // on him: he has been running all along, and we land wherever in his CQs and
+                    // QSOs we land (what he sent before is not heard by the decoder)
+                    let Some((_, to, _, _, call)) = self.tuning.take() else {
+                        self.next_runner(t);
+                        return Ok(());
+                    };
+                    self.retune_to(to);
+                    let Some(i) = self.band.iter().position(|r| r.call == call) else {
+                        self.next_runner(t);
+                        return Ok(());
+                    };
+                    let mut run = self.band.remove(i);
+                    trace(|| format!("{t:7.2} arrive {} ({})", run.call, match run.phase { Phase::Invite { at, .. } => format!("next over at {at:.2}"), Phase::Listen { te, .. } => format!("listening since {te:.2}"), Phase::Answered { .. } => "answering".into() }));
                     // our calls to the last runner are not to him
                     run.seen_ours = t;
-                    let mut tt = t0;
-                    while tt < t - 1e-6 {
-                        tt = ((tt + 0.1) * 10.0).round() / 10.0;
-                        run.step(&mut self.world, &mut self.r, tt, &self.my);
-                    }
-                    // the band's QRM is where it is, not where our tuning puts it
-                    self.world.qrm_around = Some(run.f);
                     // tuned to the spot (or zero-beaten): the IF filter on our pitch
                     self.world.retune(None);
                     self.runner = Some(run);
@@ -1252,6 +1396,12 @@ impl Sp {
                         trace(|| format!("missed ({} {:.0} dB {:.0} wpm, over ended {te:.2}):\n    {}", run.call, run.snr, run.kp.wpm, w.join("\n    ")));
                         self.chance = None;
                     }
+                }
+                if go && self.log.iter().any(|q| q.call == call) {
+                    // tuning: his call heard, and he is in our log: a dupe, on to the next
+                    self.stats.dupes_passed += 1;
+                    trace(|| format!("{t:7.2} {call} is in the log: passed by"));
+                    return self.move_on(t);
                 }
                 if go {
                     if let Some((w, _, _)) = Self::last_over(&self.copied, self.done_before) {
@@ -1543,14 +1693,15 @@ impl Sp {
     }
 
     fn move_on(&mut self, t: f64) -> Result<(), Error> {
-        if let Some(run) = self.runner.take() {
-            run.leave(&mut self.world);
+        if let Some(mut run) = self.runner.take() {
+            run.left(t);
+            self.band.push(run);
         }
         self.human = (f64::NEG_INFINITY, self.r.uniform(REACT.0, REACT.1));
         self.human_at = None;
         self.units.clear();
         self.pile.iter_mut().for_each(|x| *x = 0.0);
-        self.ours = Ours::Tuning { until: t + self.r.uniform(5.0, 10.0) };
+        self.next_runner(t);
         Ok(())
     }
 

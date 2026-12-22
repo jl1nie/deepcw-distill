@@ -939,6 +939,14 @@ impl World {
         }
     }
 
+    /// S&P: our VFO moved up by `dv` Hz: every station's audio pitch moves down by as much
+    /// (transmissions under way too; ours, the sidetone, stays).
+    pub(crate) fn shift(&mut self, dv: f64) {
+        for tx in self.txs.iter_mut().filter(|x| !x.who.is_empty()) {
+            tx.f -= dv;
+        }
+    }
+
     /// Our own transmission in S&P: the stations we call do not stop for it (`put`'s).
     pub(crate) fn send_own(&mut self, text: &str, t0: f64, k: &Keying) -> f64 {
         let (env, _) = envelope(&mut self.r, text, k);
@@ -1216,7 +1224,11 @@ impl World {
                 }
             }
         }
-        for tx in &self.txs {
+        // S&P's band: stations far out of the IF filter are not heard (nor computed); FS is
+        // 3200 Hz, so a pitch over 1600 Hz would alias back into the passband
+        let fc = self.if_center.unwrap_or(self.pitch.center);
+        let reach = (2.0 * self.pitch.span).max(500.0) / 2.0 + 400.0;
+        for tx in self.txs.iter().filter(|x| x.who.is_empty() || (x.f - fc).abs() <= reach) {
             let a = tx.i0.max(self.pos);
             let b = (tx.i0 + tx.env.len()).min(i1);
             for i in a..b {
