@@ -28,7 +28,7 @@
 //! - `Peek`: the same, the copy completed by `StreamingDecoder::peek` while the carrier is off.
 //!   Answers are read from the decoder's copy (with the peek, but `Confirmed`) except by `Human`.
 //!
-//! We send `5NN ATT` (100 W in cut numbers) when he sends our call and a state, `AGN?` once
+//! We send `5NN ATT` (100 W in cut numbers; `Sp::power`) when he sends our call and a state, `AGN?` once
 //! when the state is missing; a QSO counts when he had answered us and the state we logged is
 //! his. We move on once his TU after a QSO has been heard, after 3 calls lost or 45 s, and take 5-10 s to find the next runner.
 
@@ -147,6 +147,11 @@ impl Neighbour {
         self.k = if self.k == 1 { 2 } else if r.random() < 0.67 { 1 } else { 0 };
         self.next = t1 + r.uniform(1.5, 3.5);
     }
+}
+
+/// A signal report in a word as copied (JA stations send 599 now and then).
+fn has_rst(w: &str) -> bool {
+    w.contains("5NN") || w.contains("599")
 }
 
 /// Another JA station calling the runner.
@@ -344,7 +349,7 @@ impl Runner {
                 None => {
                     let a = end + r.uniform(0.3, 0.6);
                     let rv = &self.rivals[i];
-                    let e = w.put(format!("#C{}", rv.call), "TU 5NN ATT", a, rv.f, rv.snr_us, &rv.kp.clone(), None, r);
+                    let e = w.put(format!("#C{}", rv.call), &format!("TU {}", contest::ja_exchange(&rv.call)), a, rv.f, rv.snr_us, &rv.kp.clone(), None, r);
                     self.phase = Phase::Answered { who: Who::Rival(i), end, tries, rival_end: Some(e), react };
                 }
                 Some(e) if t >= e + react => {
@@ -359,7 +364,7 @@ impl Runner {
                     let (t1, text) = (*t1, text.clone());
                     // wait for it to end
                     self.phase = Phase::Answered { who: Who::Us, end: t1.max(end), tries, rival_end: Some(t1), react };
-                    if text.contains("5NN") {
+                    if has_rst(&text) {
                         self.worked_us = true;
                     }
                     let _ = text;
@@ -572,6 +577,8 @@ pub struct Sp {
     /// Other W/VE runners heard near each runner, at least and at most (least <= most): their
     /// own draws, so the runners are the same whatever this is; (0, 0): none.
     pub nearby: (usize, usize),
+    /// what we send for our power
+    pub power: String,
     neighbours: Vec<Neighbour>,
     near_r: Rng,
     pub my: String,
@@ -685,6 +692,7 @@ impl Sp {
             when,
             callers: None,
             nearby: (0, 0),
+            power: Contest::default().power,
             neighbours: vec![],
             near_r: Rng::new(seed ^ 0x4e_a4b1),
             my: my.into(),
@@ -864,7 +872,7 @@ impl Sp {
     /// A word over (`Hunt`) after the last exchange in it (`5NN` and the word after: another's
     /// exchange run into his TU), his call and TEST read with a character wrong taken as such.
     fn his_words(words: &[String], call: &str) -> Vec<String> {
-        let from = words.iter().rposition(|w| w.contains("5NN")).map_or(0, |i| i + 2);
+        let from = words.iter().rposition(|w| has_rst(w)).map_or(0, |i| i + 2);
         // one letter off; not its start, which is the word still coming (TES is not TEST yet)
         let near = |w: &str, to: &str| w == to || (w.len() + 1 >= to.len() && !to.starts_with(w) && crate::demo::edit_distance(w, to) <= 1);
         // his call run into the word before it (TUW1XX): two words; its end alone (its start
@@ -897,7 +905,7 @@ impl Sp {
     }
 
     fn invites(words: &[String], call: &str, off_units: f64, end_word: Option<&str>) -> bool {
-        if words.is_empty() || words.iter().any(|w| w.contains("5NN")) {
+        if words.is_empty() || words.iter().any(|w| has_rst(w)) {
             return false;
         }
         let pos_call = words.iter().position(|w| w == call);
@@ -1048,7 +1056,7 @@ impl Sp {
                         let late = kq.is_some_and(|(off, _)| off > LATE_S);
                         // he answered another: the over before it invited, and ended so
                         if let Some((words, t_first, t_last)) = Self::last_over(&chars, self.done_before) {
-                            if words.iter().any(|w| w.contains("5NN")) && !words.iter().any(|w| w == "TU") {
+                            if words.iter().any(|w| has_rst(w)) && !words.iter().any(|w| w == "TU") {
                                 if let Some((prev, _, _)) = Self::last_over(&chars.iter().filter(|x| x.t < t_first).cloned().collect::<Vec<_>>(), self.done_before - 30.0) {
                                     self.learn(&prev, &call);
                                 }
@@ -1062,7 +1070,7 @@ impl Sp {
                         // runner's); once heard (a word with 5NN and the one after it, all after
                         // what we have dealt with) the runner's TU follows it
                         if let Some(t0) = self.await_exch {
-                            if let Some(i) = all.iter().rposition(|x| x.0.contains("5NN")).filter(|&i| i + 1 < all.len()) {
+                            if let Some(i) = all.iter().rposition(|x| has_rst(&x.0)).filter(|&i| i + 1 < all.len()) {
                                 self.done_before = all[i + 1].1;
                                 self.await_exch = None;
                             } else if t - t0 >= 8.0 {
@@ -1071,7 +1079,7 @@ impl Sp {
                         }
                         // each of his words with the time of the copied word it came from (a word
                         // split in two gives both its time)
-                        let from = all.iter().rposition(|x| x.0.contains("5NN")).map_or(0, |i| i + 2).min(all.len());
+                        let from = all.iter().rposition(|x| has_rst(&x.0)).map_or(0, |i| i + 2).min(all.len());
                         let mut ws: Vec<(String, f64)> = all[from..]
                             .iter()
                             .flat_map(|(w, tw)| Self::his_words(std::slice::from_ref(w), &call).into_iter().map(move |x| (x, *tw)))
@@ -1219,7 +1227,7 @@ impl Sp {
                     // before 5NN is not that: no call there)
                     let whole = |ws: &[String]| {
                         ws.iter().position(|w| Self::is_mine(w, &my)).is_some_and(|i| ws[i + 1..].iter().any(|w| contest::STATES.contains(&w.as_str())))
-                            || ws.windows(2).any(|p| p[1].contains("5NN") && p[0].len() >= 4 && crate::demo::is_call(&p[0], &my) && !Self::is_mine(&p[0], &my))
+                            || ws.windows(2).any(|p| has_rst(&p[1]) && p[0].len() >= 4 && crate::demo::is_call(&p[0], &my) && !Self::is_mine(&p[0], &my))
                     };
                     Self::last_over(&copied, after).filter(|o| {
                         off.is_some_and(|(off, unit)| {
@@ -1272,7 +1280,7 @@ impl Sp {
                                 exch_ok: st == run.qth,
                                 exch: st,
                             };
-                            let text = if exact { "5NN ATT".to_string() } else { format!("{my} 5NN ATT") };
+                            let text = if exact { format!("5NN {}", self.power) } else { format!("{my} 5NN {}", self.power) };
                             let end = self.send(&text, t + OUR_REACT_S);
                             self.log.push(q);
                             self.ours = Ours::Logged { end };
@@ -1290,7 +1298,7 @@ impl Sp {
                     if self.runner.as_ref().unwrap().answering() == Some(Who::Us) && !agn {
                         self.stats.wins += 1;
                     }
-                } else if words.iter().any(|w| w.contains("5NN")) {
+                } else if words.iter().any(|w| has_rst(w)) {
                     // another was answered: his exchange, then the runner's TU
                     self.done_before = t_last;
                     self.await_exch = Some(t);

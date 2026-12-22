@@ -68,6 +68,9 @@ enum Source {
         /// S&P: other runners near the one we are on, least and most
         #[serde(default)]
         nearby: Option<(usize, usize)>,
+        /// the contest: what we send for our power (empty: ATT)
+        #[serde(default)]
+        power: String,
     },
 }
 
@@ -107,8 +110,8 @@ impl Session {
         let source: Source = serde_json::from_str(source).map_err(err)?;
         let s: Settings = serde_json::from_str(settings).map_err(err)?;
         let (demo, band) = match source {
-            Source::Demo { seed, rate, wpm, few, contest, my, snp, peek, callers, nearby } => {
-                let d = if snp { DemoRun::snp(seed, wpm, &my, peek) } else { DemoRun::new(seed, rate, wpm, few, contest, &my, vec![], "made-up calls".into()) }.with_callers(callers).with_nearby(nearby);
+            Source::Demo { seed, rate, wpm, few, contest, my, snp, peek, callers, nearby, power } => {
+                let d = if snp { DemoRun::snp(seed, wpm, &my, peek) } else { DemoRun::new(seed, rate, wpm, few, contest, &my, vec![], "made-up calls".into()) }.with_callers(callers).with_nearby(nearby).with_power(&power);
                 (Some(d), Some(DemoRun::band(few || contest)))
             }
             Source::Wav | Source::Device => (None, None),

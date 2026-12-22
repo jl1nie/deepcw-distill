@@ -137,6 +137,13 @@ pub fn my_call(s: &str) -> String {
     if c.is_empty() { DEFAULT_MY_CALL.into() } else { c }
 }
 
+/// Our power as the operator typed it, as the contest demo sends it: upper case, letters and
+/// digits only, 5 at most; "ATT" when nothing is left.
+pub fn my_power(s: &str) -> String {
+    let p: String = s.to_ascii_uppercase().chars().filter(char::is_ascii_alphanumeric).take(5).collect();
+    if p.is_empty() { crate::contest::Contest::default().power } else { p }
+}
+
 /// The demo as the GUI runs it, and whether it is the few-caller one worked in single mode.
 pub struct DemoRun {
     pub d: Box<Demo>,
@@ -167,6 +174,18 @@ impl DemoRun {
         match self.sp.as_mut() {
             Some(sp) => sp.callers = Some((lo, hi)),
             None => self.d.world.set_callers(lo, hi),
+        }
+        self
+    }
+
+    /// The contest: what we send for our power, as typed (`my_power`).
+    pub fn with_power(mut self, power: &str) -> Self {
+        let p = my_power(power);
+        if let Some(sp) = self.sp.as_mut() {
+            sp.power = p.clone();
+        }
+        if let Some(c) = self.d.op.contest.as_mut() {
+            c.power = p;
         }
         self
     }

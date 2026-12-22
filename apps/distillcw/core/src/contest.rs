@@ -80,6 +80,40 @@ fn from_bins(r: &mut Rng, bins: &[(f64, f64, f64)]) -> f64 {
     r.uniform(last.0, last.1)
 }
 
+/// What JA stations send for their power, by the powers their licences allow: (share %, the
+/// forms with their shares). The shares are guesses, not from logs. No form is a state's
+/// abbreviation (`STATES`): 20 W as UT and 90 W as NT are left out.
+const JA_POWER: &[(f64, &[(&str, f64)])] = &[
+    (40.0, &[("ATT", 60.0), ("1TT", 25.0), ("100", 15.0)]),
+    (25.0, &[("KW", 50.0), ("1KW", 25.0), ("ATTT", 15.0), ("K", 10.0)]),
+    (15.0, &[("5TT", 50.0), ("ETT", 25.0), ("500", 25.0)]),
+    (10.0, &[("2TT", 50.0), ("200", 30.0), ("UTT", 20.0)]),
+    (7.0, &[("5T", 50.0), ("ET", 25.0), ("50", 25.0)]),
+    (3.0, &[("1T", 40.0), ("AT", 30.0), ("10", 30.0)]),
+];
+
+/// A JA station's exchange, "5NN KW" and the like (599 one time in ten): always the same for a
+/// call, and drawn from the call alone, so no other draw of the simulation moves.
+pub fn ja_exchange(call: &str) -> String {
+    fn draw<T: Copy>(r: &mut Rng, v: impl Iterator<Item = (T, f64)> + Clone) -> T {
+        let mut u = r.random() * v.clone().map(|x| x.1).sum::<f64>();
+        let mut last = None;
+        for (x, w) in v {
+            last = Some(x);
+            if u < w {
+                break;
+            }
+            u -= w;
+        }
+        last.expect("something to draw")
+    }
+    // FNV-1a
+    let mut r = Rng::new(call.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3)));
+    let forms = draw(&mut r, JA_POWER.iter().map(|x| (x.1, x.0)));
+    let power = draw(&mut r, forms.iter().copied());
+    format!("{} {power}", if r.random() < 0.1 { "599" } else { "5NN" })
+}
+
 /// The scenario's settings.
 #[derive(Debug, Clone)]
 pub struct Contest {
@@ -290,5 +324,23 @@ mod tests {
         let mut w: Vec<f64> = (0..20000).map(|_| c.wpm(&mut r)).collect();
         w.sort_by(f64::total_cmp);
         assert!((w[10000] - 29.5).abs() < 1.0, "{}", w[10000]);
+    }
+
+    #[test]
+    fn ja_exchanges_vary_by_station() {
+        let mut n = std::collections::HashMap::new();
+        for i in 0..20000 {
+            let call = format!("JA{}{:03}", i % 10, i);
+            let x = ja_exchange(&call);
+            assert_eq!(x, ja_exchange(&call));
+            let (rst, p) = x.split_once(' ').unwrap();
+            assert!(!STATES.contains(&p), "{p} is a state");
+            *n.entry(rst.to_string()).or_insert(0) += 1;
+            *n.entry(p.to_string()).or_insert(0) += 1;
+        }
+        let share = |k: &str| n[k] as f64 / 20000.0;
+        assert!((share("599") - 0.1).abs() < 0.02 && (share("ATT") - 0.24).abs() < 0.02 && (share("KW") - 0.125).abs() < 0.02, "{n:?}");
+        // every form turns up, and the two reports
+        assert_eq!(n.len(), JA_POWER.iter().map(|x| x.1.len()).sum::<usize>() + 2);
     }
 }

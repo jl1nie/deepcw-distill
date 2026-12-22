@@ -54,6 +54,9 @@ enum Source {
         /// S&P: other runners near the one we are on, least and most
         #[serde(default)]
         nearby: Option<(usize, usize)>,
+        /// the contest: what we send for our power (empty: ATT)
+        #[serde(default)]
+        power: String,
     },
 }
 
@@ -225,8 +228,8 @@ impl Input {
                 Input::Wav { r: WavReader::open(path).map_err(|e| format!("{path}: {e}"))?, speed: *speed }
             }
             Source::Device { name } => Input::Device { name: name.clone() },
-            Source::Demo { seed, wpm, speed, snp: true, peek, my, callers, nearby, .. } => Input::Demo { d: DemoRun::snp(*seed, *wpm, my, *peek).with_callers(*callers).with_nearby(*nearby), speed: *speed },
-            Source::Demo { seed, rate, wpm, speed, few, contest, my, callers, .. } => {
+            Source::Demo { seed, wpm, speed, snp: true, peek, my, callers, nearby, power, .. } => Input::Demo { d: DemoRun::snp(*seed, *wpm, my, *peek).with_callers(*callers).with_nearby(*nearby).with_power(power), speed: *speed },
+            Source::Demo { seed, rate, wpm, speed, few, contest, my, callers, power, .. } => {
                 // real callsigns from JTDX's ALLCALL7.TXT when it is installed
                 let path = find_allcall7();
                 let calls = path.as_ref().and_then(|p| load_callsigns(p).ok()).unwrap_or_default();
@@ -234,7 +237,7 @@ impl Input {
                     Some(p) if !calls.is_empty() => format!("{} calls from {}", calls.len(), p.display()),
                     _ => "made-up calls (ALLCALL7.TXT not found)".into(),
                 };
-                Input::Demo { d: DemoRun::new(*seed, *rate, *wpm, *few, *contest, my, calls, calls_from).with_callers(*callers), speed: *speed }
+                Input::Demo { d: DemoRun::new(*seed, *rate, *wpm, *few, *contest, my, calls, calls_from).with_callers(*callers).with_power(power), speed: *speed }
             }
         })
     }

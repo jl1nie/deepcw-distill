@@ -166,7 +166,7 @@ to practise reading a pileup.
   Canadian provinces and territories, and LB). The band has
   noise that rises and falls, static crashes, a fluttery signal now and then, and another JA
   station running near you. Worked with the single decoder; the log shows each state, and a
-  QSO with the wrong state is marked. You send `5NN ATT` (100 W), and `TU JL1NIE TEST` when you give your call. A state is taken when it
+  QSO with the wrong state is marked. You send `5NN ATT` (100 W; ⚙ My power), and `TU JL1NIE TEST` when you give your call. A state is taken when it
   fits the call's area or is heard twice; else the app asks `ST?` (three times at most).
 
 The QSO goes CQ → a caller's call → `CALL 5NN` → its report (`5NN TU`, `R 5NN`, …) →
@@ -197,7 +197,8 @@ Changes apply at the next Start.
 | Channels at most | 12 | The most channels open at once; set by Radio filter when that is on |
 | Demo: arrivals, my call, our speed, seed | 6/min, JL1NIE, 30 wpm, 0 | See section 6 |
 | Stations at once: Pileup, Single, Contest Run, Contest S&P | 1–10, 1–3, 2–5, 2–5 | The least and the most stations calling at the same time in each demo (30 at most). In the first three they call you: with a least of 0, as many as are waiting call, up to the most; with 1 or more, each round has a number between the two, and new stations come when too few are waiting. In S&P they are the other JA stations calling the runner besides you (0–0: you call alone) |
-| S&P: runners nearby | 2–4 | In S&P, how many other W/VE stations run within 70–250 Hz of the one you call (8 at most): a number drawn for each station you tune to |
+| My power | ATT | What you send for your power in the contest, after `5NN`. The other JA stations send theirs in many forms (`ATT`, `1TT`, `KW`, `5TT`, `2TT`, `5T`, …), each station always the same one, and one in ten sends `599` for `5NN` |
+| S&P: runners nearby | 1–4 | In S&P, how many other W/VE stations run within 70–250 Hz of the one you call (8 at most): a number drawn for each station you tune to |
 
 ## 8. Troubleshooting
 
