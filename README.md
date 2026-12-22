@@ -9,6 +9,9 @@ is about a quarter of DeepCW's size, decodes as the audio arrives (characters ab
 DeepCW on weak signals and in pileups. Every program runs it in int8 in pure Rust, on a PC, in
 a web browser or on a microcontroller.
 
+The decoder is the learnt model. The picker that suggests whom to work, and the demo's
+operator, are rules written by hand on top of what the decoder copies: they learn nothing.
+
 ## What is here
 
 | | What it does | Guide |
@@ -27,14 +30,17 @@ Every figure is from a simulation or a synthetic band, measured as described in
 
 | | DistillCW | For comparison |
 |---|---|---|
-| DX pileup, 10 callers at once (QSOs an hour, 30 runs of 10 minutes) | **176** | a modelled human operator 197; a perfect decoder 274; DeepCW's own decoder 55 |
-| Single, a few callers (60 runs) | **123** | human 129; perfect 137; DeepCW 38 |
-| Search and pounce in the ARRL DX from Japan, against 0-5 other JA callers (30 minutes × 6) | **51.3** with the peek; 55.3 finding each runner alone from his spot | human 61.0 |
+| DX pileup, 10 callers at once, callers who do not spread out on AGN? (QSOs an hour, 30 runs of 10 minutes) | **139** | a modelled human operator 160; a perfect decoder 262 |
+| Single, a few callers (60 runs) | **112** | human 126; perfect 145 |
+| A run in the ARRL DX CW from Japan, three other JA stations running nearby (valid QSOs an hour, 30 runs) | **97** | human 133; perfect 171 |
+| Search and pounce on a 40 m band of 60 W/VE runners, each with 1-5 other JA callers (15 runs) | **56** with the peek | human 68; perfect 80 |
 | Contest skimmer, 5 minutes of a synthetic ALL JA 40 m band | **89 of 89** runners spotted, 4 of 376 spots busted | |
 | Its speed on a Ryzen 7 3700X, 9 threads | **26 s** for the 5 minutes (11 times real time) | 0.4.0: 112 s |
 
-The pileup figures are DistillCW 0.3.0's (2026-12-19; our receiver is muted while we send, as
-on a rig); the S&P and skimmer figures are 0.4.2's. The model itself against DeepCW, one 12 s
+The demo figures are DistillCW 0.4.3's (2026-12-23; our receiver is muted while we send, as on
+a rig; the human model hears what the app hears and follows the same rules), the skimmer's
+0.4.2's. Under the earlier, easier conditions DeepCW's own decoder worked 55 QSOs an hour in
+the pileup and 38 in Single, against DistillCW's 176 and 123 (0.3.0). The model itself against DeepCW, one 12 s
 window per clip (2026-12-18):
 
 | | H0b | DeepCW |
@@ -49,7 +55,7 @@ window per clip (2026-12-18):
 ## Quick start
 
 **App**: download `DistillCW.exe` (Windows) or the `.dmg` (macOS, Apple Silicon) from the
-[latest release](https://github.com/jl1nie/deepcw-distill/releases/tag/distillcw-v0.4.2),
+[latest release](https://github.com/jl1nie/deepcw-distill/releases/tag/distillcw-v0.4.3),
 choose your sound card and press ▶ Start. Try Demo first to watch it work a simulated pileup.
 Or open [the web version](https://jl1nie.github.io/deepcw-distill/): the same engine and model,
 in the browser.
@@ -78,7 +84,7 @@ exact commands that made H0b (`models/s3/h0/cmd.sh`).
 
 ## Downloads
 
-The [DistillCW 0.4.2 release](https://github.com/jl1nie/deepcw-distill/releases/tag/distillcw-v0.4.2):
+The [DistillCW 0.4.3 release](https://github.com/jl1nie/deepcw-distill/releases/tag/distillcw-v0.4.3):
 
 | File | What it is |
 |---|---|
@@ -114,9 +120,10 @@ docs/en, docs/ja    documentation (English is the original; Japanese is a transl
 
 ## Status
 
-The current version is DistillCW 0.4.2 (2026-12-22): a C API for loggers, a search-and-pounce
-demo that calls on the decoder's peek, and the contest skimmer 2.5 times as fast on x86. The
-model has been H0b since 0.2.0. Every release, and how the models were made:
+The current version is DistillCW 0.4.3 (2026-12-23): the demo closer to a real band (other
+runners nearby, callers who do not spread out on AGN?, dupes, search and pounce among 60
+runners on 40 m) and the web version's sound in Firefox and on iPhone. 0.4.2 brought a C API for
+loggers and the contest skimmer 2.5 times as fast on x86. The model has been H0b since 0.2.0. Every release, and how the models were made:
 [CHANGELOG.md](CHANGELOG.md) and [training.md, section 4.2](docs/en/training.md#42-h0b-and-s1b-how-the-current-models-were-made).
 
 ## License and credits

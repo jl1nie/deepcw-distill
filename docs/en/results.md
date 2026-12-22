@@ -1005,6 +1005,136 @@ runner's first CQ (a fifth of the machine's calls came while he was not listenin
 model is the one that keeps no lapse of attention for 30 minutes; its perception (threshold,
 40 Hz/6 dB, knowing whose over it is and when it ends) was judged close to a good operator's.
 
+## The demos closer to a real band (2026-12-23)
+
+A user who runs contests watched the demo and wrote back: on the band several stations run on
+nearby frequencies, and in a pileup AGN? does not make the callers spread out. Both were true
+of the real band and not of the demo: one other JA station ran 120-230 Hz away now and then,
+and each round the callers were drawn afresh, so AGN? spread them by chance. These are things
+the simulation got wrong, not the decoder; and what the operator does about them is the
+picker's and the operator's rules, written by hand, not the learnt model. This section makes
+the band harder and then looks for the rules a skilled operator would use, from what is
+measured, not by trying rules at random. Every rule is given to the modelled human too, so that
+the app's distance from the human stays the decoder's alone.
+
+How it was measured: 10-minute runs (30 seeds for the pileup and the contest, 60 for Single,
+15 for S&P), the app's picker (`--reliable-first --no-twice`). A rule is compared on the same
+seeds with and without it (the paired difference and how many seeds it helps, leaves alone or
+hurts): the seed-to-seed spread (which callers, how strong) cancels, and 15 seeds tell more
+than 60 compared by their means.
+
+### The new conditions
+
+- **Callers with habits**: each caller has its own reaction to a CQ (0.6-1.7 s, the same ±0.1
+  s each round) and keenness (80% call again every round, the rest 50-90%); last round's
+  callers come first. AGN? no longer spreads them (`DISTILLCW_SHUFFLE=1`: as before).
+- **Other runners** (contest): three JA stations run 80-400 Hz from us (none closer than 60 Hz
+  to another), each with its own CQ-QSO cycle, half the time on; 70% of their CQs are answered
+  by a W/VE station, half of them stations of our own pool (busy with that QSO meanwhile).
+- **Dupes**: 1% of the stations worked call again 1-10 minutes later, worked as any QSO and not
+  counted (an assumption: no measurement of how often it happens was at hand).
+
+The conditions alone, before any new rule (QSO/h):
+
+| | Oracle, before → now | Human model | App |
+|---|---|---|---|
+| Pileup (30 seeds) | 274.0 → 261.6 | 201.0 → 160.0 | 171.6 → 138.6 |
+| Single (60) | 137.2 → 145.0 | 123.8 → 125.7 | 118.3 → 111.3 |
+| Contest (30) | 183.6 → 180.8 | 151.2 → 153.0 | 115.4 → 63.4 (26 busts, were 7) |
+
+The pileup is harder for everyone; the contest run is hard for the app alone. The human model
+and the oracle heard only the stations calling us, never the other runners (they work from the
+truth): they had nothing to be misled by. The decision log (`DISTILLCW_ROUNDLOG`, one JSON line
+per decision: what was copied, what was on the air, whom we picked) showed why the app fell: in
+379 of the 624 rounds with callers of ours none of them was copied, and in 368 of those the
+single decoder had locked onto another runner or a station calling him.
+
+### The contest: leave the stations that are not ours
+
+A frequency window would separate them (our callers sit at a median 29 Hz from our pitch, 83%
+within 100 Hz; the other runners' traffic at 235 Hz, 6% within 100 Hz): a ±80 Hz window gave
+101.8 QSO/h. It was dropped: a runner knows whom he can work from what they send, not from
+where they are, and a caller 150 Hz off is still his. The rule kept reads content:
+
+- **Not ours**: while we wait for callers, a station that sends CQ or TEST, or a call that is
+  no contact for us (a JA: not W/VE, 4 characters or more, 90% sure), is another runner or
+  answers one: the single decoder leaves it for the next station. **63.4 → 94.8 QSO/h, 12
+  busts**.
+- **Their run frequencies**: a skimmer over the whole passband runs beside the single decoder,
+  as a runner hears the band around him. Where it copies both a CQ/TEST and a JA call within 30
+  s it remembers a run frequency for 5 minutes; a W/VE call heard within 50 Hz of it is calling
+  that station, neither a call to us nor an answer in our QSO. **100.0 QSO/h, 8 busts**. It
+  costs CPU: the passband decoded too, about 4.5 times the single decoder alone.
+
+The human model then heard the other runners too (within the 500 Hz passband) and used the same
+two rules: 153.0 → 141.6 QSO/h, busts 1 → 5. Now human and app differ in how they copy alone.
+
+A rule tried and dropped: calls and states overheard in other runners' QSOs, used to take a
+caller's state without `ST?`. It never acted in 30 seeds (one pair learnt in 10 minutes at
+most: we transmit much of the time, and the state is the last word of an answer), and in a run
+it is the wrong idea anyway: a station we heard in our own QSO that calls again is a dupe.
+Overheard calls and states are an S&P tool (below).
+
+### Search and pounce: what an operator listens for
+
+- **His state, heard before calling**: from his exchanges with the others (`JA1XX 5NN MA`); an
+  answer to us that lost it is logged with it, and one that holds another state with it when it
+  was heard twice. Used 1-2 times in 15 seeds: AGN? was needed 6-7 times in 141 QSOs.
+- **His call, completed from its parts**: under fading an over gives `W1A`, the next `1AW`; the
+  letters heard are kept, and once all have been, a part is read as his call. The app used it
+  115 times in 15 seeds, the human model once (an ear copies a call whole or not at all). No
+  change in QSO/h (-0.8 ± 1.9); wrong states 5 → 3.
+- **He always sends TU after a QSO** (one style each: `TU W1XX TEST`, `TU W1XX` or `TU`; the
+  style `W1XX TEST`, with no TU, is gone). Then the app fell behind (-14.8 ± 5.0 against the
+  human, worse on 12 of 15 seeds): `TU W1XX` ends on his call, where nothing says the over
+  ends, and the app waited a word gap, while the human, who had heard him end so before, called
+  at once. The app had learnt the word his overs end with but did not use it; now it does, as
+  the ear does: **+2.8 ± 1.7 QSO/h** (better on 7 seeds, worse on 2).
+
+### Search and pounce on a band
+
+The runner used to appear on our pitch each time with the same QRM around him, and the next
+runner came after a fixed 5-10 s. Now the band is simulated:
+
+- **The band**: 60 W/VE runners from 7.000 to 7.045 MHz, 70% below 7.030 (the CW segment of the
+  JA band plan, 2025; W/VE Extras from 7.000, Generals from 7.025; the ARRL DX rules set no
+  contest frequencies), none closer than 300 Hz. Each runs all along with his own JA callers.
+- **Our VFO**: from a spot we go to the nearest runner not in the log (the call comes with the
+  spot) in 1-2 s and zero-beat him; every station moves with the VFO, so the neighbours and
+  their callers change from runner to runner. The run demo's QRM stations are off: the band is
+  the QRM. Stations far out of the IF filter are not computed. Tuning up the band instead (a
+  worked runner passed once his call is heard) is kept for measurement (`Sp::tune`).
+- We land anywhere in his cycle: of 70 arrivals, the runner's next over began a median 3.5 s
+  later (0.7-7.9 s for 10-90%), within 0.5 s in 3%.
+
+The first band had runners with nobody waiting: then only we call, and we win. With 1-5 JA
+stations waiting from the start and never none (`DISTILLCW_SP_EMPTY=1`: as before):
+
+| 15 seeds | Nobody waiting allowed | Never none | Paired change |
+|---|---|---|---|
+| Human model | 83.6 | 67.6 | -16.0 ± 10.6 |
+| App, peek | 81.2 | 56.4 | -24.8 ± 7.7 |
+| App - human | -2.4 ± 6.4 | -11.2 ± 5.6 | |
+
+With competition for every runner the decoder's distance from the ear shows again.
+
+### Every demo now
+
+| 10-minute runs | App | Human model | Perfect decoder | App / human |
+|---|---|---|---|---|
+| Pileup (30 seeds) | 138.6 | 160.0 | 261.6 | 87% |
+| Single (60) | 111.8 | 125.7 | 145.0 | 89% |
+| Contest run (30; valid QSOs: call and state right, no dupes) | 97.2 (7 busts) | 133.4 (4) | 171.2 (8) | 73% |
+| S&P on the band, the app with the peek (15) | 56.4 | 67.6 | 80.4 | 83% |
+
+The human model and the perfect decoder hear the other runners too and use the same rules (the
+perfect decoder's busts in the run come from them). The figures before this section were
+measured on the earlier conditions.
+
+Not simulated: a caller who sends a wrong call, callers zero-beaten on top of each other more
+often than our spread gives, conditions that change over the hours, how often stations really
+call twice (the dupe rate is assumed), and how many callers a W runner on 40 m really has.
+
 ## CoreS3: both sides of a QSO, and the caller after our CQ, without a tap (2026-12-19)
 
 The operator decides the CoreS3's station (design A: no switch mid-QSO), but the user found

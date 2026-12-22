@@ -6,7 +6,7 @@ Releases of DistillCW (the app, the contest skimmer, the C API and the model fil
 CoreS3 firmware. Measurements and their history are in [results.md](docs/en/results.md); how
 the models were made is in [training.md](docs/en/training.md), section 4.
 
-## Unreleased: in the web version since 2026-12-23
+## DistillCW 0.4.3 (2026-12-23)
 
 Same model (H0b). The demo is closer to a real contest, after a user's report from the band.
 The decoder is the learnt model; the picker that chooses whom to answer and the operator's
@@ -21,10 +21,14 @@ rules are written by hand, and these are what changed.
   calls, how keen it is) and calls again round after round, so a pileup stays a pileup.
 - **Dupes**: 1% of the stations worked call again 1-10 minutes later; they are worked as any QSO
   and not counted.
-- **Search and pounce**: the runner always sends TU after a QSO (`TU W1XX TEST`, `TU W1XX`,
-  `TU`); we learn his call from parts heard over several overs when fading cuts it, and his
-  state from his QSOs with others, as an operator who listens before calling does. Our call's
-  pitch, moved away from the other callers, is shown.
+- **Search and pounce on a band**: 60 W/VE runners on 7.000-7.045 MHz, each running all along
+  with 1-5 JA stations calling him. We go from a spot to the nearest one not worked, and the
+  band moves with us: his neighbours and their callers change from runner to runner. The
+  runner always sends TU after a QSO (`TU W1XX TEST`, `TU W1XX`, `TU`); we complete his call
+  from parts heard over several overs when fading cuts it, learn his state from his QSOs with
+  others and the word his overs end with, as an operator who listens before calling does. The
+  frequency we are on and our call's pitch from his (moved away from the other callers) are
+  shown.
 - **The web version plays sound in Firefox and on iPhone** (with the ring/silent switch on, too),
   and from the first tap when the demo starts by itself.
 

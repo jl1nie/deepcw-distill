@@ -10,7 +10,7 @@ transmitter or control the radio.
 ## 1. Install
 
 Download from the
-[release page](https://github.com/jl1nie/deepcw-distill/releases/tag/distillcw-v0.4.2).
+[release page](https://github.com/jl1nie/deepcw-distill/releases/tag/distillcw-v0.4.3).
 
 | System | File | Notes |
 |---|---|---|
@@ -120,6 +120,10 @@ short: callers start 0.4 s or more after we stop.
 
 ### The picker (Pick panel)
 
+The decoder is the learnt model; the picker is not. It is a set of rules written by hand
+(below), applied to what the decoder copied: it learns nothing, and a better picker is a
+change to these rules. The demo's virtual operator (section 6) uses the same rules.
+
 A *round* is one group of callers: with a sound card or a WAV file it starts at the first
 character after 1.6 s with nothing on the band. The panel lists the calls and fragments of
 the round in the order they came in, with the time since the round began, the frequency,
@@ -151,7 +155,13 @@ The picker only advises. Whom you work is up to you.
 
 The demo is a simulated DX pileup that the app works by itself, from nothing but what the
 decoder copies. Your call is JL1NIE unless you set another in ⚙ (My call). Use it to see how the skimmer and the picker behave, or
-to practise reading a pileup.
+to practise reading a pileup. What the operator does (whom to answer, when to send AGN? or a
+partial call, where to call) follows rules written by hand, as the picker does; only the
+copying is the learnt model.
+
+Callers behave as in a real pileup, not as dice thrown each round: each has habits of its own
+(how fast it answers a CQ, how keen it is to call again), and after AGN? or a partial call the
+same stations call again at about the same moment, so a pileup does not spread out by itself.
 
 - **Pileup**: 60 stations are waiting at the start, 6 more arrive each minute, and up to 10
   call at once; worked with the skimmer. Most callers are at your frequency (zero beat,
@@ -164,19 +174,34 @@ to practise reading a pileup.
   stations call (4 a minute by default, ⚙ Contest arrivals; up to 3 at once), at the speeds and strengths the Reverse Beacon
   Network shows for them in Japan, and send `5NN` and their state or province (the ARRL DX rules' list: 48 states, DC, the
   Canadian provinces and territories, and LB). The band has
-  noise that rises and falls, static crashes, a fluttery signal now and then, and another JA
-  station running near you. Worked with the single decoder; the log shows each state, and a
-  QSO with the wrong state is marked. You send `5NN ATT` (100 W), and `TU JL1NIE TEST` when you give your call. A state is taken when it
-  fits the call's area or is heard twice; else the app asks `ST?` (three times at most).
-- **Contest, S&P**: search and pounce instead of running. You tune from one W/VE runner to the
-  next as if from a spot, arrive anywhere in his cycle of CQs and QSOs, zero-beat him and call
-  him as his CQ ends, against 0-5 other JA stations calling him on pitches of their own (the
-  Log shows how many). The runner answers the call he copies clear first; we call where the
-  fewest callers were heard. With **Peek** ticked the app calls as soon as the decoder's peek
-  completes his CQ (about 0.2 s after he stops), otherwise once the final copy is out (0.5-1 s
-  later): compare the two. The Operator panel shows the state (tuning, waiting for his CQ to
-  end, called) and the QSOs an hour; [results.md](results.md) has the race measured against a
-  modelled human.
+  noise that rises and falls, static crashes and a fluttery signal now and then, and three
+  other JA stations run 80-400 Hz from you, each now and then answered by a W/VE station (some
+  of them stations that call you too, busy with that QSO meanwhile). Worked with the single
+  decoder; the log shows each state, and a QSO with the wrong state is marked. You send `5NN
+  ATT` (100 W), and `TU JL1NIE TEST` when you give your call. A state is taken when it fits
+  the call's area or is heard twice; else the app asks `ST?` (three times at most).
+  The single decoder leaves a station that sends CQ/TEST or a call that is no contact for you
+  (a JA), and a skimmer over the whole passband runs beside it, as a runner listens to the band
+  around him: where it hears another station's CQ and its JA call, it remembers that run
+  frequency, and a W/VE call heard there is calling that station, not you. 1% of the stations
+  you work call again 1-10 minutes later (a dupe): worked as any QSO, as most runners do, and
+  not counted.
+- **Contest, S&P**: search and pounce instead of running, on 40 m. The band from 7.000 to
+  7.045 MHz holds 60 W/VE runners (most below 7.030, the CW segment of the JA band plan; none
+  closer than 300 Hz), each running all along with 1-5 JA stations calling him on pitches of
+  their own, never none. You go from a spot to the nearest runner not yet worked (the call
+  comes with the spot) and zero-beat him; the band moves with you, so his neighbours and their
+  callers are other stations every time, and you land anywhere in his cycle of CQs and QSOs.
+  After a QSO he always sends TU (`TU W1XX TEST`, `TU W1XX` or `TU`). You call him as his CQ
+  or TU ends; he answers the call he copies clear first, and you call where the fewest callers
+  were heard (the waterfall and the TX line show how far from him, e.g. `◆ +80`). When fading
+  cuts his call, the parts heard over several overs complete it; his state is learnt from his
+  QSOs with the others too, so an answer whose state was lost is still logged. With **Peek**
+  ticked the app calls as soon as the decoder's peek completes his CQ (about 0.2 s after he
+  stops), otherwise once the final copy is out (0.5-1 s later): compare the two. The Operator
+  panel shows the frequency you are on (`spot → 7.023.40`), the runner, the state (tuning,
+  waiting for his CQ to end, called) and the QSOs an hour; [results.md](results.md) has the
+  race measured against a modelled human.
 
 The QSO goes CQ → a caller's call → `CALL 5NN` → its report (`5NN TU`, `R 5NN`, …) →
 `TU` (your call every 3–5 QSOs). If you send a call 1–2 characters off, that station sends
