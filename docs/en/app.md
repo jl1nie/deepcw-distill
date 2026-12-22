@@ -171,7 +171,7 @@ same stations call again at about the same moment, so a pileup does not spread o
 - On every demo's band the noise rises and falls, static crashes, and a caller flutters
   now and then (one in ten; in the contest, east-coast stations).
 - **Contest**: you run in the ARRL International DX CW contest from Japan. Only W/VE
-  stations call (4 a minute by default, ⚙ Contest arrivals; 2 to 5 at once, ⚙ Stations at once), at the speeds and strengths the Reverse Beacon
+  stations call (4 a minute by default, ⚙ Contest arrivals; 1 to 5 at once, ⚙ Stations at once), at the speeds and strengths the Reverse Beacon
   Network shows for them in Japan, and send `5NN` and their state or province (the ARRL DX rules' list: 48 states, DC, the
   Canadian provinces and territories, and LB). The band has
   noise that rises and falls, static crashes and a fluttery signal now and then, and three
@@ -188,7 +188,7 @@ same stations call again at about the same moment, so a pileup does not spread o
   not counted.
 - **Contest, S&P**: search and pounce instead of running, on 40 m. The band from 7.000 to
   7.045 MHz holds 60 W/VE runners (most below 7.030, the CW segment of the JA band plan; none
-  closer than 300 Hz), each running all along with 2-5 JA stations (⚙ Stations at once) calling him on pitches of
+  closer than 300 Hz), each running all along with 1-5 JA stations (⚙ Stations at once) calling him on pitches of
   their own. Around the one you call, 1 to 4 more W/VE runners are put 70-250 Hz away (⚙ S&P: runners
   nearby), closer than on the band itself. You go from a spot to the nearest runner not yet worked (the call
   comes with the spot) and zero-beat him; the band moves with you, so his neighbours and their
@@ -233,7 +233,7 @@ Changes apply at the next Start.
 | Detection threshold | 6 dB | How far over the noise a signal must be to get a channel |
 | Channels at most | 12 | The most channels open at once; set by Radio filter when that is on |
 | Demo: arrivals, my call, our speed, seed | 6/min, JL1NIE, 30 wpm, 0 | See section 6 |
-| Stations at once: Pileup, Single, Contest Run, Contest S&P | 1–10, 1–3, 2–5, 2–5 | The least and the most stations calling at the same time in each demo (30 at most). In the first three they call you: with a least of 0, as many as are waiting call, up to the most; with 1 or more, each round has a number between the two, and new stations come when too few are waiting. In S&P they are the other JA stations calling the runner besides you (0–0: you call alone) |
+| Stations at once: Pileup, Single, Contest Run, Contest S&P | 1–10, 1–3, 1–5, 1–5 | The least and the most stations calling at the same time in each demo (30 at most). In the first three they call you: with a least of 0, as many as are waiting call, up to the most; with 1 or more, each round has a number between the two, and new stations come when too few are waiting. In S&P they are the other JA stations calling the runner besides you (0–0: you call alone) |
 | My power | ATT | What you send for your power in the contest, after `5NN`. The other JA stations send theirs in many forms (`ATT`, `1TT`, `KW`, `5TT`, `2TT`, `5T`, …), each station always the same one, and one in ten sends `599` for `5NN` |
 | S&P: runners nearby | 1–4 | In S&P, how many other W/VE stations run within 70–250 Hz of the one you call (8 at most): a number drawn for each station you tune to |
 

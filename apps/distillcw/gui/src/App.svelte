@@ -29,11 +29,11 @@
   const CALLERS: { key: 'pileup' | 'single' | 'run' | 'snp' | 'nearby'; label: string; def: Range; min: number; max: number; title: string }[] = [
     { key: 'pileup', label: 'Pileup', def: [1, 10], min: 1, max: 30, title: 'Pileup (skimmer): stations calling us at once' },
     { key: 'single', label: 'Single', def: [1, 3], min: 1, max: 30, title: 'Single: stations calling us at once' },
-    { key: 'run', label: 'Contest Run', def: [2, 5], min: 1, max: 30, title: 'Contest, Run: W/VE stations calling us at once' },
-    { key: 'snp', label: 'Contest S&P', def: [2, 5], min: 0, max: 30, title: 'Contest, S&P: other JA stations calling the runner at once, besides us (0-0: we call alone)' },
+    { key: 'run', label: 'Contest Run', def: [1, 5], min: 1, max: 30, title: 'Contest, Run: W/VE stations calling us at once' },
+    { key: 'snp', label: 'Contest S&P', def: [1, 5], min: 0, max: 30, title: 'Contest, S&P: other JA stations calling the runner at once, besides us (0-0: we call alone)' },
     { key: 'nearby', label: 'S&P: runners nearby', def: [1, 4], min: 0, max: 8, title: 'Contest, S&P: other W/VE stations running within 250 Hz of the one we call' },
   ];
-  let callers = $state(Object.fromEntries(CALLERS.map((c) => [c.key, [...(saved.callersAtOnce?.[c.key] ?? c.def)]])) as Record<string, Range>);
+  let callers = $state(Object.fromEntries(CALLERS.map((c) => [c.key, [...(saved.stationsAtOnce?.[c.key] ?? c.def)]])) as Record<string, Range>);
   /** A range as typed, made whole: numbers from the field's least to its most, the other end moved along. */
   function fixRange(key: string, changed: 0 | 1) {
     const c = CALLERS.find((x) => x.key === key)!;
@@ -74,7 +74,7 @@
     invoke('set_volume', { v: muted ? 0 : volume });
   });
   $effect(() => {
-    localStorage.setItem('distillcw', JSON.stringify({ source, device, wavPath, speed, bw, thresh, maxCh, reset, lo, hi, rxPitch, rxWidth, wfHeight, volume, muted, output, demoRate, contestRate, ourWpm: demoWpm, demoSeed, demoFew, demoContest, demoSnp, demoPeek, demoMy, callersAtOnce: callers, demoPower }));
+    localStorage.setItem('distillcw', JSON.stringify({ source, device, wavPath, speed, bw, thresh, maxCh, reset, lo, hi, rxPitch, rxWidth, wfHeight, volume, muted, output, demoRate, contestRate, ourWpm: demoWpm, demoSeed, demoFew, demoContest, demoSnp, demoPeek, demoMy, stationsAtOnce: callers, demoPower }));
   });
 
   // ---- live state
