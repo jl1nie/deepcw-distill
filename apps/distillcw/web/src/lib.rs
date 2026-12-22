@@ -4,8 +4,8 @@
 //! time or faster), the audio in and out and the messages to the window live in
 //! `gui/src/web/worker.ts`, which calls this from a Web Worker.
 //!
-//! The model is the app's (H0b), as a `.dcwt` blob run by distillcw-tiny in float32: the same
-//! network as the app's ONNX, in pure Rust (the same text and QSOs as ONNX Runtime).
+//! The model is the app's (H0b), as a `.dcwt` blob run by distillcw-tiny in int8, as the app
+//! does: pure Rust, no ONNX Runtime.
 
 use std::sync::{Arc, OnceLock};
 

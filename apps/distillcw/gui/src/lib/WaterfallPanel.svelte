@@ -7,10 +7,12 @@
 
   interface Marker { id: number; f: number; pinned: boolean }
   let {
-    lo, hi, bw, markers, focus, running, height = $bindable(260), onpick, onfocus, truth = [], txing = false,
+    lo, hi, bw, markers, focus, running, height = $bindable(260), onpick, onfocus, truth = [], txing = false, ours = null,
   }: {
     lo: number; hi: number; bw: number; markers: Marker[]; focus: number | null; running: boolean;
     truth?: { call: string; f: number; snr: number }[]; txing?: boolean;
+    /** S&P: where our call went out (Hz on this scale) and how far from the runner */
+    ours?: { f: number; df: number } | null;
     height?: number; onpick: (f: number) => void; onfocus: (id: number) => void;
   } = $props();
 
@@ -143,6 +145,7 @@
           <span class="truth" style:left="{pct(s.f)}%" title="on the air (simulation): {s.call} {s.snr.toFixed(0)} dB">{s.call}</span>
         {/each}
         {#if txing}<div class="txbar">TX</div>{/if}
+        {#if ours}<span class="ours" style:left="{pct(ours.f)}%" title="Our call: {ours.df >= 0 ? '+' : ''}{ours.df.toFixed(0)} Hz from the runner, away from the others calling him">◆ {ours.df >= 0 ? '+' : ''}{ours.df.toFixed(0)}</span>{/if}
         {#if hoverX !== null}<div class="cursor" style:left="{pct(hoverX)}%"></div>{/if}
       </div>
       {#if !running}<div class="idle muted">stopped</div>{/if}
@@ -181,6 +184,7 @@
   .band.pinned span { background: rgba(52, 211, 153, 0.95); }
   .band.focus { border-color: #fff; background: rgba(255, 255, 255, 0.1); }
   .band.focus span { background: #fff; }
+  .ours { position: absolute; top: 3px; transform: translateX(-50%); font: 10px ui-monospace, Menlo, Consolas, monospace; color: #0f172a; background: #fb923c; padding: 0 3px; border-radius: 3px; pointer-events: none; white-space: nowrap; }
   .truth { position: absolute; bottom: 3px; transform: translateX(-50%); font: 10px ui-monospace, Menlo, Consolas, monospace; color: #cbd5e1; background: rgba(15, 23, 42, 0.75); padding: 0 3px; border-radius: 3px; pointer-events: none; white-space: nowrap; }
   .txbar { position: absolute; top: 0; left: 0; right: 0; height: 3px; background: #c2410c; box-shadow: 0 0 8px #c2410c; pointer-events: none; font-size: 0; }
   .cursor { position: absolute; top: 0; bottom: 0; border-left: 1px dashed rgba(255, 255, 255, 0.5); pointer-events: none; }

@@ -2,9 +2,11 @@
 
 [日本語](../ja/results.md)
 
-Where the models stand now. How each step got here is in
-[model_family_plan.md](model_family_plan.md) (2026-12-17 on) and, before that, in the Japanese
-notes ([docs/ja/notes.md](../ja/notes.md)); a full history is in preparation.
+Measurements of the models and of the DistillCW programs, each section dated; within a section
+the latest figures come last. How the models got here is in [training.md](training.md),
+section 4, and [model_family_plan.md](model_family_plan.md) (2026-12-17 on); before that, in the
+Japanese notes ([docs/ja/notes.md](../ja/notes.md)). What each release changed is in
+[CHANGELOG.md](../../CHANGELOG.md).
 
 ## Decode accuracy (2026-12-17)
 
@@ -819,6 +821,53 @@ cores busy on average, against 3.7 now). Without AVX2 (older Atoms such as the J
 would be slower than 0.4.0 (0.8 times). The spots differ by a few a band, as float32 and int8 do
 (a CQ mark, a spot 0.1 kHz off, one or two on only one side).
 
+### Speed on x86: threads, filters, SSSE3 (2026-12-22)
+
+Profiled on the Ryzen 7 3700X ([issue #1](https://github.com/jl1nie/deepcw-distill/issues/1)),
+then changed so that every result stays the same to the bit:
+
+- **Threads.** `Wide::run` gave each thread a fixed share of the 103 sub-bands, and the busy ones
+  sit together (7.010-7.040 MHz): 9 threads kept 3.7 cores busy. Each thread now takes the next
+  sub-band, the costliest of the last round first. `distillcw-skim` takes half the logical CPUs
+  by default and never all of them (`--threads` is held to all but one): a logger on the same PC
+  stalls when every core is busy.
+- **Int8 products.** A row of the weights against four input rows at once (`a` loaded and made
+  |a| once, one horizontal sum for the four). New paths, chosen at run time and each checked at
+  start-up against the plain products: SSSE3 with SSE4.1/4.2 (the Atoms without AVX2: J4125,
+  N5105, N6005) and AVX-VNNI (`vpdpbusd`: the N100; not run here, so the check guards it).
+  `DISTILLCW_SIMD=off|vnni|avx2|ssse3`.
+- **SiLU** after the feed-forward layers in eight (AVX2) or four (SSE4.1) lanes, the same
+  operations as distillcw-tiny's own `exp` (`set_silu`; without it, as on the CoreS3, nothing
+  changes).
+- **Filters.** The channel filter (`Steer`) and the sub-band filter compute eight outputs at
+  once, each with its own sum in its own order (`core/src/fir.rs`).
+
+The same three five-minute bands, 9 threads; the spots are the same line for line as before:
+
+| | 0.4.0 | before | now, SSSE3 | now, AVX2 |
+|---|---|---|---|---|
+| Time | 112-114 s | 62-69 s | 32-33 s | 27.5-27.8 s |
+| CPU time | 206-209 s | 236-253 s | 230-235 s | 195-197 s |
+
+On 3 threads (an N100 has 4 cores) the 1.5 minutes went from 35.5 s to 14.8 s with AVX2, 17.1 s
+with SSSE3 and 45 s with the plain products. Without AVX2 the skimmer is now 3.5 times as fast as
+0.4.0 (SSSE3 forced on this CPU). Built for x86-64-v3 as a whole (AVX2 and FMA everywhere) it
+ran 10% faster again with the same spots; the release stays built for plain x86-64.
+
+The channel filter's two mixers then turned a phasor each sample instead of calling `sin` and
+`cos` (restarted from the exact phase every block, so within about 1e-13), and its buffers and
+the noise estimate's are kept between calls. These are not bit-exact, but the spots of the three
+bands stayed the same line for line (runners 259 of 261, callers 792 of 1612, 19 busted of 1083
+spots), and 9 threads took 27.0-27.4 s: 1.5% less.
+
+Last, the other `exp`s: the attention's softmax (`set_exp`), the convolution module's GLU
+(`set_sigmoid`) and the SiLU after its depthwise convolution (`set_silu` again) run over whole
+slices in AVX2 or SSE4.1, with tiny's own `exp` (the same results to the bit over a million
+float bit patterns; without the hooks, as on the CoreS3, the code runs as before). The three
+bands, 9 threads, the same spots line for line: 25.7-26.1 s with AVX2 (CPU 179-180 s), 30.2-30.4
+s with SSSE3 (217-218 s). The polyphase filter bank on the calling thread is about 1% of the
+CPU, so it was left as it is.
+
 ### The apps on int8, without ONNX Runtime
 
 The app, the command line and the web version then left ONNX Runtime too: all run H0b's `.dcwt`
@@ -868,7 +917,26 @@ runners' levels and speeds; a CQ style each: `CQ TEST W1XX`, `TEST W1XX`, `W1XX 
 `CQ W1XX TEST`; after a QSO `TU W1XX TEST`, `TU W1XX`, `TU`, `W1XX TEST`) and 0-5 other JA
 stations waiting for him (more now and then), each calling with probability 0.8.
 
-Conditions (each a choice of the user's or set on his correction):
+Conditions (each a choice of the user's, or set on the user's correction):
+- **We arrive from a spot, anywhere in his cycle, and zero-beat him.** When our tuning ends (a
+  fixed 5-10 s after the last runner), the next runner has been on the air for 5-40 s already:
+  his CQs and QSOs with the others have run from then, so we may land in his QSO with another,
+  in his CQ or as he listens, and nothing sent before we came is heard. His call is known (the
+  spot). The operator zero-beats him by ear as usual before calling, so he is within ±10 Hz of
+  our pitch, where the decoder's channel sits (a rig's CW auto-tune does the same). Our calls are
+  placed relative to him, as zero-beating assumes.
+- **Alone** (`sp_run ... alone`): no operator. The spot gives his frequency to 0.1 kHz, so he is
+  up to 50 Hz off our pitch, and the machine finds him as an ear does: every station within 70
+  Hz is decoded at once (the skimmer), and he is the one whose copy holds the spotted call (one
+  letter off allowed) or a W's exchange (`5NN MA`; the JA callers send their power); that
+  channel is kept with its copy, and the rig is retuned to zero-beat him (by CAT), so the IF
+  filter is centred on him.
+- The strong QRM (another JA station 120-230 Hz away, now and then) is placed around the
+  runner, as on the band, not around our pitch.
+- The human and the oracle hear him anywhere in the passband (the human model knows which
+  transmission is his, but calls only once his call is heard). Not simulated: the spot's delay,
+  runners that have moved, which spot to go to. (Until 2026-12-22 the runner was put on our
+  pitch ±20 Hz and started his first CQ as we arrived.)
 - **Everyone hears the end as a human does.** A caller who expects the word that ends the over
   (TEST after the call, the call after TEST) sends 0.1-0.3 s after its last element, ready as
   it comes; past a word gap (10 units) when nothing says the over ends. The rivals, our human
@@ -899,19 +967,34 @@ Conditions (each a choice of the user's or set on his correction):
   1.5 units off (past the gap inside a letter: the others start 0.1-0.3 s after him, a letter's
   gap would let them in); a word's start is not taken for the word (TES is not TEST yet).
 
-30 minutes x 6 seeds each:
+30 minutes x 6 seeds each (Ryzen 7 3700X; the first column the arrival before 2026-12-22 on
+the same machine):
 
-| | QSO/h | chances | calls (of the chances) | won | delay (median) | answers not read |
-|---|---|---|---|---|---|---|
-| human (ear) | 60.0 | 501 | 442 (88%) | 42% | 0.29 s | 13 |
-| peek | **52.0** | 491 | 401 (82%) | 41% | 0.26 s | 14 |
-| confirmed | 27.3 | 558 | 304 (54%) | 29% | 0.94 s | 13 |
+| | QSO/h (CQ on arrival) | QSO/h | chances | calls | won | delay (median) | answers not read | QSO/h alone |
+|---|---|---|---|---|---|---|---|---|
+| human (ear) | 60.0 | 61.0 | 436 | 374 | 51% | 0.61 s | 11 | |
+| peek | 49.7 | **51.3** | 440 | 353 | 48% | 0.28 s | 18 | 55.3 |
+| confirmed | 27.3 | 44.0 | 449 | 275 | 51% | 0.93 s | 16 | 40.3 |
 
-The peek calls as soon as the human (0.26 s against 0.29 s) and wins as often; the rest of the
-gap is the chances it lets pass, mostly runners of -9 dB and under whose call the decoder does
-not read (the human model copies to -15 dB at 20 wpm). Without the peek most ends are read too
-late (0.94 s) and the QSOs halve. Between runs of different code the figures move by about ±4
-QSO/h (the random paths change); the same code gives the same figures.
+Arriving mid-cycle, the peek stays 10 QSO/h behind the human, as when the CQ began on our
+arrival; without the peek QSOs rise (44.0 against 27.3) as the decoder has heard him before his
+first chance. The human's median delay grows to 0.61 s as more of its calls follow overs it
+judged by a word gap.
+
+Alone, the machine does as well as zero-beaten (55.3 and 40.3 against 51.3 and 44.0: within
+the ±4 the paths move): the peek's found 245 of 250 runners, 7.6 s after arriving (median), 4
+of them on another's channel (15 Hz or more from his: a caller's copy that looked like his
+call). It had made 48.3 before two corrections: the strong QRM was placed around our pitch,
+so a runner tuned 50 Hz off could have it 70 Hz away (zero-beaten never under 110 Hz); and
+without retuning to zero-beat him, the callers 150 Hz on his far side sat on the IF filter's
+skirt, missing from the pile map, so the machine called on top of them (its win rate fell
+from 56% to 47% as he lay 0 to 50 Hz off; with the filter off it did not). Two finders on the
+carrier alone did worse: the carrier keyed most within 70 Hz over 16 s (39.3 QSO/h before the
+corrections: callers taken for him, weak runners missed), and that carrier tried and left when
+his call or exchange was not read there in 20 s (44.0 on 30 minutes x 3). (Chances count the
+overs ending while we wait in the hunt; alone, the machine also calls on the over in which it
+found him, so its calls can outnumber them.) Between runs of different code the figures move by
+about ±4 QSO/h (the random paths change); the same code gives the same figures.
 
 What the trace showed on the way, each a rule the operator follows and the code had not:
 the answer to our call taken as over at the word gap after our call (AGN? sent before his
@@ -921,6 +1004,161 @@ word, which the others' calls 0.1-0.3 s after the runner filled; calls on `TEST`
 runner's first CQ (a fifth of the machine's calls came while he was not listening). The human
 model is the one that keeps no lapse of attention for 30 minutes; its perception (threshold,
 40 Hz/6 dB, knowing whose over it is and when it ends) was judged close to a good operator's.
+
+## The demos closer to a real band (2026-12-23)
+
+A user who runs contests watched the demo and wrote back: on the band several stations run on
+nearby frequencies, and in a pileup AGN? does not make the callers spread out. Both were true
+of the real band and not of the demo: one other JA station ran 120-230 Hz away now and then,
+and each round the callers were drawn afresh, so AGN? spread them by chance. These are things
+the simulation got wrong, not the decoder; and what the operator does about them is the
+picker's and the operator's rules, written by hand, not the learnt model. This section makes
+the band harder and then looks for the rules a skilled operator would use, from what is
+measured, not by trying rules at random. Every rule is given to the modelled human too, so that
+the app's distance from the human stays the decoder's alone.
+
+How it was measured: 10-minute runs (30 seeds for the pileup and the contest, 60 for Single,
+15 for S&P), the app's picker (`--reliable-first --no-twice`). A rule is compared on the same
+seeds with and without it (the paired difference and how many seeds it helps, leaves alone or
+hurts): the seed-to-seed spread (which callers, how strong) cancels, and 15 seeds tell more
+than 60 compared by their means.
+
+### The new conditions
+
+- **Callers with habits**: each caller has its own reaction to a CQ (0.6-1.7 s, the same ±0.1
+  s each round) and keenness (80% call again every round, the rest 50-90%); last round's
+  callers come first. AGN? no longer spreads them (`DISTILLCW_SHUFFLE=1`: as before).
+- **Other runners** (contest): three JA stations run 80-400 Hz from us (none closer than 60 Hz
+  to another), each with its own CQ-QSO cycle, half the time on; 70% of their CQs are answered
+  by a W/VE station, half of them stations of our own pool (busy with that QSO meanwhile).
+- **Dupes**: 1% of the stations worked call again 1-10 minutes later, worked as any QSO and not
+  counted (an assumption: no measurement of how often it happens was at hand).
+
+The conditions alone, before any new rule (QSO/h):
+
+| | Oracle, before → now | Human model | App |
+|---|---|---|---|
+| Pileup (30 seeds) | 274.0 → 261.6 | 201.0 → 160.0 | 171.6 → 138.6 |
+| Single (60) | 137.2 → 145.0 | 123.8 → 125.7 | 118.3 → 111.3 |
+| Contest (30) | 183.6 → 180.8 | 151.2 → 153.0 | 115.4 → 63.4 (26 busts, were 7) |
+
+The pileup is harder for everyone; the contest run is hard for the app alone. The human model
+and the oracle heard only the stations calling us, never the other runners (they work from the
+truth): they had nothing to be misled by. The decision log (`DISTILLCW_ROUNDLOG`, one JSON line
+per decision: what was copied, what was on the air, whom we picked) showed why the app fell: in
+379 of the 624 rounds with callers of ours none of them was copied, and in 368 of those the
+single decoder had locked onto another runner or a station calling him.
+
+### The contest: leave the stations that are not ours
+
+A frequency window would separate them (our callers sit at a median 29 Hz from our pitch, 83%
+within 100 Hz; the other runners' traffic at 235 Hz, 6% within 100 Hz): a ±80 Hz window gave
+101.8 QSO/h. It was dropped: a runner knows whom he can work from what they send, not from
+where they are, and a caller 150 Hz off is still his. The rule kept reads content:
+
+- **Not ours**: while we wait for callers, a station that sends CQ or TEST, or a call that is
+  no contact for us (a JA: not W/VE, 4 characters or more, 90% sure), is another runner or
+  answers one: the single decoder leaves it for the next station. **63.4 → 94.8 QSO/h, 12
+  busts**.
+- **Their run frequencies**: a skimmer over the whole passband runs beside the single decoder,
+  as a runner hears the band around him. Where it copies both a CQ/TEST and a JA call within 30
+  s it remembers a run frequency for 5 minutes; a W/VE call heard within 50 Hz of it is calling
+  that station, neither a call to us nor an answer in our QSO. **100.0 QSO/h, 8 busts**. It
+  costs CPU: the passband decoded too, about 4.5 times the single decoder alone.
+
+The human model then heard the other runners too (within the 500 Hz passband) and used the same
+two rules: 153.0 → 141.6 QSO/h, busts 1 → 5. Now human and app differ in how they copy alone.
+
+A rule tried and dropped: calls and states overheard in other runners' QSOs, used to take a
+caller's state without `ST?`. It never acted in 30 seeds (one pair learnt in 10 minutes at
+most: we transmit much of the time, and the state is the last word of an answer), and in a run
+it is the wrong idea anyway: a station we heard in our own QSO that calls again is a dupe.
+Overheard calls and states are an S&P tool (below).
+
+### Search and pounce: what an operator listens for
+
+- **His state, heard before calling**: from his exchanges with the others (`JA1XX 5NN MA`); an
+  answer to us that lost it is logged with it, and one that holds another state with it when it
+  was heard twice. Used 1-2 times in 15 seeds: AGN? was needed 6-7 times in 141 QSOs.
+- **His call, completed from its parts**: under fading an over gives `W1A`, the next `1AW`; the
+  letters heard are kept, and once all have been, a part is read as his call. The app used it
+  115 times in 15 seeds, the human model once (an ear copies a call whole or not at all). No
+  change in QSO/h (-0.8 ± 1.9); wrong states 5 → 3.
+- **He always sends TU after a QSO** (one style each: `TU W1XX TEST`, `TU W1XX` or `TU`; the
+  style `W1XX TEST`, with no TU, is gone). Then the app fell behind (-14.8 ± 5.0 against the
+  human, worse on 12 of 15 seeds): `TU W1XX` ends on his call, where nothing says the over
+  ends, and the app waited a word gap, while the human, who had heard him end so before, called
+  at once. The app had learnt the word his overs end with but did not use it; now it does, as
+  the ear does: **+2.8 ± 1.7 QSO/h** (better on 7 seeds, worse on 2).
+
+### Search and pounce on a band
+
+The runner used to appear on our pitch each time with the same QRM around him, and the next
+runner came after a fixed 5-10 s. Now the band is simulated:
+
+- **The band**: 60 W/VE runners from 7.000 to 7.045 MHz, 70% below 7.030 (the CW segment of the
+  JA band plan, 2025; W/VE Extras from 7.000, Generals from 7.025; the ARRL DX rules set no
+  contest frequencies), none closer than 300 Hz. Each runs all along with his own JA callers.
+- **Our VFO**: from a spot we go to the nearest runner not in the log (the call comes with the
+  spot) in 1-2 s and zero-beat him; every station moves with the VFO, so the neighbours and
+  their callers change from runner to runner. The run demo's QRM stations are off: the band is
+  the QRM. Stations far out of the IF filter are not computed. Tuning up the band instead (a
+  worked runner passed once his call is heard) is kept for measurement (`Sp::tune`).
+- We land anywhere in his cycle: of 70 arrivals, the runner's next over began a median 3.5 s
+  later (0.7-7.9 s for 10-90%), within 0.5 s in 3%.
+
+The first band had runners with nobody waiting: then only we call, and we win. With 1-5 JA
+stations waiting from the start and never none (`DISTILLCW_SP_EMPTY=1`: as before):
+
+| 15 seeds | Nobody waiting allowed | Never none | Paired change |
+|---|---|---|---|
+| Human model | 83.6 | 67.6 | -16.0 ± 10.6 |
+| App, peek | 81.2 | 56.4 | -24.8 ± 7.7 |
+| App - human | -2.4 ± 6.4 | -11.2 ± 5.6 | |
+
+With competition for every runner the decoder's distance from the ear shows again.
+
+Then a user saw the app move its call far from every strong runner: it counted the spectral
+peaks around him while he sent too, and a strong runner's keying spreads tens of Hz either side.
+It now counts only while he listens, as the callers call only then (-1.2 ± 3.4 QSO/h alone:
+the gain is that the call no longer jumps away). The band got three more traits a contester
+knows: each runner listens through a filter 250-500 Hz wide (one each; flat over its middle
+60%, down 15 dB at its edge, deaf outside), the callers spread over ±100 Hz, we call within
+±60 Hz (inside the narrowest filter's flat part), and a runner is no louder than +15 dB in
+2500 Hz (the RBN draw reached about +27 dB; a JA ear on a modest antenna hears less):
+
+| 15 seeds | Before | After |
+|---|---|---|
+| Human model | 67.6 | 55.2 |
+| App, peek | 56.4 | 49.6 |
+| Perfect decoder | 80.4 | 71.6 |
+| App - human | -11.2 ± 5.6 | -5.6 ± 5.6 |
+
+The user still saw the app move far every time, and the reason was ours: the app's pile map was
+nearly always empty (the others call at once as his over ends, as we do, and our receiver is
+muted while we send: the human model hears no more then), and with an empty map the app placed
+its call from where the others had really called, a truth it never heard, at the far edge. Now
+one rule places every call, the app's, the human model's and the perfect decoder's, as a
+contester does: on his pitch unless a caller was heard within 40 Hz of it (he tells calls that
+far apart), else the nearest pitch within ±60 Hz with the fewest heard within 40 Hz; the app
+only from its own map, on his pitch when it is empty (-1.6 ± 3.5 QSO/h against the table above).
+
+### Every demo now
+
+| 10-minute runs | App | Human model | Perfect decoder | App / human |
+|---|---|---|---|---|
+| Pileup (30 seeds) | 138.6 | 160.0 | 261.6 | 87% |
+| Single (60) | 111.8 | 125.7 | 145.0 | 89% |
+| Contest run (30; valid QSOs: call and state right, no dupes) | 97.2 (7 busts) | 133.4 (4) | 171.2 (8) | 73% |
+| S&P on the band, the app with the peek (15) | 49.6 | 55.2 | 71.6 | 90% |
+
+The human model and the perfect decoder hear the other runners too and use the same rules (the
+perfect decoder's busts in the run come from them). The figures before this section were
+measured on the earlier conditions.
+
+Not simulated: a caller who sends a wrong call, callers zero-beaten on top of each other more
+often than our spread gives, conditions that change over the hours, how often stations really
+call twice (the dupe rate is assumed), and how many callers a W runner on 40 m really has.
 
 ## CoreS3: both sides of a QSO, and the caller after our CQ, without a tap (2026-12-19)
 

@@ -2,7 +2,7 @@
 
 [English](../en/model.md) ・ この文書は英語版（原本）の翻訳です（2026-12-22 の版）。
 
-蒸留したモデル（DistillCW 0.2.0 が使う H0b。または 0.1.0 の st96la_c）を使って、自分のソフトウェアで CW をデコードしたい開発者向けの説明です。モデルは普通の ONNX ファイルなので、ONNX Runtime が動く環境（Python、C/C++、C#、Rust、Java、JavaScript）ならどこでも使えます。モデルの外でしなければならない処理、つまりスペクトログラムの計算、雑音レベルの推定、ストリーミングの状態の受け渡し、CTC のデコードについて、作り直せるだけの詳しさで説明します。参照実装が 2 つあります。
+蒸留したモデル（0.2.0 から DistillCW のすべてのプログラムが使う H0b。または 0.1.0 の st96la_c）を使って、自分のソフトウェアで CW をデコードしたい開発者向けの説明です。モデルは普通の ONNX ファイルなので、ONNX Runtime が動く環境（Python、C/C++、C#、Rust、Java、JavaScript）ならどこでも使えます。DistillCW 自身は、同じ重みを `.dcwt` ファイルにして、Rust だけで int8 で動かしています（5 節）。ロガーなら、受信機をまるごと C のライブラリとして使うこともできます（[integration.md](integration.md)）。モデルの外でしなければならない処理、つまりスペクトログラムの計算、雑音レベルの推定、ストリーミングの状態の受け渡し、CTC のデコードについて、作り直せるだけの詳しさで説明します。参照実装が 2 つあります。
 
 | 参照実装 | 言語 | 範囲 |
 |---|---|---|
@@ -15,11 +15,12 @@
 
 ## 1. どのファイルを使うか
 
-ファイルは [DistillCW 0.2.0 のリリースページ](https://github.com/jl1nie/deepcw-distill/releases/tag/distillcw-v0.2.0)にあります。それぞれに `.json` のメタデータが付いていて、ONNX と同じ場所に置く必要があります。0.1.0 のモデル st96la_c は、同じ名前の付け方で [0.1.0 のリリースページ](https://github.com/jl1nie/deepcw-distill/releases/tag/distillcw-v0.1.0)にあり、この文書の説明はそちらにも当てはまります。
+ONNX のファイルは [DistillCW のリリースページ](https://github.com/jl1nie/deepcw-distill/releases/tag/distillcw-v0.4.2)にあります（0.2.0 からどのリリースも同じ H0b です）。それぞれに `.json` のメタデータが付いていて、ONNX と同じ場所に置く必要があります。0.1.0 のモデル st96la_c は、同じ名前の付け方で [0.1.0 のリリースページ](https://github.com/jl1nie/deepcw-distill/releases/tag/distillcw-v0.1.0)にあり、この文書の説明はそちらにも当てはまります。
 
 | ファイル | 用途 |
 |---|---|
-| `h0b_stream.onnx` | **リアルタイムのデコード。** スペクトログラムを 0.48 秒ずつ受け取り、呼び出しの間で状態を引き継ぎます。DistillCW 0.2.0 が使っているのはこれです（このリポジトリの `apps/distillcw/models/model_stream.onnx` と同じもの）。 |
+| `h0b_stream.onnx` | **リアルタイムのデコード。** スペクトログラムを 0.48 秒ずつ受け取り、呼び出しの間で状態を引き継ぎます（このリポジトリの `apps/distillcw/models/model_stream.onnx` と同じもの）。 |
+| `models/s3/h0/h0.dcwt`（このリポジトリ） | 同じチェックポイントを `distillcw-core` と `distillcw-tiny` 用にしたもの（Rust だけで、float32 か int8。BatchNorm は畳み込み済み）。DistillCW のプログラムが組み込んでいるのはこれです。 |
 | `h0b.onnx` | 録音全体（約 12 秒まで）を 1 回の呼び出しでデコードします。入出力は DeepCW の `model.onnx` と同じです。DeepCW の代わりに使う前に 8 節を読んでください。 |
 
 | | H0b | st96la_c | DeepCW（参考） |
@@ -161,7 +162,7 @@ cargo run --release -p distillcw-core --example decode_wav -- ../../models/s3/h0
 
 ### ほかの言語
 
-どの言語でも ONNX Runtime があれば、必要な処理は、スペクトログラム（3 節）、状態の受け渡しと先読み（4 節）、貪欲法の CTC、初期化です。できたら、同じ WAV を `scripts/stream_decode.py` でもデコードして比べてください。文字列は完全に一致し、log 確率もほぼ一致するはずです（Rust 版の差は 0.01 以内）。
+C、C++、C# など C のライブラリを呼べる言語からは、C API（`distillcw.h`、リリースページの `distillcw-capi-*`）で、モデルを組み込んだ受信機全体を使えます（[integration.md](integration.md)）。どの言語でも ONNX Runtime があれば、必要な処理は、スペクトログラム（3 節）、状態の受け渡しと先読み（4 節）、貪欲法の CTC、初期化です。できたら、同じ WAV を `scripts/stream_decode.py` でもデコードして比べてください。文字列は完全に一致し、log 確率もほぼ一致するはずです（Rust 版の差は 0.01 以内）。
 
 ## 6. 複数の局を扱う
 

@@ -113,6 +113,12 @@ pub struct SnpDto {
     pub won: usize,
     /// our call's start after his over's true end, median, s
     pub delay: Option<f64>,
+    /// our last call to him: its pitch from his, Hz (moved away from the others calling him),
+    /// and when it went out, s
+    pub call_df: Option<(f64, f64)>,
+    /// the frequency we are on, kHz, and whether we came from a spot (else by tuning)
+    pub freq_khz: f64,
+    pub by_spot: bool,
 }
 
 /// The picker as measured best (2026-12-13): the earliest of the sure, clear and unambiguous
@@ -265,6 +271,8 @@ impl DemoRun {
                 .world
                 .on_air(t)
                 .into_iter()
+                // the band's stations within the waterfall's span
+                .filter(|x| { let (lo, hi) = sp.world.pitch.band(); x.f >= lo && x.f <= hi })
                 .map(|x| OnAir { call: x.who.trim_start_matches("#R").trim_start_matches("#C").trim_start_matches("#N").trim_start_matches('#').into(), f: x.f, snr: x.snr, wpm: x.wpm, text: x.text.clone() })
                 .collect(),
             waiting: sp.rivals(),
@@ -279,6 +287,9 @@ impl DemoRun {
                 calls: s.calls,
                 won: s.wins,
                 delay: delays.get(delays.len() / 2).copied(),
+                call_df: sp.our_call(),
+                freq_khz: sp.freq_khz(),
+                by_spot: !sp.tune,
             }),
         }
     }

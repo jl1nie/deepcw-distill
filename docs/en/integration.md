@@ -68,7 +68,10 @@ model built in) behind plain C functions. The header is `apps/distillcw/capi/inc
 Built libraries for Windows (x64) and macOS (Apple Silicon) are on the
 [releases page](https://github.com/jl1nie/deepcw-distill/releases) from 0.4.2 on
 (`distillcw-capi-*.zip` / `.tar.gz`: the shared and static libraries, the header, the
-example, and the system libraries the static one needs); or build them:
+example, and the system libraries the static one needs; on Windows `x86-64-v3/` holds the
+same libraries built for CPUs with AVX2 and FMA, 10% faster, which do not start on older ones:
+load them when `IsProcessorFeaturePresent(PF_AVX2_INSTRUCTIONS_AVAILABLE)` says so); or build
+them:
 
 ```bash
 cd apps/distillcw
@@ -174,8 +177,13 @@ digital zero, with no sidetone) and comes back the break-in delay after our last
   that in int8 (the skimmer ran twice as fast). A single-station logger needs no tuning.
 - **A skimmer** runs one decoder per open channel. In int8, the 90 runners of an ALL JA peak
   (176-191 channels open) ran 4.5 times real time on 3 threads of an Apple M5 [The contest's
-  peak]. On x86-64 with AVX2 the int8 products use AVX2 (chosen at run time); an Intel N100
-  should keep real time on 3 threads, but that is not measured.
+  peak]. On x86-64 the int8 products and the SiLU use the best of AVX-VNNI, AVX2 and SSSE3 the
+  CPU has, each checked against the plain ones at start-up (`DISTILLCW_SIMD=off|vnni|avx2|ssse3`).
+  On a Ryzen 7 3700X five minutes of an 80-runner band took 28 s on 9 threads with AVX2, 32 s
+  with SSSE3 [Speed on x86]; an Intel N100 is not measured.
+- **Leave the logger a core.** `distillcw-skim` takes half the logical CPUs by default and
+  never all of them (`--threads`): a logger on the same PC stalls when every core is busy. The
+  C API starts no threads: each receiver runs on the thread that pushes to it.
 - **Never run the model in the audio callback.** Queue the samples and push them from a
   worker; a callback that overruns drops audio (section 3). The skimmer spreads its
   sub-bands over threads; within one `Engine`, channels run in turn.
@@ -247,10 +255,14 @@ model that sends 0.1-0.3 s after the word it expected; without it 0.94 s.
 
 Measured in DistillCW's S&P demo (ARRL DX from Japan, a W/VE runner at a time, 0-5 other JA
 callers spread ±150 Hz) against a human model and an oracle under the same conditions
-[Search and pounce]. The decoder with the peek reaches 52 QSO/h against the human model's
-60; without the peek 27. What made the difference, largest first:
+[Search and pounce]. The decoder with the peek reaches 51 QSO/h against the human model's
+61; without the peek 44. We arrive from a spot anywhere in the runner's CQ-QSO cycle and
+zero-beat him; a machine working alone finds him by his call and zero-beats him itself, and
+does as well (55). Not simulated: the spot's delay, runners that have moved, which spot to go
+to. What made the difference, largest first:
 
-1. **The peek** (section 6): 1.9 times the QSOs.
+1. **The peek** (section 6): 51 against 44 QSO/h; 1.8 times the QSOs (49.7 against 27.3) when the
+   runner began his CQ as we arrived, so that the final copy also came late for his first CQ.
 2. **Read your own call loosely, and keep waiting while there is signal** (section 7):
    answers given up on fell from 50 to 17.
 3. **Call 1.5 units after a word that ends his over**, not after a fixed wait: the others
@@ -276,6 +288,15 @@ callers spread ±150 Hz) against a human model and an oracle under the same cond
    peaks counted in 5 Hz bins, calling where the fewest were within 60 Hz) gave 41.3 QSO/h
    where the true pitches of the last round's callers gave 47.3. It is a weak lever next to
    the timing above.
+8. **Finding him.** Zero-beat the runner (by ear, or the rig's CW auto-tune) and put the
+   channel on your pitch. Without an operator, a spot's frequency is rounded to 0.1 kHz, so
+   he is up to 50 Hz off, among his callers: find him by his call, as an ear does. Decode every
+   station within 70 Hz, keep the one whose copy holds the spotted call (or a W's exchange),
+   then retune the rig to zero-beat him. DistillCW found 98% of runners this way, 8 s after
+   arriving (median), and made 55 QSO/h against 51 zero-beaten by ear. Without the retune it
+   made 48: the callers on his far side sat on the IF filter's skirt, missing from the pile
+   map. Picking the carrier keyed most (he sends more than any caller) did worse still: callers
+   were taken for him and weak runners missed.
 
 The human model hears only what the receiver heard, as the machine does; but it never tires,
 and its copy is that of a skilled operator (to −15 dB in 2500 Hz at 20 wpm). The remaining

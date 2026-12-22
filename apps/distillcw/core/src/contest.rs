@@ -121,20 +121,34 @@ pub struct Contest {
     pub snr_shift: f64,
     /// share of east-coast callers (W1-4, W8, VE1-3, VE9, VO) with auroral flutter
     pub flutter: f64,
-    /// share of the time another JA station runs inside our passband
+    /// share of the time each of the other JA run stations near us is on (`qrm_n` of them)
     pub qrm: f64,
+    /// how many other JA run stations there are near us, each on and off by itself
+    pub qrm_n: usize,
+    /// how far from us each sets up, Hz (either side; 60 Hz or more from another)
+    pub qrm_hz: (f64, f64),
+    /// chance that a W/VE station answers one of their CQs (heard here: his call, his report)
+    pub qrm_callers: f64,
+    /// share of the stations we work that call us again later, 1-10 minutes on (a dupe: worked
+    /// as any QSO and not counted; an assumption, not a measurement)
+    pub dupe: f64,
     /// what we send for our power (100 W in cut numbers)
     pub power: String,
 }
 
 impl Default for Contest {
     fn default() -> Self {
-        Self { snr_shift: 6.0, flutter: 0.2, qrm: 0.15, power: "ATT".into() }
+        // three run stations within 80-400 Hz, each on half the time, answered as ours are: on
+        // a contest's 40 m a free 500 Hz is rare (user's reviewer, 2026-12-22). Until then one
+        // station, 120-230 Hz off, on 15% of the time, its callers unheard: qrm=0.15, qrm_n=1,
+        // qrm_lo=120, qrm_hi=230, qrm_callers=0
+        Self { snr_shift: 6.0, flutter: 0.2, qrm: 0.5, qrm_n: 3, qrm_hz: (80.0, 400.0), qrm_callers: 0.7, dupe: 0.01, power: "ATT".into() }
     }
 }
 
 impl Contest {
-    /// `DISTILLCW_CONTEST="key=value,..."` (snr_shift, flutter, qrm, power) on top
+    /// `DISTILLCW_CONTEST="key=value,..."` (snr_shift, flutter, qrm, qrm_n, qrm_lo, qrm_hi,
+    /// qrm_callers, dupe, power) on top
     /// of the defaults.
     pub fn from_env() -> Self {
         let mut c = Self::default();
@@ -146,6 +160,11 @@ impl Contest {
                     "snr_shift" => c.snr_shift = f.unwrap_or(c.snr_shift),
                     "flutter" => c.flutter = f.unwrap_or(c.flutter),
                     "qrm" => c.qrm = f.unwrap_or(c.qrm),
+                    "qrm_n" => c.qrm_n = f.map_or(c.qrm_n, |x| x as usize),
+                    "qrm_lo" => c.qrm_hz.0 = f.unwrap_or(c.qrm_hz.0),
+                    "qrm_hi" => c.qrm_hz.1 = f.unwrap_or(c.qrm_hz.1),
+                    "qrm_callers" => c.qrm_callers = f.unwrap_or(c.qrm_callers),
+                    "dupe" => c.dupe = f.unwrap_or(c.dupe),
                     "power" => c.power = v.trim().to_string(),
                     _ => {}
                 }

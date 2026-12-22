@@ -11,11 +11,12 @@ fn main() {
         std::fs::write(&gen, body).unwrap();
     }
 
-    // the model blob built in (scripts/export_tiny.py); DISTILLCW_BLOB overrides
+    // the model blob built in (scripts/export_tiny.py): S1b, the released one, kept in git;
+    // DISTILLCW_BLOB overrides
     println!("cargo:rerun-if-env-changed=DISTILLCW_BLOB");
     let blob = std::env::var("DISTILLCW_BLOB")
         .map(PathBuf::from)
-        .unwrap_or_else(|_| dir.join("../../export/st120la.dcwt"));
+        .unwrap_or_else(|_| dir.join("../../models/s3/s1b/s1b.dcwt"));
     let blob = blob.canonicalize().unwrap_or_else(|_| panic!("model blob {} not found (DISTILLCW_BLOB)", blob.display()));
     println!("cargo:rerun-if-changed={}", blob.display());
     println!("cargo:rustc-env=DISTILLCW_BLOB_PATH={}", blob.display());

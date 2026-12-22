@@ -9,9 +9,16 @@
   const rate = $derived(t > 30 ? (d.stats.qsos * 3600) / t : 0);
   const STATE: Record<DemoDto['state'], string> = {
     idle: 'idle', calls: 'listening for calls', exchange: 'exchange',
-    tuning: 'tuning to the next runner', hunt: 'waiting for his CQ to end', calling: 'called: his answer?', logged: 'logged',
+    tuning: 'tuning to the next runner', finding: 'listening for the spotted call', hunt: 'waiting for his CQ to end', calling: 'called: his answer?', logged: 'logged',
   };
   const sp = $derived(d.snp);
+  // 7023.4 kHz as a rig shows it: 7.023.40
+  const fmtKhz = (k: number) => {
+    const hz10 = Math.round(k * 100);
+    const mhz = Math.floor(hz10 / 100000);
+    const khz = Math.floor((hz10 % 100000) / 100);
+    return `${mhz}.${String(khz).padStart(3, '0')}.${String(hz10 % 100).padStart(2, '0')}`;
+  };
   let logEl = $state<HTMLDivElement>();
   $effect(() => {
     void d.log.length;
@@ -34,7 +41,7 @@
     <span class="me mono">{d.my}</span>
     <span class="muted small">{d.wpm.toFixed(0)} wpm</span>
     <span class="muted small">{sp ? `S&P, ${sp.peek ? 'peek on' : 'peek off'}` : d.contest ? 'contest, single decoder' : d.kind === 'single' ? 'single decoder' : 'skimmer'}</span>
-    {#if sp}<span class="mono" title="The W/VE runner we are on">{sp.runner ?? '—'}</span>{/if}
+    {#if sp}<span class="mono freq" title="The frequency we are on{sp.by_spot ? ', come to from a spot' : ''}">{sp.by_spot ? 'spot → ' : ''}{fmtKhz(sp.freq_khz)}</span><span class="mono" title="The W/VE runner we are on">{sp.runner ?? '—'}</span>{/if}
     <span class="state {d.state}">{STATE[d.state]}</span>
     <span class="spacer"></span>
     <span class="big mono" title="QSOs an hour so far">{rate.toFixed(0)}<small> QSO/h</small></span>
@@ -43,6 +50,7 @@
     <span class="lbl">TX</span>
     {#if d.sending}
       <span class="done">{sentPart.done}</span><span class="rest">{sentPart.rest}</span>
+      {#if sp?.call_df && d.sending.t - sp.call_df[1] < 0.05 && sp.call_df[1] - d.sending.t < 0.05}<span class="df" title="Our call's pitch from the runner's: moved away from the others calling him">{sp.call_df[0] >= 0 ? '+' : ''}{sp.call_df[0].toFixed(0)} Hz</span>{/if}
     {:else}
       <span class="muted">—</span>
     {/if}
@@ -139,4 +147,6 @@
     .col + .col { display: none; }
     .list { max-height: 6.5em; }
   }
+  .df { margin-left: 8px; padding: 0 4px; border-radius: 3px; background: #fb923c; color: #0f172a; font-size: 11px; }
+  .freq { color: #fbbf24; }
 </style>

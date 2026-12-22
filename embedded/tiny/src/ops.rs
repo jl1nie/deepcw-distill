@@ -319,6 +319,9 @@ impl QLin {
         let yp = Shared(out.as_mut_ptr());
         let sx = &sx;
         let mid = dout / 2;
+        // a host's SiLU over the whole output afterwards, or the plain one in the jobs
+        let silu_after = if act_silu { silu_fn() } else { None };
+        let act_silu = act_silu && silu_after.is_none();
         crate::prof::add(crate::prof::Part::LinQuant, tq);
         let td = crate::prof::now();
         // the output rows split in two halves, one per job
@@ -339,6 +342,9 @@ impl QLin {
                 }
             }
         });
+        if let Some(f) = silu_after {
+            f(&mut out);
+        }
         y[..rows * dout].copy_from_slice(&out);
         crate::prof::add(crate::prof::Part::LinDot, td);
     }
@@ -413,6 +419,50 @@ pub fn dot_i8_plain(a: &[i8], b: &[i8]) -> i32 {
 
 /// A faster dot product a device can install (e.g. esp-dsp's on the ESP32-S3); 0 = none.
 static DOT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// SiLU over a slice, as faster code a host can install ([`set_silu`]); 0 = none.
+static SILU: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// Use `f` for the SiLU after the int8 linear layers: `v = silu(v)` for every value, with the
+/// same results as [`silu`] (the hook changes the speed only). Without it the SiLU is taken
+/// inside the layer's jobs, as before.
+pub fn set_silu(f: fn(&mut [f32])) {
+    SILU.store(f as usize, core::sync::atomic::Ordering::Relaxed);
+}
+
+pub(crate) fn silu_fn() -> Option<fn(&mut [f32])> {
+    hook(&SILU)
+}
+
+/// `exp` and `sigmoid` over a slice, as a host can install them ([`set_exp`], [`set_sigmoid`]).
+static EXP: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+static SIGMOID: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// Use `f` for the attention's softmax: `v = exp(v)` for every value, with the same results as
+/// [`exp`]. Without it the model takes `exp` value by value, as before.
+pub fn set_exp(f: fn(&mut [f32])) {
+    EXP.store(f as usize, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// Use `f` for the convolution module's GLU: `v = sigmoid(v)` for every value, with the same
+/// results as [`sigmoid`].
+pub fn set_sigmoid(f: fn(&mut [f32])) {
+    SIGMOID.store(f as usize, core::sync::atomic::Ordering::Relaxed);
+}
+
+pub(crate) fn exp_fn() -> Option<fn(&mut [f32])> {
+    hook(&EXP)
+}
+
+pub(crate) fn sigmoid_fn() -> Option<fn(&mut [f32])> {
+    hook(&SIGMOID)
+}
+
+fn hook(h: &core::sync::atomic::AtomicUsize) -> Option<fn(&mut [f32])> {
+    let f = h.load(core::sync::atomic::Ordering::Relaxed);
+    // SAFETY: only set_silu, set_exp and set_sigmoid store in these, from a `fn(&mut [f32])`
+    (f != 0).then(|| unsafe { core::mem::transmute::<usize, fn(&mut [f32])>(f) })
+}
 
 /// Use `f` for every dot product of the model (`a.len() == b.len()`).
 pub fn set_dot(f: fn(&[f32], &[f32]) -> f32) {

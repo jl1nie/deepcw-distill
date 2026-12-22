@@ -3,8 +3,10 @@
 [日本語](../ja/model.md)
 
 This guide is for developers who want to decode CW with the distilled model (H0b, the one
-DistillCW 0.2.0 uses; or 0.1.0's st96la_c) in their own software. The model is a standard ONNX file: anything that runs ONNX Runtime can
-use it (Python, C/C++, C#, Rust, Java, JavaScript). What the model does not do for you —
+every DistillCW program has run since 0.2.0; or 0.1.0's st96la_c) in their own software. The model is a standard ONNX file: anything that runs ONNX Runtime can
+use it (Python, C/C++, C#, Rust, Java, JavaScript). DistillCW itself runs the same weights as a
+`.dcwt` file in int8, in pure Rust (section 5); a logger can also take the whole receiver as a
+C library ([integration.md](integration.md)). What the model does not do for you —
 the spectrogram, the noise estimate, the streaming state and the CTC decoding — is
 described here precisely enough to reimplement, and two reference implementations exist:
 
@@ -22,15 +24,17 @@ CPU, how far to trust a copy, and the operating rules that mattered are in
 
 ## 1. Which file
 
-The files are on the
-[DistillCW 0.2.0 release page](https://github.com/jl1nie/deepcw-distill/releases/tag/distillcw-v0.2.0),
+The ONNX files are on the
+[DistillCW release page](https://github.com/jl1nie/deepcw-distill/releases/tag/distillcw-v0.4.2)
+(every release since 0.2.0 carries the same H0b),
 each with a `.json` metadata file that must stay next to it. 0.1.0's model, st96la_c, is on the
 [0.1.0 release page](https://github.com/jl1nie/deepcw-distill/releases/tag/distillcw-v0.1.0)
 under the same pattern of names, and everything in this guide applies to it as well.
 
 | File | Use it for |
 |---|---|
-| `h0b_stream.onnx` | **Live decoding.** Takes 0.48 s of spectrogram at a time and carries state between calls. DistillCW 0.2.0 uses it (also in this repository as `apps/distillcw/models/model_stream.onnx`). |
+| `h0b_stream.onnx` | **Live decoding.** Takes 0.48 s of spectrogram at a time and carries state between calls (also in this repository as `apps/distillcw/models/model_stream.onnx`). |
+| `models/s3/h0/h0.dcwt` (in this repository) | The same checkpoint for `distillcw-core` and `distillcw-tiny` (pure Rust, float32 or int8; batch norms folded). What the DistillCW programs build in. |
 | `h0b.onnx` | Decoding a whole recording (up to about 12 s) in one call. Same inputs and outputs as DeepCW's `model.onnx`. Read section 8 before using it in place of DeepCW. |
 
 | | H0b | st96la_c | DeepCW (for reference) |
@@ -217,7 +221,9 @@ and runs one decoder per channel (`apps/distillcw/cli/src/main.rs` shows how).
 
 ### Other languages
 
-With ONNX Runtime in any language, the work is: the spectrogram (section 3), the state loop
+From C, C++, C# or anything that calls a C library, the C API (`distillcw.h`,
+`distillcw-capi-*` on the release page) gives the whole receiver, model built in: see
+[integration.md](integration.md). With ONNX Runtime in any language, the work is: the spectrogram (section 3), the state loop
 and look-ahead (section 4), greedy CTC, and the reset. Check yours by decoding the same WAV
 with `scripts/stream_decode.py`: the text should match exactly, and the log-probs closely
 (the Rust port stays within 0.01).

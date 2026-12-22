@@ -4,7 +4,8 @@ Status: planned 2026-12-17; revised the same day to measure only what can tell c
 apart and to answer from existing models what they can answer. Step 1 stopped (no speed gain,
 [rocm_speed_plan.md](rocm_speed_plan.md)); step 2 answered from the existing corpus (below):
 the reach is 2 past chunks and step 3 is skipped. Step 4 done (2026-12-17): H0 and S1 pass
-every primary metric (below). Step 5: H0 is in the app and S1 on the CoreS3.
+every primary metric (below). Step 5: H0 went into the app and S1 onto the CoreS3; their
+successors H0b and S1b (2026-12-18, [training.md](training.md), section 4.2) are the current models.
 
 ## 1. The problem
 

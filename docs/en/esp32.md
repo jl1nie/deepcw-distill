@@ -2,8 +2,12 @@
 
 [日本語](../ja/esp32.md) · Installing and using it: [cores3.md](cores3.md)
 
-Status (2026-12-18): stages 0–3 done; stage 4 works over Wi-Fi (the USB path is not
-started); on-air trials (stage 5) are next. The firmware runs **S1b** (`st96x4`: 4 layers of
+Status (2026-12-22): stages 0–3 done; stage 4 works over Wi-Fi (the USB path is not
+started); on-air trials (stage 5) are next. The released firmware is 0.2.0 (2026-12-19): it
+follows both sides of a QSO within 100 Hz of the pitch and takes the first caller after our CQ
+without a tap ([results.md](results.md), "CoreS3: both sides of a QSO"). The desktop programs
+now run the same engine, distillcw-tiny, in int8 (DistillCW 0.4.1); the comparisons with ONNX
+Runtime below are from before that. The firmware runs **S1b** (`st96x4`: 4 layers of
 width 96, 2 past chunks, 0.63 M parameters; `models/s3/s1b`, how it was made in
 [training.md](training.md), section 4.2) with the lock the operator decides (section 7, "the
 operator decides"). A preview build is released: [cores3.md](cores3.md) to install and use

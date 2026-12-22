@@ -25,8 +25,8 @@ export interface DemoDto {
   contest: boolean;
   my: string;
   wpm: number;
-  /** run: idle / calls / exchange; snp: tuning / hunt / calling / logged */
-  state: 'idle' | 'calls' | 'exchange' | 'tuning' | 'hunt' | 'calling' | 'logged';
+  /** run: idle / calls / exchange; snp: tuning / finding / hunt / calling / logged */
+  state: 'idle' | 'calls' | 'exchange' | 'tuning' | 'finding' | 'hunt' | 'calling' | 'logged';
   stats: { qsos: number; busts: number; corrections: number; agn: number; partials: number; cq: number; exch_wrong: number; st_asks: number; exch_lost: number };
   sending: Sent | null;
   sends: Sent[];
@@ -55,6 +55,11 @@ export interface SnpDto {
   won: number;
   /** our call's start after his CQ's true end, median, s */
   delay: number | null;
+  /** our last call to him: its pitch from his, Hz (moved away from the others calling him), and when, s */
+  call_df: [number, number] | null;
+  /** the frequency we are on, kHz, and whether we came from a spot */
+  freq_khz: number;
+  by_spot: boolean;
 }
 
 /** A call or fragment of the current round (the picker's view). conf is 0..1. */

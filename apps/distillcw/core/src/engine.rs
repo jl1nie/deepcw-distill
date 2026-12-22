@@ -369,6 +369,11 @@ impl Tx {
 }
 
 impl Engine {
+    /// The model this engine runs (to start another engine on the same weights).
+    pub fn model(&self) -> Arc<Model> {
+        self.model.clone()
+    }
+
     pub fn new(model: Arc<Model>, cfg: Config) -> Self {
         let mut planner = FftPlanner::<f32>::new();
         let wf_win = hanning(WF_FFT).into_iter().map(|v| v as f32).collect();
@@ -909,6 +914,19 @@ impl Engine {
             if !text.is_empty() {
                 self.closed.push(Closed { t: ch.opened, f: ch.f, text });
             }
+        }
+    }
+
+    /// Single-channel mode on the channel `id` as it is (its decoder and copy kept), pinned; the
+    /// others closed.
+    pub fn single_on(&mut self, id: u64) {
+        self.mode = Mode::Single;
+        let ids: Vec<u64> = self.channels.iter().filter(|c| c.id != id).map(|c| c.id).collect();
+        for i in ids {
+            self.close(i);
+        }
+        if let Some(c) = self.channels.first_mut() {
+            c.pinned = true;
         }
     }
 

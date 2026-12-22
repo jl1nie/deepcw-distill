@@ -355,11 +355,11 @@ fn run_demo((model, float): (&str, bool), my: &str, contest: bool, rate: Option<
     println!("{:?}", s);
     println!("picker rounds: {:?}, {} rounds, {} of our transmissions", rounds, d.op.picker.n_rounds, d.op.sends.len());
     if contest {
-        // a QSO counts with the call and the state both right
-        let valid = s.qsos - s.exch_wrong;
+        // a QSO counts with the call and the state both right, and not a dupe
+        let valid = d.op.log.iter().filter(|q| q.ok && q.exch_ok && !q.dupe).count();
         println!(
-            "{:.0} valid QSO/h ({} logged right, {} busted, {} wrong state, {} ST?, {} lost on the state) in {:.1} min, {:.1} s wall",
-            valid as f64 * 60.0 / minutes, s.qsos, s.busts, s.exch_wrong, s.st_asks, s.exch_lost, minutes, t0.elapsed().as_secs_f64()
+            "{:.0} valid QSO/h ({} logged right, {} busted, {} wrong state, {} dupes, {} ST?, {} lost on the state) in {:.1} min, {:.1} s wall",
+            valid as f64 * 60.0 / minutes, s.qsos, s.busts, s.exch_wrong, s.dupes, s.st_asks, s.exch_lost, minutes, t0.elapsed().as_secs_f64()
         );
     }
     println!("{:.0} QSO/h ({} busted) in {:.1} min, {:.1} s wall", s.qsos as f64 * 60.0 / minutes, s.busts, minutes, t0.elapsed().as_secs_f64());

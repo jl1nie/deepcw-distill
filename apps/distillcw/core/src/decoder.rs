@@ -307,6 +307,8 @@ pub struct StreamingDecoder {
     raw: Vec<[f32; BINS]>,
     hist: std::collections::VecDeque<[f32; BINS]>,
     hist_len: usize,
+    /// the noise estimate's copy of `hist` (kept for its allocation)
+    noise_buf: std::cell::RefCell<Vec<f32>>,
     recent: std::collections::VecDeque<Vec<[f32; BINS]>>,
     replay_chunks: usize,
     prev: i64,
@@ -368,6 +370,7 @@ impl StreamingDecoder {
             raw: vec![],
             hist: Default::default(),
             hist_len: (6.0 * crate::FS as f64 / HOP as f64) as usize,
+            noise_buf: Default::default(),
             recent: Default::default(),
             replay_chunks: 2,
             prev: -1,
@@ -396,7 +399,11 @@ impl StreamingDecoder {
         if self.hist.is_empty() {
             return 1e-5; // nothing but digital silence yet
         }
-        let mut flat: Vec<f32> = self.hist.iter().flat_map(|r| r.iter().copied()).collect();
+        let mut flat = self.noise_buf.borrow_mut();
+        flat.clear();
+        for r in &self.hist {
+            flat.extend_from_slice(&r[..]);
+        }
         let i = (0.9 * (flat.len() - 1) as f64).floor() as usize;
         // the value a full sort would put at i, and the largest (a sort took a tenth of the skimmer)
         let (_, &mut qi, above) = flat.select_nth_unstable_by(i, |a, b| a.partial_cmp(b).unwrap());

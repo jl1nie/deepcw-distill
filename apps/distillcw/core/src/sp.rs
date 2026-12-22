@@ -4,9 +4,10 @@
 //! The runner (`Runner`): a W/VE station as RBN heard the runners on the contest weekend
 //! (`Contest::snr` with no shift, `Contest::wpm`), on our pitch within 20 Hz (we tuned to him).
 //! He sends a CQ (`CQ TEST W1XX`, `TEST W1XX`, ...: one style each) or, after a QSO, a TU
-//! (`TU W1XX TEST`, `TU`, ...), then listens. Other JA stations (`Rival`, 0-5 waiting when we
-//! arrive, more now and then) each call with probability 0.8, spread over 150 Hz either side of
-//! him (each where he habitually calls, ±20 Hz), as our human
+//! (`TU W1XX TEST`, `TU W1XX` or `TU`: always a TU), then listens. Other JA stations (`Rival`, 1-5 waiting at first,
+//! more now and then, never none) each call with probability 0.8, spread over 100 Hz either side of
+//! him (each where he habitually calls, ±20 Hz; he hears through a filter 250-500 Hz wide,
+//! `filter_loss`, and is no louder than +15 dB here), as our human
 //! does: ready as the word that ends his over comes (`Sp::invites`), 0.1-0.3 s after its last
 //! element (`REACT`); past a word gap (10 of his units) when nothing he sent says it ends. He answers once every call heard has ended, 0.2-0.4
 //! s later, picking among the calls by when they began and how strong they are at his end:
@@ -31,6 +32,19 @@
 //! We send `5NN ATT` (100 W in cut numbers; `Sp::power`) when he sends our call and a state, `AGN?` once
 //! when the state is missing; a QSO counts when he had answered us and the state we logged is
 //! his. We move on once his TU after a QSO has been heard, after 3 calls lost or 45 s, and take 5-10 s to find the next runner.
+//!
+//! Arriving from a spot: when our 5-10 s of tuning end, the next runner has been on the air for
+//! 5-40 s already (his CQs and QSOs with the others run from then, `Runner::step`), so we land
+//! anywhere in his cycle and hear nothing he sent before. The operator zero-beats him by ear:
+//! he is within 10 Hz of our pitch, where the channel sits. `Sp::alone`: no operator; the spot
+//! gives his frequency to 0.1 kHz (up to 50 Hz off) and the decoder modes find him as an ear
+//! does (`Ours::Find`): every station within 70 Hz of our pitch decoded at once (the skimmer),
+//! he is the one whose copy holds the spotted call or a W's exchange (`is_him`); that channel
+//! is kept, copy and all, and the rig is retuned to zero-beat him (the IF filter centred on him:
+//! else the callers on his far side sit on its skirt). The strong QRM is placed around the
+//! runner, not our pitch. The human and the oracle hear him anywhere in the passband. His call
+//! is known (the spot). Not simulated:
+//! the spot's delay, runners that have moved, choosing which spot to go to.
 
 use std::str::FromStr;
 
@@ -85,10 +99,11 @@ const LATE_S: f64 = 1.0;
 const LATE_WORD_S: f64 = 1.8;
 const STAY_S: f64 = 45.0;
 const LOSSES: u32 = 3;
-/// the other JA stations waiting for a runner when we arrive, at least and at most
-pub const RIVALS: (usize, usize) = (0, 5);
+/// the other JA stations waiting for a runner at first, at least and at most: at peak time
+/// nobody runs to an empty band
+pub const RIVALS: (usize, usize) = (1, 5);
 
-/// Other W/VE runners heard beside ours: this far from his pitch, Hz (inside the 500 Hz IF
+/// Other W/VE runners put beside ours, closer than the band's own (`BAND_MIN_HZ`): this far from his pitch, Hz (inside the 500 Hz IF
 /// filter, outside the channel's), and this far from each other where there is room.
 const NEAR_HZ: (f64, f64) = (70.0, 250.0);
 const NEAR_SEP_HZ: f64 = 50.0;
@@ -129,7 +144,7 @@ impl Neighbour {
             let fd = r.uniform(0.05f64.ln(), 1.0f64.ln()).exp();
             Fading::new(r, fd)
         });
-        Self { call, qth, f, snr: c.snr(r), kp: Keying::exact(c.wpm(r)), fade, cq: CQ[r.below(CQ.len())], tu: TU[r.below(TU.len())], next: t + r.uniform(0.0, 3.0), k: r.below(3) }
+        Self { call, qth, f, snr: c.snr(r).min(crate::demo::env_f("DISTILLCW_SP_RUN_MAX", RUN_MAX_DB)), kp: Keying::exact(c.wpm(r)), fade, cq: CQ[r.below(CQ.len())], tu: TU[r.below(TU.len())], next: t + r.uniform(0.0, 3.0), k: r.below(3) }
     }
 
     fn step(&mut self, w: &mut World, r: &mut Rng, t: f64) {
@@ -208,24 +223,35 @@ pub struct Runner {
     pub next_df: Option<f64>,
     phase: Phase,
     calls: Vec<Call>,
+    /// our last call to him: its pitch from his, Hz, and its start (kept past the round)
+    our_last: Option<(f64, f64)>,
     /// our transmissions already taken into account (their start)
     seen_ours: f64,
     /// he answered us and got our exchange
     pub worked_us: bool,
     /// end of his last inviting over (the truth, for the record)
     pub te: f64,
+    /// on the band map (spotted)
+    pub spotted: bool,
+    /// his receiver's filter, Hz wide (`filter_loss`)
+    pub bw: f64,
 }
 
 const CQ: &[&str] = &["CQ TEST {c}", "TEST {c}", "{c} TEST", "CQ {c} TEST"];
-const TU: &[&str] = &["TU {c} TEST", "TU {c}", "TU", "{c} TEST"];
+/// After a QSO he always sends TU (one style each).
+const TU: &[&str] = &["TU {c} TEST", "TU {c}", "TU"];
 
 impl Runner {
-    fn new(r: &mut Rng, pitch: &Pitch, t: f64, callers: Option<(usize, usize)>) -> Self {
+    /// `off`: how far from our pitch he may be (Hz).
+    fn new(r: &mut Rng, pitch: &Pitch, t: f64, off: f64, callers: Option<(usize, usize)>) -> Self {
         let c = Contest { snr_shift: 0.0, ..Contest::default() };
         let call = contest::wve_call(r);
         let qth = contest::state_of(r, &call);
-        let snr = c.snr(r);
+        // RBN's skimmers hear the runners on big antennas: as the ear of a JA station with a
+        // modest one hears them, no louder than this in 2500 Hz (DISTILLCW_SP_RUN_MAX)
+        let snr = c.snr(r).min(crate::demo::env_f("DISTILLCW_SP_RUN_MAX", RUN_MAX_DB));
         let kp = Keying::exact(c.wpm(r));
+        let bw = FILTERS[r.below(FILTERS.len())];
         let fade = if contest::east_coast(&call) && r.random() < c.flutter {
             let fd = r.uniform(5.0, 15.0);
             Some(Fading::new(r, fd))
@@ -235,7 +261,7 @@ impl Runner {
             let fd = r.uniform(0.05f64.ln(), 1.0f64.ln()).exp();
             Some(Fading::new(r, fd))
         };
-        let f = pitch.center + r.uniform(-20.0, 20.0);
+        let f = pitch.center + r.uniform(-off, off);
         let (lo, hi) = callers.unwrap_or(RIVALS);
         let n = lo + r.below(hi - lo + 1);
         let rivals = (0..n).map(|_| Rival::new(r, f)).collect();
@@ -258,14 +284,34 @@ impl Runner {
             next_df: None,
             phase: Phase::Invite { at: t + r.uniform(0.5, 3.0), tu: false },
             calls: vec![],
+            our_last: None,
             seen_ours: t,
             worked_us: false,
             te: f64::NEG_INFINITY,
+            spotted: true,
+            bw,
         }
     }
 
     fn who(&self) -> String {
         format!("#R{}", self.call)
+    }
+
+    /// Our VFO moved up by `dv`: he and his callers sound `dv` lower.
+    fn shift(&mut self, dv: f64) {
+        self.f -= dv;
+        for rv in &mut self.rivals {
+            rv.f -= dv;
+        }
+    }
+
+    /// We tuned away: he goes on running without us (an answer to us is given up).
+    fn left(&mut self, t: f64) {
+        self.seen_ours = f64::INFINITY;
+        self.next_df = None;
+        if self.answering() == Some(Who::Us) {
+            self.phase = Phase::Invite { at: t + 3.0, tu: false };
+        }
     }
 
     fn over(&self, w: &mut World, r: &mut Rng, text: &str, t0: f64) -> f64 {
@@ -316,7 +362,9 @@ impl Runner {
             Phase::Listen { te, react } => {
                 for (t0, t1, text) in self.ours(w, t) {
                     if t0 >= te - 0.3 && text.split_whitespace().any(|x| x == my) {
-                        self.calls.push(Call { who: None, t0, t1, snr_run: self.our_snr, df: self.next_df.take().unwrap_or_else(|| our_df(&self.prev_dfs)) });
+                        let df = self.next_df.take().unwrap_or_else(|| our_df(&self.prev_dfs));
+                        self.our_last = Some((df, t0));
+                        self.calls.push(Call { who: None, t0, t1, snr_run: self.our_snr, df });
                     }
                 }
                 let started: Vec<Call> = self.calls.iter().filter(|c| c.t0 <= t).cloned().collect();
@@ -334,7 +382,11 @@ impl Runner {
                 // the rivals not yet begun hear him and keep quiet
                 self.drop_rival_calls(w, t);
                 trace(|| format!("{t:7.2} runner picks among {:?}", started.iter().map(|c| (c.who, (c.t0 * 100.0).round() / 100.0, c.snr_run.round(), c.df.round())).collect::<Vec<_>>()));
-                let Some(c) = pick(r, &started) else {
+                let heard: Vec<Call> = started
+                    .iter()
+                    .map(|c| Call { snr_run: c.snr_run - filter_loss(c.df, self.bw), ..c.clone() })
+                    .collect();
+                let Some(c) = pick(r, &heard) else {
                     self.phase = Phase::Invite { at: t, tu: false };
                     return;
                 };
@@ -396,7 +448,10 @@ impl Runner {
 
     fn enter_listen(&mut self, w: &mut World, r: &mut Rng, te: f64, heard_after: f64) {
         self.te = te;
-        if r.random() < 0.3 {
+        // a new one now and then, and never none waiting (DISTILLCW_SP_EMPTY=1: may be none)
+        // the least number set, he may be left with none (0) and has that many at least
+        let never_none = self.callers.is_none() && std::env::var("DISTILLCW_SP_EMPTY").map_or(true, |v| v != "1");
+        if r.random() < 0.3 || (self.rivals.is_empty() && never_none) {
             let rv = Rival::new(r, self.f);
             self.rivals.push(rv);
         }
@@ -429,12 +484,6 @@ impl Runner {
         w.txs.retain(|x| !(x.who.starts_with("#C") && x.t0 > t));
         self.calls.retain(|c| c.t0 <= t);
     }
-
-    /// Gone: his, his rivals' and his neighbours' transmissions leave our receiver.
-    fn leave(&self, w: &mut World) {
-        let me = self.who();
-        w.txs.retain(|x| x.who != me && !x.who.starts_with("#C") && !x.who.starts_with("#N"));
-    }
 }
 
 impl Rival {
@@ -453,10 +502,31 @@ fn trace(f: impl FnOnce() -> String) {
     }
 }
 
+/// A runner no louder than this, dB in 2500 Hz.
+const RUN_MAX_DB: f64 = 15.0;
+/// The runners' receive filters, Hz wide (one each; an assumption).
+const FILTERS: [f64; 4] = [250.0, 300.0, 400.0, 500.0];
+/// Where we call, Hz from him at most: inside the flat middle of the narrowest filter.
+const OUR_MAX_DF: f64 = 60.0;
+
+/// A call `df` Hz from him through his filter `bw` wide: no loss over its middle 60%, then down
+/// to 15 dB at its edge; outside it, not heard.
+fn filter_loss(df: f64, bw: f64) -> f64 {
+    let (flat, edge) = (0.3 * bw, 0.5 * bw);
+    let d = df.abs();
+    if d <= flat {
+        0.0
+    } else if d <= edge {
+        15.0 * (d - flat) / (edge - flat)
+    } else {
+        f64::INFINITY
+    }
+}
+
 /// The runner's pick: earlier and stronger calls weigh more; one under -6 dB is not heard.
 const SEP_HZ: f64 = 40.0;
 /// the callers spread themselves over ±this from his pitch (each where he habitually calls)
-const SPREAD_HZ: f64 = 150.0;
+const SPREAD_HZ: f64 = 100.0;
 /// ... give or take this each call (so a pitch clear of where a caller was by `SEP_HZ` may not
 /// be the next time: the machine keeps this much more away)
 const JITTER_HZ: f64 = 20.0;
@@ -464,22 +534,31 @@ const SEP_DB: f64 = 6.0;
 /// what a call heard nowhere clear is worth to him against one heard clear all through
 const MASKED: f64 = 0.15;
 
-/// Where we call him, Hz from his pitch: away from where the others called last time (the
-/// farthest point within 150 Hz, the nearest to him of equals), or on his pitch with
-/// `DISTILLCW_SP_SPREAD=0` or nobody heard yet.
-fn our_df(prev: &[f64]) -> f64 {
-    if prev.is_empty() || std::env::var("DISTILLCW_SP_SPREAD").is_ok_and(|v| v == "0") {
+/// Where we call him, Hz from his pitch, from callers heard there (pitch from him, weight), as a
+/// contester does: on his pitch when nobody was heard within `SEP_HZ` of it; else the pitch
+/// nearest him, within ±`OUR_MAX_DF`, with the least weight heard within `SEP_HZ` (he tells
+/// calls that far apart). `DISTILLCW_SP_SPREAD=0`: always on his pitch.
+fn place(heard: &[(f64, f64)]) -> f64 {
+    if std::env::var("DISTILLCW_SP_SPREAD").is_ok_and(|v| v == "0") {
         return 0.0;
     }
-    let mut best: (f64, f64) = (f64::NEG_INFINITY, 0.0);
-    for k in -15..=15 {
-        let df = 10.0 * k as f64;
-        let d = prev.iter().map(|p| (p - df).abs()).fold(f64::INFINITY, f64::min).min(SEP_HZ * 2.0);
-        if d > best.0 + 1e-9 || (d > best.0 - 1e-9 && df.abs() < best.1.abs()) {
-            best = (d, df);
+    let n = (OUR_MAX_DF / 10.0) as i32;
+    let mut cands: Vec<f64> = (-n..=n).map(|k| 10.0 * k as f64).collect();
+    cands.sort_by(|a, b| a.abs().total_cmp(&b.abs()));
+    let cost = |df: f64| heard.iter().filter(|h| (h.0 - df).abs() < SEP_HZ).map(|h| h.1).sum::<f64>();
+    let mut best = (f64::INFINITY, 0.0);
+    for df in cands {
+        let c = cost(df);
+        if c < best.0 - 1e-9 {
+            best = (c, df);
         }
     }
     best.1
+}
+
+/// `place` from the pitches of the callers heard last time (the perfect ear's and our human's)
+fn our_df(prev: &[f64]) -> f64 {
+    place(&prev.iter().map(|&p| (p, 1.0)).collect::<Vec<_>>())
 }
 
 fn pick(r: &mut Rng, calls: &[Call]) -> Option<Call> {
@@ -542,6 +621,12 @@ pub struct Stats {
     /// AGN? sent (his answer held our call but no state); given up after it with none again
     pub agn: usize,
     pub no_state: usize,
+    /// his answers to us logged with his state as heard in his QSOs with others (`his_state`):
+    /// the answer lacked it, or held another
+    pub state_heard: usize,
+    /// overs where his call was read from a part of it, completed by parts heard before
+    /// (`mend_call`)
+    pub call_mended: usize,
     /// he answered us and we never read our call in it (lost by time, or taken for another's)
     pub missed_answer: usize,
     /// time spent tuning, hunting, calling (to his answer read), logged (to his TU), s; and
@@ -549,10 +634,19 @@ pub struct Stats {
     pub time_in: [f64; 4],
     pub left: [usize; 3],
     pub last_listen: f64,
+    /// the machine: runners it did not find in `FIND_S`, found on another's carrier (15 Hz or
+    /// more from his), and the time to find him, s
+    pub not_found: usize,
+    /// tuning: runners found already worked once their call was heard (a dupe, passed by)
+    pub dupes_passed: usize,
+    pub wrong_lock: usize,
+    pub find_s: Vec<f64>,
 }
 
 enum Ours {
     Tuning { until: f64 },
+    /// tuned to the spot (the decoder modes): looking for his carrier near our pitch
+    Find,
     Hunt,
     /// our call went out, ending at `end`
     Calling { end: f64, agn: bool },
@@ -570,19 +664,35 @@ struct Ch {
 pub struct Sp {
     pub world: World,
     pub when: When,
-    /// Other stations calling a runner at once, at least and at most (least <= most): as many
-    /// wait when we arrive, and no more call in a round. None: `RIVALS` wait, and those who
-    /// join later call too, however many.
+    /// the machine works alone: no operator zero-beats the runner, it finds him by his call
+    /// (`Ours::Find`) and zero-beats him (`World::retune`); else he is zero-beaten, within
+    /// `ZERO_BEAT_HZ` of our pitch
+    pub alone: bool,
+    /// Other stations calling a runner at once, at least and at most (least <= most); set it
+    /// before the first `audio`. None: `RIVALS` wait at first, and those who join later call
+    /// too, however many, never none.
     pub callers: Option<(usize, usize)>,
-    /// Other W/VE runners heard near each runner, at least and at most (least <= most): their
-    /// own draws, so the runners are the same whatever this is; (0, 0): none.
+    /// Other W/VE runners put 70-250 Hz from the one we are on, besides the band's own, at least
+    /// and at most (least <= most); their own draws, so the band is the same whatever this is;
+    /// (0, 0): none.
     pub nearby: (usize, usize),
-    /// what we send for our power
-    pub power: String,
     neighbours: Vec<Neighbour>,
     near_r: Rng,
+    /// what we send for our power
+    pub power: String,
     pub my: String,
     pub runner: Option<Runner>,
+    /// the other runners on the band (`BAND_HZ` from 7.000 MHz), running whether we listen or
+    /// not; our VFO (Hz above 7.000 MHz, where our pitch sits) moves among them
+    band: Vec<Runner>,
+    pub vfo: f64,
+    /// how we find the next runner: from the spots (the band map: the nearest one not worked)
+    /// or, `tune`, by tuning up the band (down at its top) to the next one, whose call is heard
+    /// before we know he is worked
+    pub tune: bool,
+    sweep: f64,
+    /// tuning to a runner: VFO from, to, from when to when, and his call
+    tuning: Option<(f64, f64, f64, f64, String)>,
     pub stats: Stats,
     /// what we sent, and the QSOs logged (`ok`: he had answered us; `exch_ok`: his state)
     pub sends: Vec<Sent>,
@@ -595,6 +705,19 @@ pub struct Sp {
     copied: Vec<Ch>,
     /// the last word of his inviting overs so far (this runner)
     end_word: [Option<String>; 2],
+    /// his state as heard in his exchanges with the others ("JA1XX 5NN MA"), and how many times
+    /// running the same: his answer to us that lacks it (or holds another, when this one was
+    /// heard twice) is logged with it, as an operator who listened before calling does.
+    /// DISTILLCW_SP_STATE=0: not used
+    his_state: Option<(String, usize)>,
+    /// the over last taken into `his_state` (its start, or its end by ear)
+    noted_before: f64,
+    /// which letters of his call have been heard, over by over: under fading an over gives a
+    /// part of it ("W1A", "1AW"), and the parts heard put together complete it; from then a
+    /// part of it heard is his call (`mend_call`). DISTILLCW_SP_CALL=0: not used
+    call_seen: Vec<bool>,
+    /// `call_mended` counted once an over (by the over's `done_before`)
+    mended_before: f64,
     /// the hunt's last look, and every look since the chance began (trace)
     why: String,
     whys: Vec<String>,
@@ -605,6 +728,8 @@ pub struct Sp {
     /// ±`PILE_HZ`, summed from our receiver's audio while he listens; and when it was last added to
     pile: Vec<f64>,
     pile_t: f64,
+    /// `Ours::Find`: what each channel near our pitch has copied (channel id)
+    heard: std::collections::HashMap<u64, Vec<Ch>>,
     /// a chance being watched (trace)
     chance: Option<f64>,
     /// the human's ear (`When::Human`)
@@ -622,6 +747,31 @@ pub struct Sp {
     t: f64,
 }
 
+
+/// The band (40 m in ARRL DX from Japan): W/VE runners from 7.000 MHz up, most below 7.030
+/// (the CW segment of the JA band plan; W/VE Extras from 7.000, Generals from 7.025), fewer to
+/// 7.045; `BAND_RUNNERS` of them at peak time, no two closer than `BAND_MIN_HZ`.
+const BAND_HZ: f64 = 45_000.0;
+const BAND_DENSE_HZ: f64 = 30_000.0;
+const BAND_RUNNERS: usize = 60;
+const BAND_MIN_HZ: f64 = 300.0;
+/// Tuning to the next runner: a second or two to start and settle, then this many seconds a
+/// kHz (turning the knob past the stations between); a spot's click is instant (the settling
+/// only).
+const TUNE_S_PER_KHZ: f64 = 0.6;
+const TUNE_SETTLE_S: (f64, f64) = (1.0, 2.0);
+/// How many runners are spotted (the band map shows them), the rest found only by tuning.
+const SPOTTED: f64 = 0.85;
+
+/// The spot's rounding (0.1 kHz): how far from our pitch the runner is once tuned to it
+/// (`Sp::alone`) ...
+const SPOT_HZ: f64 = 50.0;
+/// ... and once the operator has zero-beaten him by ear.
+const ZERO_BEAT_HZ: f64 = 10.0;
+/// Where the machine looks for him: the stations within this of our pitch.
+const FIND_HZ: f64 = 70.0;
+/// It gives up after this long.
+const FIND_S: f64 = STAY_S;
 
 /// The machine's pile map: bins of `PILE_BIN` Hz over ±`PILE_HZ` from his pitch.
 const PILE_BIN: f64 = 5.0;
@@ -648,25 +798,10 @@ fn pile_spectrum(x: &[f32], f: f64) -> Vec<f64> {
         .collect()
 }
 
-/// Where the machine calls: within ±150 Hz of him, the pitch with the fewest callers seen
-/// within `SEP_HZ` of it (the pile map counts a caller's peak each half second he is heard), the nearest to him of equals.
+/// Where the machine calls: `place` from its pile map (each bin's count of peaks heard while he
+/// listened).
 fn pile_df(pile: &[f64]) -> f64 {
-    let floor = 0.0;
-    let mut best: (f64, f64) = (f64::INFINITY, 0.0);
-    for k in -15..=15 {
-        let df = 10.0 * k as f64;
-        let cost: f64 = pile
-            .iter()
-            .enumerate()
-            .map(|(i, &p)| ((i as f64 - PILE_N as f64) * PILE_BIN, p))
-            .filter(|&(hz, _)| (hz - df).abs() < SEP_HZ + JITTER_HZ)
-            .map(|(_, p)| (p - floor).max(0.0))
-            .sum();
-        if cost < best.0 * 0.999 || (cost <= best.0 * 1.001 && df.abs() < best.1.abs()) {
-            best = (cost, df);
-        }
-    }
-    best.1
+    place(&pile.iter().enumerate().filter(|x| *x.1 > 0.0).map(|(i, &p)| ((i as f64 - PILE_N as f64) * PILE_BIN, p)).collect::<Vec<_>>())
 }
 
 /// When the channel last heard a carrier (anyone's: 8 dB over the floor of its last 8 s).
@@ -686,17 +821,25 @@ pub(crate) fn last_signal(ch: &crate::engine::Channel) -> f64 {
 
 impl Sp {
     pub fn new(seed: u64, my: &str, wpm: f64, when: When) -> Self {
-        let world = World::with_contest(seed, my, 0.0, 0, 0, vec![], Pitch::single(), Some(Contest::default()));
+        // the QRM is the band itself (the other runners and their callers), not the run demo's
+        // JA stations placed around us
+        let world = World::with_contest(seed, my, 0.0, 0, 0, vec![], Pitch::single(), Some(Contest { qrm: 0.0, ..Contest::default() }));
         Self {
             world,
             when,
+            alone: false,
             callers: None,
             nearby: (0, 0),
-            power: Contest::default().power,
             neighbours: vec![],
             near_r: Rng::new(seed ^ 0x4e_a4b1),
+            power: Contest::default().power,
             my: my.into(),
             runner: None,
+            band: vec![],
+            vfo: 0.0,
+            tune: false,
+            sweep: 1.0,
+            tuning: None,
             stats: Stats::default(),
             sends: vec![],
             log: vec![],
@@ -707,12 +850,17 @@ impl Sp {
             losses: 0,
             copied: vec![],
             end_word: [None, None],
+            his_state: None,
+            noted_before: f64::NEG_INFINITY,
+            call_seen: vec![],
+            mended_before: f64::NEG_INFINITY,
             why: String::new(),
             whys: vec![],
             units: vec![],
             unit_over: f64::NEG_INFINITY,
             pile: vec![0.0; 2 * PILE_N + 1],
             pile_t: f64::NEG_INFINITY,
+            heard: Default::default(),
             chance: None,
             await_exch: None,
             ear: std::env::var("DISTILLCW_HUMAN").ok().and_then(|v| crate::demo::Human::parse(&v)).unwrap_or(crate::demo::Human { t: -15.0, sep: 40.0, cap: 6.0, miss: 0.3, flutter: 0.0 }),
@@ -728,9 +876,105 @@ impl Sp {
         self.t
     }
 
+    /// The runners on the band (`BAND_HZ`), each already running (his first over within 30 s),
+    /// and the first one to go to.
+    fn make_band(&mut self) {
+        let mut fs: Vec<f64> = vec![];
+        while fs.len() < BAND_RUNNERS {
+            let f = if self.r.random() < 0.7 { self.r.uniform(0.0, BAND_DENSE_HZ) } else { self.r.uniform(BAND_DENSE_HZ, BAND_HZ) };
+            if fs.iter().all(|&g| (g - f).abs() >= BAND_MIN_HZ) {
+                fs.push(f);
+            }
+        }
+        fs.sort_by(f64::total_cmp);
+        self.vfo = 0.0;
+        for fa in fs {
+            let mut run = Runner::new(&mut self.r, &self.world.pitch, 0.0, 0.0, self.callers);
+            run.shift(-(fa - self.vfo));
+            run.phase = Phase::Invite { at: self.r.uniform(0.0, 30.0), tu: false };
+            run.seen_ours = f64::INFINITY;
+            run.spotted = self.r.random() < SPOTTED;
+            self.band.push(run);
+        }
+        self.next_runner(0.0);
+    }
+
+    /// The frequency we are on, kHz (7000 + our VFO; the runner we are on is within
+    /// `ZERO_BEAT_HZ` of it).
+    pub fn freq_khz(&self) -> f64 {
+        7000.0 + self.vfo / 1000.0
+    }
+
+    /// Where a runner is on the band, Hz above 7.000 MHz.
+    fn fa(&self, run: &Runner) -> f64 {
+        run.f - self.world.pitch.center + self.vfo
+    }
+
+    /// The VFO to `v`: every station moves by as much.
+    fn retune_to(&mut self, v: f64) {
+        let dv = v - self.vfo;
+        if dv == 0.0 {
+            return;
+        }
+        self.vfo = v;
+        self.world.shift(dv);
+        for run in self.band.iter_mut().chain(self.runner.as_mut()) {
+            run.shift(dv);
+        }
+        for n in &mut self.neighbours {
+            n.f -= dv;
+        }
+    }
+
+    /// Choose the next runner and start tuning to him: from the spots the nearest one spotted
+    /// and not in our log; tuning, the next one up the band (down once at its top), worked or not
+    /// (his call tells).
+    fn next_runner(&mut self, t: f64) {
+        let worked = |c: &str, log: &[Qso]| log.iter().any(|q| q.call == c);
+        let fas: Vec<(f64, String, bool)> = self.band.iter().map(|r| (self.fa(r), r.call.clone(), r.spotted)).collect();
+        let pick = if self.tune {
+            let ahead = |dir: f64| fas.iter().filter(|x| (x.0 - self.vfo) * dir > BAND_MIN_HZ / 2.0).min_by(|a, b| ((a.0 - self.vfo) * dir).total_cmp(&((b.0 - self.vfo) * dir))).cloned();
+            match ahead(self.sweep) {
+                Some(x) => Some(x),
+                None => {
+                    self.sweep = -self.sweep;
+                    ahead(self.sweep)
+                }
+            }
+        } else {
+            let near = |all: bool| fas.iter().filter(|x| (all || x.2) && !worked(&x.1, &self.log)).min_by(|a, b| (a.0 - self.vfo).abs().total_cmp(&(b.0 - self.vfo).abs())).cloned();
+            near(false).or_else(|| near(true))
+        };
+        let Some((fa, call, _)) = pick else {
+            self.ours = Ours::Tuning { until: t + 10.0 };
+            return;
+        };
+        // zero-beaten by the operator (or, alone, as the spot rounds it)
+        let off = if self.alone { SPOT_HZ } else { ZERO_BEAT_HZ };
+        let to = fa + self.r.uniform(-off, off);
+        let settle = self.r.uniform(TUNE_SETTLE_S.0, TUNE_SETTLE_S.1);
+        let dur = settle + if self.tune { TUNE_S_PER_KHZ * (to - self.vfo).abs() / 1000.0 } else { 0.0 };
+        // from a spot the rig jumps there at once (a click on the band map); tuning, the band
+        // slides by
+        let from = if self.tune { self.vfo } else { to };
+        self.tuning = Some((from, to, t, t + dur, call));
+        self.ours = Ours::Tuning { until: t + dur };
+    }
+
     /// Advance 0.1 s: the receiver audio and our sidetone (as `Demo::audio`).
     pub fn audio(&mut self) -> (Vec<f32>, Vec<f32>) {
         self.t = ((self.t + 0.1) * 10.0).round() / 10.0;
+        if self.band.is_empty() && self.runner.is_none() {
+            self.make_band();
+        }
+        // tuning: the VFO moves on to him over the tuning time (the band slides by)
+        if let Some((from, to, t0, t1, _)) = self.tuning.clone() {
+            let k = ((self.t - t0) / (t1 - t0).max(0.1)).clamp(0.0, 1.0);
+            self.retune_to(from + (to - from) * k);
+        }
+        for run in &mut self.band {
+            run.step(&mut self.world, &mut self.r, self.t, &self.my);
+        }
         if let Some(run) = self.runner.as_mut() {
             let te = run.te;
             run.step(&mut self.world, &mut self.r, self.t, &self.my);
@@ -739,7 +983,7 @@ impl Sp {
                 self.chance = Some(run.te);
             }
         }
-        for n in self.neighbours.iter_mut() {
+        for n in &mut self.neighbours {
             n.step(&mut self.world, &mut self.near_r, self.t);
         }
         self.world.advance(self.t)
@@ -751,6 +995,12 @@ impl Sp {
         self.sends.push(Sent { t: t0, t1, text: text.into() });
         trace(|| format!("{t0:7.2}-{t1:7.2} we: {text}"));
         t1
+    }
+
+    /// Our last call to the runner on: its pitch from his, Hz (we move away from the others
+    /// calling him), and when it went out.
+    pub fn our_call(&self) -> Option<(f64, f64)> {
+        self.runner.as_ref()?.our_last
     }
 
     /// The decoder's characters since the last look, and with `peek` what its peek adds while
@@ -925,7 +1175,11 @@ impl Sp {
         // TEST after his call ends it; so does his call after TEST (no style sends TEST twice)
         let test_before = words.iter().position(|w| w == "TEST").is_some_and(|p| p + 1 < words.len());
         if (last == "TEST" && pos_call.is_some_and(|p| p + 1 < words.len())) || (last == call && test_before) {
-            let _ = end_word;
+            return off_units >= FAST_UNITS;
+        }
+        // the word his overs of this kind ended with before (`learn`: a runner keeps one style,
+        // "TU W1XX" ends on his call): it ends this one too, as a human who has heard him expects
+        if end_word == Some(last) && std::env::var("DISTILLCW_SP_ENDWORD").map_or(true, |v| v != "0") {
             return off_units >= FAST_UNITS;
         }
         off_units >= SLOW_UNITS
@@ -942,10 +1196,68 @@ impl Sp {
             || w == my || (w.ends_with(my) && w.len() <= my.len() + 2) || (w.len() >= 4 && crate::demo::edit_distance(w, my) <= 1) || (w.len() >= 3 && my.contains(w))
     }
 
+    /// A copy is the runner's: the spotted call in it (spaces dropped, one letter off), or an
+    /// exchange with a state (`5NN MA`: the JA callers send their power).
+    fn is_him(text: &str, call: &str) -> bool {
+        let words: Vec<&str> = text.split_whitespace().collect();
+        if words.windows(2).any(|w| w[0].ends_with("5NN") && contest::STATES.contains(&w[1])) {
+            return true;
+        }
+        let s: Vec<char> = text.chars().filter(|c| *c != ' ').collect();
+        let n = call.chars().count();
+        (n.saturating_sub(1)..=n + 1).any(|m| s.windows(m).any(|w| crate::demo::edit_distance(&w.iter().collect::<String>(), call) <= 1))
+    }
+
     /// His overs after a QSO (TU first) end apart from his CQs (`TU W1XX TEST` after `CQ TEST
     /// W1XX`): which one an over is.
     fn kind(words: &[String]) -> usize {
         usize::from(words.first().is_some_and(|w| w == "TU"))
+    }
+
+    /// Parts of his call heard (2 letters or more, found once in it; a lost ending "W1~" is its
+    /// start): its letters are marked heard; once all have been, over this over or earlier ones,
+    /// a part of it is read as his call.
+    fn mend_call(&mut self, words: &[String], call: &str) -> Vec<String> {
+        if std::env::var("DISTILLCW_SP_CALL").is_ok_and(|v| v == "0") || call.len() < 4 {
+            return words.to_vec();
+        }
+        if self.call_seen.len() != call.len() {
+            self.call_seen = vec![false; call.len()];
+        }
+        let part = |w: &str| {
+            let f = w.trim_end_matches('~');
+            (f.len() >= 2 && f.len() < call.len() && !["TEST", "TU", "CQ"].contains(&f) && call.matches(f).count() == 1).then(|| (call.find(f).unwrap(), f.len()))
+        };
+        for w in words {
+            if w == call {
+                self.call_seen.iter_mut().for_each(|x| *x = true);
+            } else if let Some((i, n)) = part(w) {
+                self.call_seen[i..i + n].iter_mut().for_each(|x| *x = true);
+            }
+        }
+        if !self.call_seen.iter().all(|&x| x) {
+            return words.to_vec();
+        }
+        let out: Vec<String> = words.iter().map(|w| if part(w).is_some() { call.to_string() } else { w.clone() }).collect();
+        if out != words && self.mended_before < self.done_before {
+            self.mended_before = self.done_before;
+            self.stats.call_mended += 1;
+        }
+        out
+    }
+
+    /// His exchange to another heard in an over: another's call, 5NN, his state (`his_state`).
+    fn note_state(&mut self, words: &[String]) {
+        let my = self.my.clone();
+        let Some(i) = words.iter().position(|w| has_rst(w)) else { return };
+        if !words[..i].iter().any(|w| w.len() >= 4 && crate::demo::is_call(w, &my) && !Self::is_mine(w, &my)) {
+            return;
+        }
+        let Some(st) = words.get(i + 1).filter(|w| contest::STATES.contains(&w.as_str()) && *w != "DE") else { return };
+        self.his_state = match self.his_state.take() {
+            Some((s, n)) if s == *st => Some((s, n + 1)),
+            _ => Some((st.clone(), 1)),
+        };
     }
 
     /// The word an inviting over ended with, kept for the next ones: the last of his call, TEST
@@ -962,7 +1274,7 @@ impl Sp {
     pub fn listen(&mut self, e: &mut Engine) -> Result<(), Error> {
         let t = self.t;
         let k = match self.ours {
-            Ours::Tuning { .. } => 0,
+            Ours::Tuning { .. } | Ours::Find => 0,
             Ours::Hunt => 1,
             Ours::Calling { .. } => 2,
             Ours::Logged { .. } => 3,
@@ -975,7 +1287,11 @@ impl Sp {
             // there then is others calling (our own transmission mutes the receiver: nothing then)
             let hint = self.unit_hint();
             let quiet = e.channels.first().and_then(|c| his_keying(c, hint)).is_some_and(|(off, _)| off >= 0.5);
-            if let Some(f) = self.runner.as_ref().map(|r| r.f) {
+            // only while he is silent: the others call while he listens, and a strong runner's
+            // keying spreads tens of Hz either side of him, which would count as callers and
+            // move our call away every time (DISTILLCW_SP_PILE_TX=1: counted while he sends too)
+            let listen_only = std::env::var("DISTILLCW_SP_PILE_TX").map_or(true, |v| v != "1");
+            if let Some(f) = e.channels.first().map(|c| c.f).filter(|_| quiet || !listen_only) {
                 self.pile_t = t;
                 let x = e.recent_audio(crate::FS / 2);
                 if x.len() == crate::FS / 2 {
@@ -1000,24 +1316,107 @@ impl Sp {
         match self.ours {
             Ours::Tuning { until } => {
                 if t >= until {
-                    let run = Runner::new(&mut self.r, &self.world.pitch, t, self.callers);
-                    e.set_single(run.f)?;
+                    // on him: he has been running all along, and we land wherever in his CQs and
+                    // QSOs we land (what he sent before is not heard by the decoder)
+                    let Some((_, to, _, _, call)) = self.tuning.take() else {
+                        self.next_runner(t);
+                        return Ok(());
+                    };
+                    self.retune_to(to);
+                    let Some(i) = self.band.iter().position(|r| r.call == call) else {
+                        self.next_runner(t);
+                        return Ok(());
+                    };
+                    let mut run = self.band.remove(i);
+                    trace(|| format!("{t:7.2} arrive {} ({})", run.call, match run.phase { Phase::Invite { at, .. } => format!("next over at {at:.2}"), Phase::Listen { te, .. } => format!("listening since {te:.2}"), Phase::Answered { .. } => "answering".into() }));
+                    // our calls to the last runner are not to him
+                    run.seen_ours = t;
+                    // tuned to the spot (or zero-beaten): the IF filter on our pitch
+                    self.world.retune(None);
                     let (lo, hi) = self.nearby;
-                    let n = lo + if hi > lo { self.near_r.below(hi - lo + 1) } else { 0 };
-                    let mut taken = vec![];
+                    let n = if hi > 0 { lo + self.near_r.below(hi - lo + 1) } else { 0 };
+                    let mut taken: Vec<f64> = self.band.iter().map(|x| x.f).collect();
                     for _ in 0..n {
                         let nb = Neighbour::new(&mut self.near_r, run.f, &taken, t);
                         taken.push(nb.f);
                         self.neighbours.push(nb);
                     }
                     self.runner = Some(run);
+                    // the oracle too calls only on overs ending after we came
+                    self.human.0 = t;
                     self.stats.runners += 1;
                     self.copied.clear();
                     self.end_word = [None, None];
+                    self.his_state = None;
+                    self.noted_before = f64::NEG_INFINITY;
+                    self.call_seen.clear();
                     self.await_exch = None;
                     self.done_before = t;
                     self.since = t;
                     self.losses = 0;
+                    if self.alone && matches!(self.when, When::Peek | When::Confirmed) {
+                        // no one to zero-beat him: the machine knows his call and the spot, not
+                        // his pitch; it decodes every station near our pitch until one is he,
+                        // then zero-beats him
+                        e.set_skimmer();
+                        let ids: Vec<u64> = e.channels.iter().map(|c| c.id).collect();
+                        for id in ids {
+                            e.close(id);
+                        }
+                        self.heard.clear();
+                        self.ours = Ours::Find;
+                    } else {
+                        // zero-beaten (the operator's ear): he is on our pitch; the human and the
+                        // oracle hear him anywhere in the passband anyway
+                        e.set_single(self.world.pitch.center)?;
+                        self.ours = Ours::Hunt;
+                    }
+                }
+                return Ok(());
+            }
+            Ours::Find => {
+                if t - self.since > FIND_S {
+                    self.stats.not_found += 1;
+                    trace(|| format!("{t:7.2} his carrier not found"));
+                    return self.move_on(t);
+                }
+                // every station within FIND_HZ decoded (the skimmer): he is the one whose copy
+                // holds the spotted call, or a W's exchange (`is_him`)
+                let c = self.world.pitch.center;
+                let call = self.runner.as_ref().unwrap().call.clone();
+                let mut his = None;
+                for ch in e.channels.iter_mut().filter(|ch| (ch.f - c).abs() <= FIND_HZ) {
+                    let evs = std::mem::take(ch.dec.events.get_or_insert_with(Vec::new));
+                    let v = self.heard.entry(ch.id).or_default();
+                    for ev in evs {
+                        if let Some(x) = ev.ch.chars().next() {
+                            v.push(Ch { t: ch.frame_time(ev.frame), c: x });
+                        }
+                    }
+                    let text: String = v.iter().map(|x| x.c).collect();
+                    if his.is_none() && Self::is_him(&text, &call) {
+                        his = Some((ch.id, ch.f));
+                    }
+                }
+                if ((t * 10.0).round() as i64) % 20 == 0 {
+                    let truth = self.runner.as_ref().unwrap().f;
+                    let v: Vec<String> = e.channels.iter().map(|ch| format!("{:.0}:{:?}", ch.f, self.heard.get(&ch.id).map(|v| v.iter().map(|x| x.c).collect::<String>()).unwrap_or_default())).collect();
+                    trace(|| format!("{t:7.2} finding (he is at {truth:.0}): {}", v.join(" ")));
+                }
+                if let Some((id, f)) = his {
+                    let truth = self.runner.as_ref().unwrap().f;
+                    trace(|| format!("{t:7.2} {call} found at {f:.1} Hz (he is at {truth:.1})"));
+                    if (f - truth).abs() > 15.0 {
+                        self.stats.wrong_lock += 1;
+                    }
+                    self.stats.find_s.push(t - self.since);
+                    // that channel on, its copy so far ours
+                    self.copied = self.heard.remove(&id).unwrap_or_default();
+                    self.heard.clear();
+                    e.single_on(id);
+                    // and zero-beat him (the rig retuned by CAT): the IF filter centred on him,
+                    // else the callers on his far side sit on its skirt, missing from our map
+                    self.world.retune(Some(f));
                     self.ours = Ours::Hunt;
                 }
                 return Ok(());
@@ -1057,6 +1456,10 @@ impl Sp {
                         // he answered another: the over before it invited, and ended so
                         if let Some((words, t_first, t_last)) = Self::last_over(&chars, self.done_before) {
                             if words.iter().any(|w| has_rst(w)) && !words.iter().any(|w| w == "TU") {
+                                if t - t_last > 1.0 && self.noted_before < t_first {
+                                    self.noted_before = t_first;
+                                    self.note_state(&words);
+                                }
                                 if let Some((prev, _, _)) = Self::last_over(&chars.iter().filter(|x| x.t < t_first).cloned().collect::<Vec<_>>(), self.done_before - 30.0) {
                                     self.learn(&prev, &call);
                                 }
@@ -1066,6 +1469,8 @@ impl Sp {
                         // his words (after any exchange, misread ones mended), then the calls of
                         // others after his over taken off: his over ends before them
                         let all = Self::over_words(&chars, self.done_before).unwrap_or_default();
+                        let mended = self.mend_call(&all.iter().map(|x| x.0.clone()).collect::<Vec<_>>(), &call);
+                        let all: Vec<(String, f64)> = mended.into_iter().zip(all.iter().map(|x| x.1)).collect();
                         // another was answered: his exchange comes first (its TU is not the
                         // runner's); once heard (a word with 5NN and the one after it, all after
                         // what we have dealt with) the runner's TU follows it
@@ -1139,6 +1544,12 @@ impl Sp {
                         self.chance = None;
                     }
                 }
+                if go && self.log.iter().any(|q| q.call == call) {
+                    // tuning: his call heard, and he is in our log: a dupe, on to the next
+                    self.stats.dupes_passed += 1;
+                    trace(|| format!("{t:7.2} {call} is in the log: passed by"));
+                    return self.move_on(t);
+                }
                 if go {
                     if let Some((w, _, _)) = Self::last_over(&self.copied, self.done_before) {
                         let run = self.runner.as_ref().unwrap();
@@ -1171,7 +1582,9 @@ impl Sp {
                         trace(|| format!("{t:7.2} we call {df:+.0} Hz from him (heard {heard:.0?})"));
                         self.runner.as_mut().unwrap().next_df = Some(df);
                     }
-                    if matches!(self.when, When::Peek | When::Confirmed) && self.pile.iter().any(|&p| p > 0.0) && std::env::var("DISTILLCW_SP_PILE").map_or(true, |v| v != "0") {
+                    // the machine places its call from what it heard itself: on his pitch when its
+                    // map is empty (never from where the others really called)
+                    if matches!(self.when, When::Peek | When::Confirmed) && std::env::var("DISTILLCW_SP_PILE").map_or(true, |v| v != "0") {
                         let df = pile_df(&self.pile);
                         let marks: Vec<String> = self.pile.iter().enumerate().filter(|x| *x.1 > 0.0).map(|(i, &p)| format!("{:+.0}:{p:.0}", (i as f64 - PILE_N as f64) * PILE_BIN)).collect();
                         let rf = self.runner.as_ref().unwrap().f;
@@ -1266,6 +1679,20 @@ impl Sp {
                 if let Some(i) = words.iter().position(|w| Self::is_mine(w, &my)) {
                     let exact = words[i] == my;
                     let state = words[i + 1..].iter().find(|w| contest::STATES.contains(&w.as_str())).cloned();
+                    // his state as heard before we called: taken when the answer lacks it, and
+                    // over the one copied when heard so twice or more
+                    let heard = self.his_state.clone().filter(|_| std::env::var("DISTILLCW_SP_STATE").map_or(true, |v| v != "0"));
+                    let state = match (state, heard) {
+                        (None, Some((h, _))) => {
+                            self.stats.state_heard += 1;
+                            Some(h)
+                        }
+                        (Some(s), Some((h, n))) if s != h && n >= 2 => {
+                            self.stats.state_heard += 1;
+                            Some(h)
+                        }
+                        (s, _) => s,
+                    };
                     match state {
                         Some(st) => {
                             let run = self.runner.as_ref().unwrap();
@@ -1279,6 +1706,7 @@ impl Sp {
                                 sent: self.my.clone(),
                                 exch_ok: st == run.qth,
                                 exch: st,
+                                dupe: false,
                             };
                             let text = if exact { format!("5NN {}", self.power) } else { format!("{my} 5NN {}", self.power) };
                             let end = self.send(&text, t + OUR_REACT_S);
@@ -1300,6 +1728,7 @@ impl Sp {
                     }
                 } else if words.iter().any(|w| has_rst(w)) {
                     // another was answered: his exchange, then the runner's TU
+                    self.note_state(&words);
                     self.done_before = t_last;
                     self.await_exch = Some(t);
                     self.lost_keep(t);
@@ -1369,6 +1798,11 @@ impl Sp {
         let Some((ws, t1, dit)) = self.world.heard_by(&self.ear, &who, t, self.done_before) else { return false };
         let Some(&(_, last_end)) = ws.last() else { return false };
         let words: Vec<String> = ws.into_iter().map(|x| x.0.unwrap_or_else(|| "?".into())).collect();
+        if words.iter().any(|w| has_rst(w)) && t - last_end > 1.0 && self.noted_before < t1 - 1e-9 {
+            self.noted_before = t1;
+            self.note_state(&words);
+        }
+        let words = self.mend_call(&words, call);
         let words = Self::his_words(&words, call);
         // his carrier off since his last word: past a word gap inside the transmission he keys
         // again
@@ -1408,15 +1842,18 @@ impl Sp {
     }
 
     fn move_on(&mut self, t: f64) -> Result<(), Error> {
-        if let Some(run) = self.runner.take() {
-            run.leave(&mut self.world);
-            self.neighbours.clear();
+        if let Some(mut run) = self.runner.take() {
+            run.left(t);
+            self.band.push(run);
         }
+        // those beside him go with him
+        self.neighbours.clear();
+        self.world.txs.retain(|x| !x.who.starts_with("#N"));
         self.human = (f64::NEG_INFINITY, self.r.uniform(REACT.0, REACT.1));
         self.human_at = None;
         self.units.clear();
         self.pile.iter_mut().for_each(|x| *x = 0.0);
-        self.ours = Ours::Tuning { until: t + self.r.uniform(5.0, 10.0) };
+        self.next_runner(t);
         Ok(())
     }
 
@@ -1425,6 +1862,7 @@ impl Sp {
     pub fn state_name(&self) -> &'static str {
         match self.ours {
             Ours::Tuning { .. } => "tuning",
+            Ours::Find => "finding",
             Ours::Hunt => "hunt",
             Ours::Calling { .. } => "calling",
             Ours::Logged { .. } => "logged",
@@ -1470,7 +1908,7 @@ mod tests {
             let mut w = World::with_contest(7, "JL1NIE", 0.0, 0, 0, vec![], Pitch::single(), Some(Contest::default()));
             let mut seen = std::collections::HashSet::new();
             for k in 0..60 {
-                let mut run = Runner::new(&mut r, &w.pitch, 0.0, Some((lo, hi)));
+                let mut run = Runner::new(&mut r, &w.pitch, 0.0, 0.0, Some((lo, hi)));
                 for j in 0..4 {
                     run.enter_listen(&mut w, &mut r, (10 * (4 * k + j)) as f64, 0.0);
                     seen.insert(run.calls.len());

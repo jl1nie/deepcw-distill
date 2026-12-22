@@ -252,12 +252,16 @@ pub struct Sub {
     band: usize,
     rs: Resampler,
     fir: Vec<f32>,
+    /// `fir` in the order its products are summed (newest sample first)
+    taps: crate::fir::Taps,
     fir_hist: Vec<Complex32>,
     n: usize,
     inbuf: Vec<Complex32>,
     pub engine: Engine,
     /// its audio, kept when asked (`Wide::dump`)
     pub dump: Option<Vec<f32>>,
+    /// how long its last run took (s), to hand the busiest out first
+    cost: f32,
 }
 
 impl Sub {
@@ -267,17 +271,14 @@ impl Sub {
         self.rs.process(&self.inbuf, &mut c);
         self.inbuf.clear();
         let l = self.fir.len();
+        // the history holds the last l - 1 samples (it starts with that many zeros)
+        let keep = self.fir_hist.len() - (l - 1);
+        self.fir_hist.drain(..keep);
+        self.fir_hist.extend_from_slice(&c);
+        let mut y = Vec::with_capacity(c.len());
+        self.taps.run(&self.fir_hist, c.len(), &mut y);
         let mut audio = Vec::with_capacity(c.len());
-        for x in c {
-            if self.fir_hist.len() >= l + 4096 {
-                self.fir_hist.drain(..self.fir_hist.len() - (l - 1));
-            }
-            self.fir_hist.push(x);
-            let w = &self.fir_hist[self.fir_hist.len().saturating_sub(l)..];
-            let mut acc = Complex32::new(0.0, 0.0);
-            for (h, v) in self.fir.iter().rev().zip(w.iter().rev()) {
-                acc += *v * *h;
-            }
+        for acc in y {
             let y = acc * mix[self.n % mix.len()];
             self.n += 1;
             audio.push(y.re);
@@ -327,12 +328,14 @@ impl Wide {
                 centre_hz: c,
                 band,
                 rs: Resampler::new(plan.sub_rate),
+                taps: crate::fir::Taps::new((0..fir.len()).rev().map(|k| (k, fir[k]))),
                 fir: fir.clone(),
                 fir_hist: vec![Complex32::new(0.0, 0.0); n],
                 n: 0,
                 inbuf: vec![],
                 engine: Engine::new(model.clone(), c_cfg),
                 dump: None,
+                cost: 0.0,
             });
         }
         if subs.is_empty() {
@@ -377,10 +380,28 @@ impl Wide {
             }
             return Ok(());
         }
-        let per = self.subs.len().div_ceil(threads);
+        // The busy sub-bands sit together (most stations within 30 kHz), so fixed shares left
+        // most threads idle: each thread takes the next sub-band, the costliest (last time)
+        // first, so the long ones start early and the short ones fill in at the end.
+        let mut order: Vec<usize> = (0..self.subs.len()).collect();
+        order.sort_by(|&i, &j| self.subs[j].cost.total_cmp(&self.subs[i].cost));
+        let slots: Vec<std::sync::Mutex<&mut Sub>> = self.subs.iter_mut().map(std::sync::Mutex::new).collect();
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let work = || -> Result<(), Error> {
+            loop {
+                let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some(&i) = order.get(k) else { return Ok(()) };
+                let mut s = slots[i].lock().map_err(|_| -> Error { "a sub-band thread panicked".into() })?;
+                let t0 = std::time::Instant::now();
+                s.run(mix)?;
+                s.cost = t0.elapsed().as_secs_f32();
+            }
+        };
         std::thread::scope(|sc| {
-            let hs: Vec<_> = self.subs.chunks_mut(per).map(|ch| sc.spawn(move || ch.iter_mut().try_for_each(|s| s.run(mix)))).collect();
-            hs.into_iter().try_for_each(|h| h.join().map_err(|_| -> Error { "a sub-band thread panicked".into() })?)
+            let hs: Vec<_> = (1..threads.min(order.len())).map(|_| sc.spawn(work)).collect();
+            let mine = work();
+            hs.into_iter().try_for_each(|h| h.join().map_err(|_| -> Error { "a sub-band thread panicked".into() })?)?;
+            mine
         })
     }
 
