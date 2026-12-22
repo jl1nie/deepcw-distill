@@ -1143,18 +1143,78 @@ contester does: on his pitch unless a caller was heard within 40 Hz of it (he te
 far apart), else the nearest pitch within ±60 Hz with the fewest heard within 40 Hz; the app
 only from its own map, on his pitch when it is empty (-1.6 ± 3.5 QSO/h against the table above).
 
+### The human's ear set from measurements, and the S&P demo reviewed (2026-12-23)
+
+The user found the human model's S&P figure implausible: 95% of the perfect decoder, with no QSO
+logged wrong. Two settings were changed, and the perfect decoder was not one.
+
+**Settings decided, with their evidence** (`HUMAN_T_DB`, `HUMAN_THINK_S`, `ORACLE_THINK_S` in
+`core/src/sp.rs`; the other demos take them from `DISTILLCW_HUMAN=-12,40,6,0.3
+DISTILLCW_ORACLE_DELAY=0.6 DISTILLCW_ORACLE_LATENCY=0.6`):
+
+| Setting | Was | Now | Why |
+|---|---|---|---|
+| Ear: half the characters copied at 20 wpm, key-down, dB in 2500 Hz | -15 | **-12** | the median operator of the ZRO tests, below |
+| Fluttery signal needs | S&P 0 dB more | **6 dB** more | as in the other demos (an assumption) |
+| Taking in an answer before sending | S&P 0.3 s | **0.6 s** | as in the pileup (the user's decision) |
+| Overlap 40 Hz / 6 dB, misreads 0.3 | | unchanged | assumptions, no measurement found |
+| Calling at the end of a CQ | 0.1-0.3 s | unchanged | he expects the word; the rivals do the same |
+
+- **The measurement**: W2RS (Ray Soifer), [The Weak-Signal Capability of the Human
+  Ear](https://www.n1bug.com/www.n1bug.net/tech/w2rs/humanear.html), AMSAT's ZRO tests of
+  1985-1992: five random digits at 10 wpm, each number sent three times, 3 dB weaker each level;
+  the best level of 391 operators: Z4 22, Z5 46, Z6 104, Z7 123, Z8 81, Z9 15. The median, Z7,
+  is -0.6 dB key-down in 100 Hz; the best quarter copied Z8 (-3.6 dB) or weaker.
+- **Converted**: 100 Hz to 2500 Hz is 10·log10(25) = 14.0 dB, so Z7 is -14.6 dB and Z8 -17.6 dB.
+  20 wpm has half the energy a character: +3 dB, so -11.6 and -14.6 dB. Three sendings of which
+  each gives half the digits give 88% of them, about a five-digit number right half the time, so
+  the level stands for our 50% a character. -12 is the median operator, the old -15 the best
+  quarter. They listened in quiet to steady signals: on a contest band an ear does no better.
+- **Other sources, less direct**: PA3FWM's [table](https://www.pa3fwm.nl/technotes/tn09b.html)
+  puts the ZRO test at -18 dB in 2500 Hz (level Z8, the best operators); one listener
+  ([PA2OHH](https://qsl.net/pa2ohh/24nerd.htm)) at 6 wpm found -10 dB just decodable, -12 perhaps,
+  -14 not; VOACAP's required SNR for CW is 19 dB-Hz now, 24 before (-15 and -10 dB in 2500 Hz).
+  Montnemery et al. (Scand. Audiol. 1991, 1995) measured recognition against SNR and speed: the
+  papers could not be read, so nothing is taken from them.
+- **Still in his favour**: he knows whose transmission he hears and exactly when it ends.
+
+**The perfect decoder** (`oracle`) in the S&P demo knew only when to call; it read the answers
+with our decoder. It now reads the truth: 76.8 → 100.0 QSO/h.
+
+**What the review of the S&P demo found** (fixed):
+- **The rivals were hardly on the air.** Each time any of the 60 runners picked a caller, every
+  caller on the band about to start was silenced, so neither the app nor the human heard the
+  pile. Earlier S&P figures were measured so.
+- **Calls over his own over**: part of his call still being sent read as the whole; the TU of `TU
+  W1XX TEST` taken for its end (his speed read too fast before it is learnt); a caller's TU taken
+  for the runner's; the start of his call taken for another's. They were not counted either (4 of
+  304 calls now go out too early).
+- A runner left without a QSO is not gone back to for 3 minutes; his exchange after our `AGN?`
+  counts as ours; another call that shares four of our letters (JL1NAB for JL1NIE) does not.
+
+| 15 seeds, 10 minutes, QSO/h | Before the review | Now |
+|---|---|---|
+| App, peek | 45.2 | **53.6** (+8.4 ± 4.8, standard error) |
+| Human model | 58.8 | 71.6 |
+| Perfect decoder | 73.2 (not perfect) | 100.0 |
+
+The app is 18.0 ± 4.5 under the human. With 1-4 more runners nearby (the window's default) it
+makes 56.0. A less sensitive ear matters little here (72.8 at -15 dB and 0.3 s): the runners
+are strong.
+
 ### Every demo now
 
 | 10-minute runs | App | Human model | Perfect decoder | App / human |
 |---|---|---|---|---|
-| Pileup (30 seeds) | 138.6 | 160.0 | 261.6 | 87% |
-| Single (60) | 111.8 | 125.7 | 145.0 | 89% |
-| Contest run (30; valid QSOs: call and state right, no dupes) | 97.2 (7 busts) | 133.4 (4) | 171.2 (8) | 73% |
-| S&P on the band, the app with the peek (15) | 49.6 | 55.2 | 71.6 | 90% |
+| Pileup (30 seeds) | 138.6 | 154.6 | 261.6 | 90% |
+| Single (60) | 111.8 | 113.9 | 145.0 | 98% |
+| Contest run (30; valid QSOs: call and state right, no dupes) | 97.2 (7 busts) | 122.6 (13) | 171.2 (8) | 79% |
+| S&P on the band, the app with the peek (15) | 53.6 | 71.6 | 100.0 | 75% |
 
 The human model and the perfect decoder hear the other runners too and use the same rules (the
 perfect decoder's busts in the run come from them). The figures before this section were
-measured on the earlier conditions.
+measured on the earlier conditions, and with the human's ear at -15 dB: with it the human makes
+160.0, 125.7 and 137.8 in the first three rows (133.4 when the contest was first measured).
 
 Not simulated: a caller who sends a wrong call, callers zero-beaten on top of each other more
 often than our spread gives, conditions that change over the hours, how often stations really

@@ -33,7 +33,7 @@ rules are written by hand, and these are what changed.
 - **The web version plays sound in Firefox and on iPhone** (with the ring/silent switch on, too),
   and from the first tap when the demo starts by itself.
 - **Stations at once** (⚙): the least and the most stations calling at the same time in each demo
-  (Pileup 1-10, Single 1-3, Contest Run 2-5, S&P 2-5 other JA stations), and in S&P how many more
+  (Pileup 1-10, Single 1-3, Contest Run 1-5, S&P 1-5 other JA stations), and in S&P how many more
   W/VE runners are put 70-250 Hz from the one you call (1-4). Measured figures are for the
   command line's settings, not these.
 - **Contest numbers**: the other JA stations send their power in the forms used on the air (`ATT`,
@@ -41,6 +41,10 @@ rules are written by hand, and these are what changed.
 - **S&P answers a misread call**: an answer to `JL1NHEE` was taken for another station's; four or
   more letters of your call in a row (all but two of them) now count as yours, and your call is
   sent with the exchange to set it right.
+- **S&P corrected**: the other callers are heard (most were cut off before they began), we no longer
+  call while the runner is still sending, and a runner left without a QSO is not gone back to for 3
+  minutes. 54 QSOs an hour, against 72 for the modelled human, whose ear now follows published
+  measurements ([results.md](docs/en/results.md)).
 
 ## DistillCW 0.4.2 (2026-12-22)
 
