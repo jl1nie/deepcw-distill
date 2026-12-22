@@ -27,8 +27,9 @@ rules are written by hand, and these are what changed.
   runner always sends TU after a QSO (`TU W1XX TEST`, `TU W1XX`, `TU`); we complete his call
   from parts heard over several overs when fading cuts it, learn his state from his QSOs with
   others and the word his overs end with, as an operator who listens before calling does. The
-  frequency we are on and our call's pitch from his (moved away from the other callers) are
-  shown.
+  frequency we are on and our call's pitch from his (moved away from the other callers, within
+  60 Hz, counted only while he listens: a strong runner's keying no longer looks like a pile)
+  are shown. Runners hear through a 250-500 Hz filter and are no louder than +15 dB.
 - **The web version plays sound in Firefox and on iPhone** (with the ring/silent switch on, too),
   and from the first tap when the demo starts by itself.
 

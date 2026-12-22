@@ -193,8 +193,9 @@ same stations call again at about the same moment, so a pileup does not spread o
   comes with the spot) and zero-beat him; the band moves with you, so his neighbours and their
   callers are other stations every time, and you land anywhere in his cycle of CQs and QSOs.
   After a QSO he always sends TU (`TU W1XX TEST`, `TU W1XX` or `TU`). You call him as his CQ
-  or TU ends; he answers the call he copies clear first, and you call where the fewest callers
-  were heard (the waterfall and the TX line show how far from him, e.g. `◆ +80`). When fading
+  or TU ends; he answers the call he copies clear first, and you call within 60 Hz of him (he
+  listens through a 250-500 Hz filter) where the fewest callers were heard while he listened
+  (the waterfall and the TX line show how far from him, e.g. `◆ -30`). When fading
   cuts his call, the parts heard over several overs complete it; his state is learnt from his
   QSOs with the others too, so an answer whose state was lost is still logged. With **Peek**
   ticked the app calls as soon as the decoder's peek completes his CQ (about 0.2 s after he

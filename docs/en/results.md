@@ -1118,6 +1118,24 @@ stations waiting from the start and never none (`DISTILLCW_SP_EMPTY=1`: as befor
 
 With competition for every runner the decoder's distance from the ear shows again.
 
+Then a user saw the app move its call far from every strong runner: it counted the spectral
+peaks around him while he sent too, and a strong runner's keying spreads tens of Hz either side.
+It now counts only while he listens, as the callers call only then (-1.2 ± 3.4 QSO/h alone:
+the gain is that the call no longer jumps away). The band got three more traits a contester
+knows: each runner listens through a filter 250-500 Hz wide (one each; flat over its middle
+60%, down 15 dB at its edge, deaf outside), the callers spread over ±100 Hz, we call within
+±60 Hz (inside the narrowest filter's flat part), and a runner is no louder than +15 dB in
+2500 Hz (the RBN draw reached about +27 dB; a JA ear on a modest antenna hears less):
+
+| 15 seeds | Before | After |
+|---|---|---|
+| Human model | 67.6 | 55.2 |
+| App, peek | 56.4 | 51.2 |
+| Perfect decoder | 80.4 | 71.2 |
+| App - human | -11.2 ± 5.6 | -4.0 ± 5.3 |
+
+Moving away now gains less, for everyone.
+
 ### Every demo now
 
 | 10-minute runs | App | Human model | Perfect decoder | App / human |
@@ -1125,7 +1143,7 @@ With competition for every runner the decoder's distance from the ear shows agai
 | Pileup (30 seeds) | 138.6 | 160.0 | 261.6 | 87% |
 | Single (60) | 111.8 | 125.7 | 145.0 | 89% |
 | Contest run (30; valid QSOs: call and state right, no dupes) | 97.2 (7 busts) | 133.4 (4) | 171.2 (8) | 73% |
-| S&P on the band, the app with the peek (15) | 56.4 | 67.6 | 80.4 | 83% |
+| S&P on the band, the app with the peek (15) | 51.2 | 55.2 | 71.2 | 93% |
 
 The human model and the perfect decoder hear the other runners too and use the same rules (the
 perfect decoder's busts in the run come from them). The figures before this section were
