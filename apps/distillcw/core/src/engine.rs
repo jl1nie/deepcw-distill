@@ -369,6 +369,11 @@ impl Tx {
 }
 
 impl Engine {
+    /// The model this engine runs (to start another engine on the same weights).
+    pub fn model(&self) -> Arc<Model> {
+        self.model.clone()
+    }
+
     pub fn new(model: Arc<Model>, cfg: Config) -> Self {
         let mut planner = FftPlanner::<f32>::new();
         let wf_win = hanning(WF_FFT).into_iter().map(|v| v as f32).collect();

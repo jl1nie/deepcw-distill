@@ -490,6 +490,7 @@ impl World {
 }
 
 // ------------------------------------------------------------------ world
+#[derive(Clone)]
 pub struct Caller {
     pub call: String,
     pub f: f64,
@@ -506,6 +507,12 @@ pub struct Caller {
     gave_exch: bool,
     /// contest: the state or province it sends (empty otherwise)
     pub qth: String,
+    /// its own reaction: how long after our over it starts calling, s (the same every round,
+    /// within ±0.1 s), and its chance of calling again in each round (`World::sticky`)
+    react: f64,
+    keen: f64,
+    /// in a QSO with another run station until then (contest): it does not call us meanwhile
+    busy_until: f64,
 }
 
 /// A transmission on the air (`who` empty: us).
@@ -557,6 +564,15 @@ pub struct World {
     noise: NoiseState,
     /// which callers flutter (`Band::flutter`), and how: its own draws, as `noise`
     flutter_r: Rng,
+    /// callers keep their habits (`Caller::react`, `keen`): after AGN? or a QSO the ones that
+    /// called call again first, at the same moment, so an overlap repeats as on the air. Off
+    /// (`DISTILLCW_SHUFFLE=1`): the callers of each round drawn afresh, with a fresh delay, as
+    /// before 2026-12-22
+    pub sticky: bool,
+    /// the callers' habits: their own draws, so that calls, levels and pitches are the same
+    habit_r: Rng,
+    /// contest: stations we worked that will call us again (a dupe), and when
+    returning: Vec<(f64, Caller)>,
 }
 
 /// The band as every demo hears it, beyond white noise: the noise's level steps, static
@@ -608,7 +624,23 @@ impl Band {
     }
 }
 
-/// The band's noise (`Band`) and, in the contest, another JA station running near us.
+/// Another JA station running near us in the contest, and the W/VE station working it.
+#[derive(Default)]
+struct QrmRun {
+    /// on until, next on, its next over
+    until: f64,
+    next_on: f64,
+    next_tx: f64,
+    call: String,
+    f: f64,
+    snr: f64,
+    /// what comes next: 0 CQ, 1 a caller's call, 2 our report to him, 3 his report, 4 TU
+    step: usize,
+    /// the station answering it: call, state, pitch, level, keying
+    caller: Option<(String, String, f64, f64, Keying)>,
+}
+
+/// The band's noise (`Band`) and, in the contest, other JA stations running near us.
 struct NoiseState {
     r: Rng,
     /// level now and where it goes, dB; next change, s
@@ -618,14 +650,8 @@ struct NoiseState {
     /// next QRN crash, s; the end of a crash that runs past a block
     next_qrn: f64,
     qrn_tail: Vec<f32>,
-    /// the other run station: on until, next on, its next over, its call, pitch, level, over number
-    qrm_until: f64,
-    qrm_next_on: f64,
-    qrm_next_tx: f64,
-    qrm_call: String,
-    qrm_f: f64,
-    qrm_snr: f64,
-    qrm_k: usize,
+    /// the other run stations near us (`Contest::qrm_n`)
+    qrm: Vec<QrmRun>,
     /// the noise level of each block: (end time, dB), the last two minutes
     hist: VecDeque<(f64, f64)>,
 }
@@ -684,6 +710,9 @@ impl World {
             contest,
             band: Band::from_env(),
             flutter_r: Rng::new(seed ^ 0xf1_0773),
+            sticky: !env_flag("DISTILLCW_SHUFFLE"),
+            habit_r: Rng::new(seed ^ 0x4ab_175),
+            returning: vec![],
             noise: NoiseState {
                 r: Rng::new(seed ^ 0xc0_7e57),
                 db: 0.0,
@@ -691,13 +720,7 @@ impl World {
                 next_step: 0.0,
                 next_qrn: 0.0,
                 qrn_tail: vec![],
-                qrm_until: -1.0,
-                qrm_next_on: 0.0,
-                qrm_next_tx: 0.0,
-                qrm_call: String::new(),
-                qrm_f: 0.0,
-                qrm_snr: 0.0,
-                qrm_k: 0,
+                qrm: vec![],
                 hist: VecDeque::new(),
             },
             pitch,
@@ -721,10 +744,12 @@ impl World {
             let (b, n) = (&w.band, &mut w.noise);
             n.next_step = n.r.uniform(10.0, 60.0);
             n.next_qrn = if b.qrn > 0.0 { n.r.exponential(1.0 / b.qrn) } else { f64::INFINITY };
-            n.qrm_next_on = match &w.contest {
-                Some(c) if c.qrm > 0.0 => n.r.exponential(QRM_ON_S * (1.0 - c.qrm) / c.qrm),
-                _ => f64::INFINITY,
-            };
+            if let Some(c) = w.contest.as_ref().filter(|c| c.qrm > 0.0) {
+                for _ in 0..c.qrm_n {
+                    let next_on = n.r.exponential(QRM_ON_S * (1.0 - c.qrm) / c.qrm);
+                    n.qrm.push(QrmRun { until: -1.0, next_on, ..Default::default() });
+                }
+            }
         }
         for _ in 0..backlog {
             let c = w.new_caller(0.0);
@@ -756,14 +781,24 @@ impl World {
             let fd = r.uniform(0.05f64.ln(), 1.0f64.ln()).exp();
             Some(Fading::new(r, fd))
         };
-        let c = Caller { call, f, snr, kp, fade: None, phase: 2.0 * PI * r.random(), leave: t + r.uniform(900.0, 3600.0), worked: false, correcting: false, gave_exch: false, qth: String::new() };
+        let c = Caller { call, f, snr, kp, fade: None, phase: 2.0 * PI * r.random(), leave: t + r.uniform(900.0, 3600.0), worked: false, correcting: false, gave_exch: false, qth: String::new(), react: 0.0, keen: 0.0, busy_until: 0.0 };
         // a polar path: flutter instead of the slow fading (its own draws: the rest is the same)
         let fr = &mut self.flutter_r;
         if fr.random() < self.band.flutter {
             let fd = fr.uniform(5.0, 15.0);
             fade = Some(Fading::new(fr, fd));
         }
-        Caller { fade, ..c }
+        let (react, keen) = self.habits();
+        Caller { fade, react, keen, ..c }
+    }
+
+    /// A caller's habits: its reaction after our over (0.4-1.5 s, most of them quick) and
+    /// its chance of calling in a round (most call every time; a few sit some out).
+    fn habits(&mut self) -> (f64, f64) {
+        let h = &mut self.habit_r;
+        let react = CALL_MIN_S + 1.1 * h.random().powf(1.5);
+        let keen = if h.random() < 0.8 { h.uniform(0.9, 1.0) } else { h.uniform(0.5, 0.9) };
+        (react, keen)
     }
 
     /// A W/VE station in the contest: RBN's speeds and levels (`contest`), flutter on the polar
@@ -792,7 +827,10 @@ impl World {
             let fd = r.uniform(0.05f64.ln(), 1.0f64.ln()).exp();
             Some(Fading::new(r, fd))
         };
-        Caller { call, f, snr, kp, fade, phase: 2.0 * PI * r.random(), leave: t + r.uniform(20.0, 180.0), worked: false, correcting: false, gave_exch: false, qth }
+        let leave = t + r.uniform(20.0, 180.0);
+        let phase = 2.0 * PI * r.random();
+        let (react, keen) = self.habits();
+        Caller { call, f, snr, kp, fade, phase, leave, worked: false, correcting: false, gave_exch: false, qth, react, keen, busy_until: 0.0 }
     }
 
     /// The band noise's level at t against the nominal, dB (the contest's steps; else 0).
@@ -810,6 +848,15 @@ impl World {
             let c = self.new_caller(self.next_arrival);
             self.pool.push(c);
             self.next_arrival += self.r.exponential(60.0 / self.rate.max(1e-3));
+        }
+        while let Some(i) = self.returning.iter().position(|r| r.0 <= t) {
+            let (back, mut c) = self.returning.swap_remove(i);
+            c.worked = false;
+            c.correcting = false;
+            c.gave_exch = false;
+            c.busy_until = 0.0;
+            c.leave = back + self.habit_r.uniform(20.0, 180.0);
+            self.pool.push(c);
         }
         self.pool.retain(|c| !c.worked && c.leave > t);
     }
@@ -959,9 +1006,13 @@ impl World {
         let contest = self.contest.is_some();
         let fits = |call: &str, f: &str| call.contains(f) || (contest && partial_fits(call, f));
         for i in 0..self.pool.len() {
+            if self.pool[i].busy_until > t_end {
+                continue;
+            }
             let p = match frag {
                 Some(f) if fits(&self.pool[i].call, f) => 0.9,
                 Some(_) => 0.1,
+                None if self.sticky => self.pool[i].keen,
                 None => 0.85,
             };
             if self.r.random() < p {
@@ -972,11 +1023,25 @@ impl World {
             let j = self.r.below(i + 1);
             cand.swap(i, j);
         }
+        if self.sticky {
+            // those who called last round are on the air first: a pileup does not thin out
+            // because we sent AGN?
+            let last: HashSet<&str> = self.last_cycle.iter().map(|x| x.1.as_str()).collect();
+            let pool = &self.pool;
+            cand.sort_by_key(|&i| !last.contains(pool[i].call.as_str()));
+        }
         self.last_cycle.clear();
         for &ci in cand.iter().take(self.max_callers) {
             // from 0.4 s: on the IC-705 recordings of 2026-12-19 (a POTA pileup and a QSO, 42
             // overs) no one started sooner (0.2 s before; user, 2026-12-19)
-            let delay = if self.r.random() < 0.03 { self.r.uniform(2.0, 3.5) } else { self.r.uniform(CALL_MIN_S, 1.5) };
+            let late = self.r.random() < 0.03;
+            let delay = if late {
+                self.r.uniform(2.0, 3.5)
+            } else if self.sticky {
+                (self.pool[ci].react + self.r.uniform(-0.1, 0.1)).max(CALL_MIN_S)
+            } else {
+                self.r.uniform(CALL_MIN_S, 1.5)
+            };
             let call = self.pool[ci].call.clone();
             let qth = self.pool[ci].qth.clone();
             // contest: a station whose call our partial fits sends its full call and its
@@ -1101,9 +1166,15 @@ impl World {
         self.transmit(ci, &text, t_end + delay);
     }
 
-    fn mark_worked(&mut self, call: &str) {
+    fn mark_worked(&mut self, call: &str, t: f64) {
+        let dupe = self.contest.as_ref().map_or(0.0, |c| c.dupe);
         if let Some(c) = self.pool.iter_mut().find(|c| c.call == call) {
             c.worked = true;
+            // a station that does not check its log calls us again later
+            if dupe > 0.0 && self.habit_r.random() < dupe {
+                let back = t + self.habit_r.uniform(60.0, 600.0);
+                self.returning.push((back, c.clone()));
+            }
         }
     }
 
@@ -1262,38 +1333,56 @@ impl World {
             nz.next_qrn += nz.r.exponential(1.0 / b.qrn);
         }
         let Some(c) = self.contest.clone() else { return };
-        // another JA station running 120-230 Hz off our frequency (`qrm_around`), strong, now and
-        // then
-        if t >= nz.qrm_next_on && t > nz.qrm_until {
-            nz.qrm_until = t + nz.r.uniform(0.5, 1.5) * QRM_ON_S;
-            nz.qrm_next_on = nz.qrm_until + nz.r.exponential(QRM_ON_S * (1.0 - c.qrm) / c.qrm.max(1e-6));
-            let side = if nz.r.random() < 0.5 { -1.0 } else { 1.0 };
-            nz.qrm_f = self.qrm_around.unwrap_or(self.pitch.center) + side * nz.r.uniform(120.0, 230.0);
-            nz.qrm_snr = nz.r.uniform(8.0, 25.0);
-            let pre = ["JA", "JH", "JR", "JE", "JF", "JG", "JI", "JJ", "JK", "JL", "JM", "JN", "JO", "JP", "JQ", "JS", "7K", "7L"];
-            let sfx: String = (0..2 + nz.r.below(2)).map(|_| (b'A' + nz.r.below(26) as u8) as char).collect();
-            nz.qrm_call = format!("{}{}{}", pre[nz.r.below(pre.len())], nz.r.below(10), sfx);
-            nz.qrm_next_tx = t;
-            nz.qrm_k = 0;
-        }
-        if t <= nz.qrm_until && t >= nz.qrm_next_tx {
-            let text = match nz.qrm_k % 3 {
-                0 => format!("CQ TEST {}", nz.qrm_call),
-                1 => format!("{} 5NN ATT", contest::wve_call(&mut nz.r)),
-                _ => if nz.r.random() < 0.5 { "TU".to_string() } else { format!("TU {}", nz.qrm_call) },
+        // other JA stations running near us (`qrm_around`), strong, each on and off by itself,
+        // and the W/VE stations answering them
+        let around = self.qrm_around.unwrap_or(self.pitch.center);
+        for q in 0..nz.qrm.len() {
+            if t >= nz.qrm[q].next_on && t > nz.qrm[q].until {
+                let taken: Vec<f64> = nz.qrm.iter().filter(|x| x.until >= t).map(|x| x.f).collect();
+                let mut f = around;
+                for _ in 0..20 {
+                    let side = if nz.r.random() < 0.5 { -1.0 } else { 1.0 };
+                    f = around + side * nz.r.uniform(c.qrm_hz.0, c.qrm_hz.1);
+                    if taken.iter().all(|&g| (g - f).abs() >= 60.0) {
+                        break;
+                    }
+                }
+                let pre = ["JA", "JH", "JR", "JE", "JF", "JG", "JI", "JJ", "JK", "JL", "JM", "JN", "JO", "JP", "JQ", "JS", "7K", "7L"];
+                let sfx: String = (0..2 + nz.r.below(2)).map(|_| (b'A' + nz.r.below(26) as u8) as char).collect();
+                let call = format!("{}{}{}", pre[nz.r.below(pre.len())], nz.r.below(10), sfx);
+                let until = t + nz.r.uniform(0.5, 1.5) * QRM_ON_S;
+                let next_on = until + nz.r.exponential(QRM_ON_S * (1.0 - c.qrm) / c.qrm.max(1e-6));
+                let snr = nz.r.uniform(8.0, 25.0);
+                nz.qrm[q] = QrmRun { until, next_on, next_tx: t, call, f, snr, step: 0, caller: None };
+            }
+            if !(t <= nz.qrm[q].until && t >= nz.qrm[q].next_tx) {
+                continue;
+            }
+            let run = &mut nz.qrm[q];
+            // (text, from the runner?)
+            let (text, runner) = match run.step {
+                0 => (format!("CQ TEST {}", run.call), true),
+                1 => (run.caller.as_ref().map(|x| x.0.clone()).unwrap_or_default(), false),
+                2 => (format!("{} 5NN ATT", run.caller.as_ref().map(|x| x.0.as_str()).unwrap_or("")), true),
+                3 => (format!("{} {}", if nz.r.random() < 0.5 { "TU 5NN" } else { "5NN" }, run.caller.as_ref().map(|x| x.1.as_str()).unwrap_or("")), false),
+                _ => (if nz.r.random() < 0.5 { "TU".to_string() } else { format!("TU {}", run.call) }, true),
             };
-            nz.qrm_k += 1;
-            let k = Keying::exact(nz.r.uniform(28.0, 34.0));
+            let (who, f, snr, k) = if runner {
+                (format!("#{}", run.call), run.f, run.snr, Keying::exact(nz.r.uniform(28.0, 34.0)))
+            } else {
+                let x = run.caller.as_ref().expect("a caller");
+                (format!("#{}", x.0), x.2, x.3, x.4.clone())
+            };
             let (env, ends) = envelope(&mut nz.r, &text, &k);
             let len = env.len() as f64 / FS as f64;
-            let ps = 10f64.powf(nz.qrm_snr / 10.0) * 2500.0 / (FS as f64 / 2.0);
+            let ps = 10f64.powf(snr / 10.0) * 2500.0 / (FS as f64 / 2.0);
             self.txs.push_back(Tx {
-                who: format!("#{}", nz.qrm_call),
+                who,
                 text,
                 t0: t,
                 t1: t + len,
-                f: nz.qrm_f,
-                snr: nz.qrm_snr,
+                f,
+                snr,
                 wpm: k.wpm,
                 word_ends: ends.iter().map(|&e| t + e as f64 / FS as f64).collect(),
                 seen: 0,
@@ -1303,8 +1392,37 @@ impl World {
                 phase: 0.0,
                 fade: None,
             });
-            // its callers (far away) are not heard here: a gap, then its next over
-            nz.qrm_next_tx = t + len + nz.r.uniform(2.0, 4.5);
+            let run = &mut nz.qrm[q];
+            run.step = match run.step {
+                // a CQ: answered (a W/VE station near its pitch), or the next CQ after a gap
+                0 if nz.r.random() < c.qrm_callers => {
+                    // half the time one of the W/VE stations around that may call us too (they
+                    // tune from one JA to the next; not one calling us or in a QSO with us),
+                    // busy with this one until the QSO is over; else a station we never hear again
+                    let last: HashSet<&str> = self.last_cycle.iter().map(|x| x.1.as_str()).collect();
+                    let free: Vec<usize> =
+                        (0..self.pool.len()).filter(|&i| self.pool[i].busy_until < t && !last.contains(self.pool[i].call.as_str()) && self.pool[i].leave < t + 55.0).collect();
+                    let f = run.f + nz.r.uniform(-40.0, 40.0);
+                    if !free.is_empty() && nz.r.random() < 0.5 {
+                        let i = free[nz.r.below(free.len())];
+                        let p = &mut self.pool[i];
+                        p.busy_until = t + 30.0;
+                        run.caller = Some((p.call.clone(), p.qth.clone(), f, p.snr, p.kp.clone()));
+                    } else {
+                        let call = contest::wve_call(&mut nz.r);
+                        let st = contest::state_of(&mut nz.r, &call);
+                        let mut kp = Keying::caller(&mut nz.r);
+                        kp.wpm = c.wpm(&mut nz.r);
+                        let snr = c.snr(&mut nz.r);
+                        run.caller = Some((call, st, f, snr, kp));
+                    }
+                    1
+                }
+                0 => 0,
+                4 => 0,
+                s => s + 1,
+            };
+            run.next_tx = t + len + if run.step == 0 { nz.r.uniform(2.0, 4.5) } else { nz.r.uniform(CALL_MIN_S, 1.2) };
         }
     }
 }
@@ -1819,6 +1937,10 @@ pub struct Picker {
     /// only calls that can be calling us are answered (contest: W/VE only, `contest::is_wve`;
     /// a call outside that is a miscopy, or another run station); None: any call
     pub valid: Option<fn(&str) -> bool>,
+    /// other run stations no contact for us (contest: a JA running), found on the band by
+    /// the skimmer (`Demo::scan`): (pitch, remembered until). A contact's call heard there is
+    /// calling that station, not us
+    pub runs: Vec<(f64, f64)>,
 }
 
 impl Picker {
@@ -1829,7 +1951,7 @@ impl Picker {
     pub const THETA_SINGLE: f32 = 0.5;
 
     pub fn new(my: &str, rounds: Rounds) -> Self {
-        Self { my: my.into(), theta: 0.9, strong_db: 15.0, rounds, from: 0.0, n_rounds: 0, words: vec![], pending: vec![], last_char: -1e9, held: None, crowd: Crowd::off(), prev: vec![], valid: None }
+        Self { my: my.into(), theta: 0.9, strong_db: 15.0, rounds, from: 0.0, n_rounds: 0, words: vec![], pending: vec![], last_char: -1e9, held: None, crowd: Crowd::off(), prev: vec![], valid: None, runs: vec![] }
     }
 
     fn begin(&mut self, t: f64) {
@@ -1937,10 +2059,30 @@ impl Picker {
         self.words.iter().chain(extra).collect()
     }
 
+    /// How long another station's run frequency is remembered after it was last heard there, s,
+    /// and how close to it a word counts as its traffic, Hz.
+    const RUN_MEMORY_S: f64 = 300.0;
+    const RUN_HZ: f64 = 50.0;
+
+    /// Another station that is no contact for us runs here (`runs`, as of `t`).
+    pub fn mark_run(&mut self, f: f64, t: f64) {
+        let until = t + Self::RUN_MEMORY_S;
+        match self.runs.iter_mut().find(|r| (r.0 - f).abs() <= Self::RUN_HZ) {
+            Some(r) => *r = (f, until),
+            None => self.runs.push((f, until)),
+        }
+        self.runs.retain(|r| r.1 >= t);
+    }
+
+    /// At this pitch another station runs that is no contact for us (`runs`).
+    pub fn near_run(&self, f: f64) -> bool {
+        self.runs.iter().any(|r| (r.0 - f).abs() <= Self::RUN_HZ)
+    }
+
     /// Calls copied well enough to answer.
     pub fn calls(&self, all: bool) -> Vec<Token> {
         let mut best: HashMap<&str, (&Token, usize)> = HashMap::new();
-        for k in self.heard(all).into_iter().filter(|k| is_call(&k.text, &self.my) && self.valid.is_none_or(|v| v(&k.text))) {
+        for k in self.heard(all).into_iter().filter(|k| is_call(&k.text, &self.my) && self.valid.is_none_or(|v| v(&k.text)) && !self.near_run(k.f)) {
             let b = best.entry(&k.text).or_insert((k, 0));
             b.1 += 1;
             if k.conf > b.0.conf {
@@ -2051,7 +2193,7 @@ impl Picker {
     }
 
     fn fragment(&self, all: bool) -> Option<Token> {
-        let mut f: Vec<&Token> = self.heard(all).into_iter().filter(|k| is_fragment(&k.text, &self.my) && k.conf >= self.theta).collect();
+        let mut f: Vec<&Token> = self.heard(all).into_iter().filter(|k| is_fragment(&k.text, &self.my) && k.conf >= self.theta && !self.near_run(k.f)).collect();
         f.sort_by(|a, b| b.text.len().cmp(&a.text.len()).then(a.t_first.total_cmp(&b.t_first)));
         // '~': the human model's mark for a word whose later characters were lost
         f.first().map(|k| Token { text: k.text.trim_end_matches('~').chars().take(4).collect(), ..(*k).clone() })
@@ -2072,6 +2214,8 @@ impl Picker {
 pub struct Stats {
     pub qsos: usize,
     pub busts: usize,
+    /// QSOs with a station already in the log (counted in `qsos`)
+    pub dupes: usize,
     pub corrections: usize,
     pub agn: usize,
     pub partials: usize,
@@ -2126,6 +2270,8 @@ pub struct Qso {
     /// contest: the state logged, and whether it is the one the station sent
     pub exch: String,
     pub exch_ok: bool,
+    /// contest: a station already in the log (worked as any QSO; no points)
+    pub dupe: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, serde::Serialize)]
@@ -2331,6 +2477,33 @@ impl Operator {
         self.tokens.iter().chain(extra).collect()
     }
 
+    /// `DISTILLCW_ROUNDLOG=FILE`: one JSON line per decision on the callers (a call answered,
+    /// a partial call, AGN?), with what the operator heard and what was on the air (the truth,
+    /// for measurement only: nothing here feeds a decision). `DISTILLCW_ROUNDTAG` labels the run.
+    fn roundlog(&self, w: &World, t: f64, lf: f64, kind: &str, pick: Option<&Token>, answer: Option<(Answer, Option<String>)>) {
+        let Some(path) = std::env::var_os("DISTILLCW_ROUNDLOG") else { return };
+        let tok = |k: &Token| serde_json::json!({"text": k.text, "f": k.f, "conf": k.conf, "s": k.start() - lf, "e": k.t_end - lf, "level": k.level});
+        let heard: Vec<_> = self.heard_words(true).into_iter().filter(|k| k.t_end >= lf - 0.2).map(|k| tok(k)).collect();
+        let truth: Vec<_> = w
+            .txs
+            .iter()
+            .filter(|x| !x.who.is_empty() && x.t1 >= lf - 1.0 && x.t0 <= t)
+            .map(|x| serde_json::json!({"who": x.who.trim_start_matches('#'), "text": x.text, "f": x.f, "snr": x.snr, "s": x.t0 - lf, "e": x.t1 - lf, "foreign": is_qrm(&x.who)}))
+            .collect();
+        let qrm: Vec<_> = w.noise.qrm.iter().filter(|q| q.until >= t).map(|q| serde_json::json!({"call": q.call, "f": q.f})).collect();
+        let line = serde_json::json!({
+            "tag": std::env::var("DISTILLCW_ROUNDTAG").unwrap_or_default(),
+            "t": t, "lf": lf, "kind": kind, "pitch": w.pitch.center, "state": format!("{:?}", self.state),
+            "pick": pick.map(|k| tok(k)),
+            "answer": answer.as_ref().map(|a| format!("{:?}", a.0)), "answered_by": answer.and_then(|a| a.1),
+            "heard": heard, "truth": truth, "qrm": qrm, "pool": w.pool.len(),
+        });
+        use std::io::Write;
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+            let _ = writeln!(f, "{line}");
+        }
+    }
+
     fn decide_call(&mut self, w: &mut World, t: f64) {
         let Some(over) = self.burst_over(t) else {
             self.cq(w, t);
@@ -2396,6 +2569,7 @@ impl Operator {
             let msg = self.exch_msg(&pick.text);
             let end = self.send(w, &msg, t);
             (self.answer_kind, self.answering) = w.answer(&pick.text, end);
+            self.roundlog(w, t, listen_from, "call", Some(&pick), Some((self.answer_kind, self.answering.clone())));
             if self.answer_kind == Answer::Correct {
                 self.stats.wrong_picks += 1;
                 if env_flag("DISTILLCW_PICKTRACE") {
@@ -2426,6 +2600,7 @@ impl Operator {
             eprintln!("{t:7.1} no call: {}", w.join(" "));
         }
         if let Some(Advice::Partial(k)) = advice {
+            self.roundlog(w, t, listen_from, "partial", Some(&k), None);
             let frag = k.text;
             self.stats.partials += 1;
             self.asked_partial = true;
@@ -2433,6 +2608,7 @@ impl Operator {
             w.call_round(end, Some(&frag));
         } else {
             self.stats.agn += 1;
+            self.roundlog(w, t, listen_from, "agn", None, None);
             if env_flag("DISTILLCW_AGNTRACE") {
                 let heard: Vec<String> = self.heard_words(over).iter().map(|k| format!("{}({:.0}%,{:.0}Hz)", k.text, k.conf * 100.0, k.f)).collect();
                 let truth: Vec<String> = w
@@ -2451,7 +2627,10 @@ impl Operator {
     fn decide_exchange(&mut self, w: &mut World, t: f64) {
         let over = self.burst_over(t);
         let heard: Vec<&Token> =
-            self.heard_words(over == Some(true)).into_iter().filter(|k| self.lock_f.is_none_or(|f| (k.f - f).abs() <= 75.0)).collect();
+            self.heard_words(over == Some(true))
+                .into_iter()
+                .filter(|k| self.lock_f.is_none_or(|f| (k.f - f).abs() <= 75.0) && !self.picker.near_run(k.f))
+                .collect();
         // our call copied back as sent: it confirms it (a garbled copy of it beside does not
         // count against that)
         // ... unless a call 1-2 off it was copied as often and at least as surely ("VK7LE"
@@ -2615,14 +2794,16 @@ impl Operator {
                 self.stats.shortcuts += 1;
                 let ok = self.answering.as_deref() == Some(c.as_str());
                 if let Some(a) = self.answering.clone() {
-                    w.mark_worked(&a);
+                    w.mark_worked(&a, t);
                 }
+                let dupe = self.log.iter().any(|q| q.ok && q.call == *c);
                 if ok {
                     self.stats.qsos += 1;
+                    self.stats.dupes += dupe as usize;
                 } else {
                     self.stats.busts += 1;
                 }
-                self.log.push(Qso { t, call: c.clone(), ok, f: self.lock_f.unwrap_or(0.0), answered: self.answering.clone(), sent: self.sent.clone(), exch: String::new(), exch_ok: true });
+                self.log.push(Qso { t, call: c.clone(), ok, f: self.lock_f.unwrap_or(0.0), answered: self.answering.clone(), sent: self.sent.clone(), exch: String::new(), exch_ok: true, dupe });
                 self.since_id = 0;
                 let msg = format!("{c} TU {}", self.my);
                 let end = self.send(w, &msg, t);
@@ -2667,10 +2848,12 @@ impl Operator {
             let exch = state.clone().unwrap_or_default();
             let exch_ok = self.contest.is_none() || self.answering.as_deref().and_then(|a| w.qth_of(a)) == Some(exch.as_str());
             if let Some(a) = self.answering.clone() {
-                w.mark_worked(&a);
+                w.mark_worked(&a, t);
             }
+            let dupe = self.log.iter().any(|q| q.ok && q.call == self.sent);
             if ok {
                 self.stats.qsos += 1;
+                self.stats.dupes += dupe as usize;
                 if !exch_ok {
                     self.stats.exch_wrong += 1;
                 }
@@ -2680,7 +2863,7 @@ impl Operator {
             if !ok && env_flag("DISTILLCW_BUSTTRACE") {
                 eprintln!("BUSTTRACE {t:.1} sent {} answering {:?} kind {:?} heard [{}]", self.sent, self.answering, self.answer_kind, heard_t);
             }
-            self.log.push(Qso { t, call: self.sent.clone(), ok, f: self.lock_f.unwrap_or(0.0), answered: self.answering.clone(), sent: self.sent.clone(), exch, exch_ok });
+            self.log.push(Qso { t, call: self.sent.clone(), ok, f: self.lock_f.unwrap_or(0.0), answered: self.answering.clone(), sent: self.sent.clone(), exch, exch_ok, dupe });
             // "TU"; our call every 3-5 QSOs, and after a correction ("TU <MY>": on to the next)
             self.since_id += 1;
             let msg = if self.corrected > 0 || self.since_id >= self.id_every {
@@ -2775,6 +2958,57 @@ pub struct Demo {
     pub copied: Option<Vec<Token>>,
     ears: Listener,
     t: f64,
+    /// contest, single mode: the whole passband decoded beside the single decoder, as a runner
+    /// hears the band around him (or watches a skimmer): which other stations run where
+    /// (`Picker::runs`). DISTILLCW_SCAN=0: off
+    scan: Option<Scan>,
+    /// the receiver audio of the last block (`audio`), for `scan`
+    last_rx: Vec<f32>,
+    runs: RunFinder,
+}
+
+/// The band skimmer beside the single decoder (`Demo::scan`).
+struct Scan {
+    e: Engine,
+    ears: Listener,
+}
+
+/// Where stations that are no contact for us run, from what was copied on the band (by the
+/// skimmer or by ear): a pitch where both a CQ or TEST and such a call (90% sure, 4 characters
+/// or more) were copied within 30 s. The app and the human model use the same rule.
+#[derive(Default)]
+struct RunFinder {
+    /// (pitch, last CQ or TEST, last call that is no contact)
+    seen: Vec<(f64, f64, f64)>,
+}
+
+impl RunFinder {
+    fn feed(&mut self, words: &[Token], my: &str, valid: fn(&str) -> bool, picker: &mut Picker) {
+        for k in words {
+            let cq = k.text == "CQ" || k.text == "TEST";
+            let other = is_call(&k.text, my) && k.text.len() >= 4 && k.conf >= 0.9 && !valid(&k.text);
+            if !cq && !other {
+                continue;
+            }
+            let i = match self.seen.iter().position(|s| (s.0 - k.f).abs() <= 20.0) {
+                Some(i) => i,
+                None => {
+                    self.seen.push((k.f, -1.0, -1.0));
+                    self.seen.len() - 1
+                }
+            };
+            let s = &mut self.seen[i];
+            s.0 = k.f;
+            if cq {
+                s.1 = k.t_end;
+            } else {
+                s.2 = k.t_end;
+            }
+            if s.1 > 0.0 && s.2 > 0.0 && (s.1 - s.2).abs() <= 30.0 {
+                picker.mark_run(k.f, k.t_end);
+            }
+        }
+    }
 }
 
 impl Demo {
@@ -2800,6 +3034,9 @@ impl Demo {
             copied: None,
             ears,
             t: 0.0,
+            scan: None,
+            last_rx: vec![],
+            runs: RunFinder::default(),
         }
     }
 
@@ -2807,7 +3044,30 @@ impl Demo {
     /// and our sidetone.
     pub fn audio(&mut self) -> (Vec<f32>, Vec<f32>) {
         self.t = ((self.t + 0.1) * 10.0).round() / 10.0;
-        self.world.advance(self.t)
+        let (rx, side) = self.world.advance(self.t);
+        self.last_rx.clone_from(&rx);
+        (rx, side)
+    }
+
+    /// Contest, single mode: decode the whole passband too and mark where stations that are no
+    /// contact for us run (`RunFinder`).
+    fn scan_band(&mut self, e: &Engine) -> Result<(), crate::decoder::Error> {
+        let Some(valid) = self.op.picker.valid else { return Ok(()) };
+        if std::env::var("DISTILLCW_SCAN").is_ok_and(|v| v == "0") || e.mode != crate::engine::Mode::Single {
+            return Ok(());
+        }
+        let my = self.op.my.clone();
+        let sc = self.scan.get_or_insert_with(|| {
+            let mut ears = Listener::default();
+            ears.extra = self.op.extra_words();
+            Scan { e: Engine::new(e.model(), e.cfg.clone()), ears }
+        });
+        sc.e.push(&self.last_rx)?;
+        sc.e.wf_rows.clear();
+        sc.ears.deaf.clone_from(&self.ears.deaf);
+        let h = sc.ears.take(&mut sc.e, &my);
+        self.runs.feed(&h.words, &my, valid, &mut self.op.picker);
+        Ok(())
     }
 
     /// The operator reads what the engine decoded and acts.
@@ -2834,7 +3094,12 @@ impl Demo {
         // our receiver is muted from our first element to the break-in delay after the last:
         // a word that overlaps that is not heard, by the ideal operator or the human either
         let deaf: Vec<(f64, f64)> = if rx_during_tx() { vec![] } else { self.op.sends.iter().map(|s| (s.t, s.t1 + break_in_s())).collect() };
-        for (i, tx) in self.world.txs.iter_mut().enumerate().filter(|(_, x)| !x.who.is_empty() && !is_qrm(&x.who)) {
+        // other stations' traffic (the contest's other run stations and their callers) is heard
+        // too inside the receiver's passband (500 Hz around our pitch), unless
+        // DISTILLCW_ORACLE_OTHERS=0 (as before 2026-12-22: the operator heard only its callers)
+        let pitch = self.world.pitch.center;
+        let others_heard = std::env::var("DISTILLCW_ORACLE_OTHERS").map_or(true, |v| v != "0");
+        for (i, tx) in self.world.txs.iter_mut().enumerate().filter(|(_, x)| !x.who.is_empty() && (!is_qrm(&x.who) || (others_heard && (x.f - pitch).abs() <= 250.0))) {
             let words: Vec<&str> = tx.text.split_whitespace().collect();
             while tx.seen < tx.word_ends.len() && tx.word_ends[tx.seen] + delay <= t {
                 let w0 = if tx.seen == 0 { tx.t0 } else { tx.word_ends[tx.seen - 1] };
@@ -2850,6 +3115,10 @@ impl Demo {
         }
         if let Some(h) = human {
             toks = toks.into_iter().filter_map(|k| self.world.hear(&h, k)).collect();
+        }
+        if let Some(valid) = self.op.picker.valid {
+            let my = self.op.my.clone();
+            self.runs.feed(&toks, &my, valid, &mut self.op.picker);
         }
         let chars: Vec<f64> = toks.iter().flat_map(|k| [k.t_first, k.t_end]).collect();
         self.op.step(&mut self.world, t, toks, &chars);
@@ -2884,6 +3153,23 @@ impl Demo {
         // "W3F?" and logged W3F): the operator drops every character of it
         self.ears.deaf = self.op.sends.iter().rev().take(4).map(|s| (s.t, s.t1 + break_in_s())).collect();
         let h = self.ears.take(e, &my);
+        self.scan_band(e)?;
+        // contest, single mode, waiting for callers: the station the decoder locked onto sends
+        // a call that is no contact for us (a JA station: not W/VE) or CQ/TEST, so it is another
+        // run station, not a caller, or it sits on such a station's run frequency (`scan_band`):
+        // leave it and lock onto the next station (DISTILLCW_NOT_OURS=0: off)
+        if self.world.contest.is_some()
+            && e.mode == crate::engine::Mode::Single
+            && self.op.state == State::Calls
+            && std::env::var("DISTILLCW_NOT_OURS").map_or(true, |v| v != "0")
+        {
+            let cur = e.channels.first().filter(|c| !c.pinned).map(|c| c.id);
+            let runner = |k: &Token| k.ch == cur && (k.text == "CQ" || k.text == "TEST" || (is_call(&k.text, &my) && k.text.len() >= 4 && !contest::is_wve(&k.text) && k.conf >= 0.9));
+            let on_run = e.channels.first().filter(|c| !c.pinned).is_some_and(|c| self.op.picker.near_run(c.f));
+            if cur.is_some() && (on_run || h.words.iter().chain(h.pending.iter()).any(runner)) {
+                e.single_next(120.0, 0.0);
+            }
+        }
         if let Some(c) = self.copied.as_mut() {
             let extra = self.op.extra_words();
             c.extend(h.words.iter().flat_map(|k| split_runon(k, &my, extra)));

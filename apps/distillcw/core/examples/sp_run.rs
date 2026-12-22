@@ -22,7 +22,9 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     for when in modes {
         let (mut q, mut b, mut c, mut wn, mut off, mut d, mut t, mut ch) = (0, 0, 0, 0, 0, vec![], 0.0, 0);
         let (mut runners, mut nf, mut wl, mut fs) = (0, 0, 0, vec![]);
-        for seed in 0..seeds {
+        // DISTILLCW_SP_SEED0=N: seeds from N on (to run them in parallel)
+        let s0: u64 = std::env::var("DISTILLCW_SP_SEED0").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+        for seed in s0..s0 + seeds {
             let mut sp = Sp::new(seed, "JL1NIE", 28.0, when);
             sp.alone = a.get(4).is_some_and(|v| v == "alone");
             let mut e = Engine::new(model.clone(), Config { lo: band.0, hi: band.1, ..Config::default() });
@@ -39,6 +41,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             wn += s.wins;
             off += s.off_turn;
             lines.push((s.exch_wrong, s.agn, s.no_state, s.missed_answer));
+            eprintln!("PERSEED {when:?} {seed} {:.2} {} {} {} {} {} {}", s.qsos as f64 * 3600.0 / sp.t(), s.agn, s.exch_wrong, s.state_heard, s.call_mended, s.busts, s.qsos);
             eprintln!("{when:?} seed {seed}: time tuning/hunting/calling/logged {:.0}/{:.0}/{:.0}/{:.0} s", s.time_in[0], s.time_in[1], s.time_in[2], s.time_in[3]);
             ch += s.chances;
             runners += s.runners;

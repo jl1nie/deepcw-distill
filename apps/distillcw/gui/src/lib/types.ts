@@ -55,6 +55,8 @@ export interface SnpDto {
   won: number;
   /** our call's start after his CQ's true end, median, s */
   delay: number | null;
+  /** our last call to him: its pitch from his, Hz (moved away from the others calling him), and when, s */
+  call_df: [number, number] | null;
 }
 
 /** A call or fragment of the current round (the picker's view). conf is 0..1. */

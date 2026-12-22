@@ -58,9 +58,11 @@ export async function invoke<T = unknown>(cmd: string, args: Args = {}): Promise
   let r: unknown = null;
   switch (cmd) {
     case 'autostart_wav': {
-      // ?demo starts the pileup demo, ?demo=single the single-mode one
+      // ?demo starts the pileup demo; ?demo=single, contest, snp (S&P, peek) or snp-confirmed
+      // another (as the desktop app's DISTILLCW_DEMO)
       const q = new URLSearchParams(location.search);
-      r = q.has('demo') ? (q.get('demo') === 'single' ? 'single' : 'demo') : null;
+      const kinds = ['single', 'contest', 'snp', 'snp-confirmed'];
+      r = q.has('demo') ? (kinds.includes(q.get('demo') ?? '') ? q.get('demo') : 'demo') : null;
       break;
     }
     case 'input_devices':

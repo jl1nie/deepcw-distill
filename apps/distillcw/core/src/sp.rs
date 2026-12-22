@@ -4,7 +4,7 @@
 //! The runner (`Runner`): a W/VE station as RBN heard the runners on the contest weekend
 //! (`Contest::snr` with no shift, `Contest::wpm`), on our pitch within 20 Hz (we tuned to him).
 //! He sends a CQ (`CQ TEST W1XX`, `TEST W1XX`, ...: one style each) or, after a QSO, a TU
-//! (`TU W1XX TEST`, `TU`, ...), then listens. Other JA stations (`Rival`, 0-5 waiting when we
+//! (`TU W1XX TEST`, `TU W1XX` or `TU`: always a TU), then listens. Other JA stations (`Rival`, 0-5 waiting when we
 //! arrive, more now and then) each call with probability 0.8, spread over 150 Hz either side of
 //! him (each where he habitually calls, ±20 Hz), as our human
 //! does: ready as the word that ends his over comes (`Sp::invites`), 0.1-0.3 s after its last
@@ -151,6 +151,8 @@ pub struct Runner {
     pub next_df: Option<f64>,
     phase: Phase,
     calls: Vec<Call>,
+    /// our last call to him: its pitch from his, Hz, and its start (kept past the round)
+    our_last: Option<(f64, f64)>,
     /// our transmissions already taken into account (their start)
     seen_ours: f64,
     /// he answered us and got our exchange
@@ -160,7 +162,8 @@ pub struct Runner {
 }
 
 const CQ: &[&str] = &["CQ TEST {c}", "TEST {c}", "{c} TEST", "CQ {c} TEST"];
-const TU: &[&str] = &["TU {c} TEST", "TU {c}", "TU", "{c} TEST"];
+/// After a QSO he always sends TU (one style each).
+const TU: &[&str] = &["TU {c} TEST", "TU {c}", "TU"];
 
 impl Runner {
     /// `off`: how far from our pitch he may be (Hz).
@@ -200,6 +203,7 @@ impl Runner {
             next_df: None,
             phase: Phase::Invite { at: t + r.uniform(0.5, 3.0), tu: false },
             calls: vec![],
+            our_last: None,
             seen_ours: t,
             worked_us: false,
             te: f64::NEG_INFINITY,
@@ -258,7 +262,9 @@ impl Runner {
             Phase::Listen { te, react } => {
                 for (t0, t1, text) in self.ours(w, t) {
                     if t0 >= te - 0.3 && text.split_whitespace().any(|x| x == my) {
-                        self.calls.push(Call { who: None, t0, t1, snr_run: self.our_snr, df: self.next_df.take().unwrap_or_else(|| our_df(&self.prev_dfs)) });
+                        let df = self.next_df.take().unwrap_or_else(|| our_df(&self.prev_dfs));
+                        self.our_last = Some((df, t0));
+                        self.calls.push(Call { who: None, t0, t1, snr_run: self.our_snr, df });
                     }
                 }
                 let started: Vec<Call> = self.calls.iter().filter(|c| c.t0 <= t).cloned().collect();
@@ -476,6 +482,12 @@ pub struct Stats {
     /// AGN? sent (his answer held our call but no state); given up after it with none again
     pub agn: usize,
     pub no_state: usize,
+    /// his answers to us logged with his state as heard in his QSOs with others (`his_state`):
+    /// the answer lacked it, or held another
+    pub state_heard: usize,
+    /// overs where his call was read from a part of it, completed by parts heard before
+    /// (`mend_call`)
+    pub call_mended: usize,
     /// he answered us and we never read our call in it (lost by time, or taken for another's)
     pub missed_answer: usize,
     /// time spent tuning, hunting, calling (to his answer read), logged (to his TU), s; and
@@ -529,6 +541,19 @@ pub struct Sp {
     copied: Vec<Ch>,
     /// the last word of his inviting overs so far (this runner)
     end_word: [Option<String>; 2],
+    /// his state as heard in his exchanges with the others ("JA1XX 5NN MA"), and how many times
+    /// running the same: his answer to us that lacks it (or holds another, when this one was
+    /// heard twice) is logged with it, as an operator who listened before calling does.
+    /// DISTILLCW_SP_STATE=0: not used
+    his_state: Option<(String, usize)>,
+    /// the over last taken into `his_state` (its start, or its end by ear)
+    noted_before: f64,
+    /// which letters of his call have been heard, over by over: under fading an over gives a
+    /// part of it ("W1A", "1AW"), and the parts heard put together complete it; from then a
+    /// part of it heard is his call (`mend_call`). DISTILLCW_SP_CALL=0: not used
+    call_seen: Vec<bool>,
+    /// `call_mended` counted once an over (by the over's `done_before`)
+    mended_before: f64,
     /// the hunt's last look, and every look since the chance began (trace)
     why: String,
     whys: Vec<String>,
@@ -649,6 +674,10 @@ impl Sp {
             losses: 0,
             copied: vec![],
             end_word: [None, None],
+            his_state: None,
+            noted_before: f64::NEG_INFINITY,
+            call_seen: vec![],
+            mended_before: f64::NEG_INFINITY,
             why: String::new(),
             whys: vec![],
             units: vec![],
@@ -691,6 +720,12 @@ impl Sp {
         self.sends.push(Sent { t: t0, t1, text: text.into() });
         trace(|| format!("{t0:7.2}-{t1:7.2} we: {text}"));
         t1
+    }
+
+    /// Our last call to the runner on: its pitch from his, Hz (we move away from the others
+    /// calling him), and when it went out.
+    pub fn our_call(&self) -> Option<(f64, f64)> {
+        self.runner.as_ref()?.our_last
     }
 
     /// The decoder's characters since the last look, and with `peek` what its peek adds while
@@ -865,7 +900,11 @@ impl Sp {
         // TEST after his call ends it; so does his call after TEST (no style sends TEST twice)
         let test_before = words.iter().position(|w| w == "TEST").is_some_and(|p| p + 1 < words.len());
         if (last == "TEST" && pos_call.is_some_and(|p| p + 1 < words.len())) || (last == call && test_before) {
-            let _ = end_word;
+            return off_units >= FAST_UNITS;
+        }
+        // the word his overs of this kind ended with before (`learn`: a runner keeps one style,
+        // "TU W1XX" ends on his call): it ends this one too, as a human who has heard him expects
+        if end_word == Some(last) && std::env::var("DISTILLCW_SP_ENDWORD").map_or(true, |v| v != "0") {
             return off_units >= FAST_UNITS;
         }
         off_units >= SLOW_UNITS
@@ -894,6 +933,52 @@ impl Sp {
     /// W1XX`): which one an over is.
     fn kind(words: &[String]) -> usize {
         usize::from(words.first().is_some_and(|w| w == "TU"))
+    }
+
+    /// Parts of his call heard (2 letters or more, found once in it; a lost ending "W1~" is its
+    /// start): its letters are marked heard; once all have been, over this over or earlier ones,
+    /// a part of it is read as his call.
+    fn mend_call(&mut self, words: &[String], call: &str) -> Vec<String> {
+        if std::env::var("DISTILLCW_SP_CALL").is_ok_and(|v| v == "0") || call.len() < 4 {
+            return words.to_vec();
+        }
+        if self.call_seen.len() != call.len() {
+            self.call_seen = vec![false; call.len()];
+        }
+        let part = |w: &str| {
+            let f = w.trim_end_matches('~');
+            (f.len() >= 2 && f.len() < call.len() && !["TEST", "TU", "CQ"].contains(&f) && call.matches(f).count() == 1).then(|| (call.find(f).unwrap(), f.len()))
+        };
+        for w in words {
+            if w == call {
+                self.call_seen.iter_mut().for_each(|x| *x = true);
+            } else if let Some((i, n)) = part(w) {
+                self.call_seen[i..i + n].iter_mut().for_each(|x| *x = true);
+            }
+        }
+        if !self.call_seen.iter().all(|&x| x) {
+            return words.to_vec();
+        }
+        let out: Vec<String> = words.iter().map(|w| if part(w).is_some() { call.to_string() } else { w.clone() }).collect();
+        if out != words && self.mended_before < self.done_before {
+            self.mended_before = self.done_before;
+            self.stats.call_mended += 1;
+        }
+        out
+    }
+
+    /// His exchange to another heard in an over: another's call, 5NN, his state (`his_state`).
+    fn note_state(&mut self, words: &[String]) {
+        let my = self.my.clone();
+        let Some(i) = words.iter().position(|w| w.contains("5NN")) else { return };
+        if !words[..i].iter().any(|w| w.len() >= 4 && crate::demo::is_call(w, &my) && !Self::is_mine(w, &my)) {
+            return;
+        }
+        let Some(st) = words.get(i + 1).filter(|w| contest::STATES.contains(&w.as_str()) && *w != "DE") else { return };
+        self.his_state = match self.his_state.take() {
+            Some((s, n)) if s == *st => Some((s, n + 1)),
+            _ => Some((st.clone(), 1)),
+        };
     }
 
     /// The word an inviting over ended with, kept for the next ones: the last of his call, TEST
@@ -971,6 +1056,9 @@ impl Sp {
                     self.stats.runners += 1;
                     self.copied.clear();
                     self.end_word = [None, None];
+                    self.his_state = None;
+                    self.noted_before = f64::NEG_INFINITY;
+                    self.call_seen.clear();
                     self.await_exch = None;
                     self.done_before = t;
                     self.since = t;
@@ -1077,6 +1165,10 @@ impl Sp {
                         // he answered another: the over before it invited, and ended so
                         if let Some((words, t_first, t_last)) = Self::last_over(&chars, self.done_before) {
                             if words.iter().any(|w| w.contains("5NN")) && !words.iter().any(|w| w == "TU") {
+                                if t - t_last > 1.0 && self.noted_before < t_first {
+                                    self.noted_before = t_first;
+                                    self.note_state(&words);
+                                }
                                 if let Some((prev, _, _)) = Self::last_over(&chars.iter().filter(|x| x.t < t_first).cloned().collect::<Vec<_>>(), self.done_before - 30.0) {
                                     self.learn(&prev, &call);
                                 }
@@ -1086,6 +1178,8 @@ impl Sp {
                         // his words (after any exchange, misread ones mended), then the calls of
                         // others after his over taken off: his over ends before them
                         let all = Self::over_words(&chars, self.done_before).unwrap_or_default();
+                        let mended = self.mend_call(&all.iter().map(|x| x.0.clone()).collect::<Vec<_>>(), &call);
+                        let all: Vec<(String, f64)> = mended.into_iter().zip(all.iter().map(|x| x.1)).collect();
                         // another was answered: his exchange comes first (its TU is not the
                         // runner's); once heard (a word with 5NN and the one after it, all after
                         // what we have dealt with) the runner's TU follows it
@@ -1286,6 +1380,20 @@ impl Sp {
                 if let Some(i) = words.iter().position(|w| Self::is_mine(w, &my)) {
                     let exact = words[i] == my;
                     let state = words[i + 1..].iter().find(|w| contest::STATES.contains(&w.as_str())).cloned();
+                    // his state as heard before we called: taken when the answer lacks it, and
+                    // over the one copied when heard so twice or more
+                    let heard = self.his_state.clone().filter(|_| std::env::var("DISTILLCW_SP_STATE").map_or(true, |v| v != "0"));
+                    let state = match (state, heard) {
+                        (None, Some((h, _))) => {
+                            self.stats.state_heard += 1;
+                            Some(h)
+                        }
+                        (Some(s), Some((h, n))) if s != h && n >= 2 => {
+                            self.stats.state_heard += 1;
+                            Some(h)
+                        }
+                        (s, _) => s,
+                    };
                     match state {
                         Some(st) => {
                             let run = self.runner.as_ref().unwrap();
@@ -1299,6 +1407,7 @@ impl Sp {
                                 sent: self.my.clone(),
                                 exch_ok: st == run.qth,
                                 exch: st,
+                                dupe: false,
                             };
                             let text = if exact { "5NN ATT".to_string() } else { format!("{my} 5NN ATT") };
                             let end = self.send(&text, t + OUR_REACT_S);
@@ -1320,6 +1429,7 @@ impl Sp {
                     }
                 } else if words.iter().any(|w| w.contains("5NN")) {
                     // another was answered: his exchange, then the runner's TU
+                    self.note_state(&words);
                     self.done_before = t_last;
                     self.await_exch = Some(t);
                     self.lost_keep(t);
@@ -1389,6 +1499,11 @@ impl Sp {
         let Some((ws, t1, dit)) = self.world.heard_by(&self.ear, &who, t, self.done_before) else { return false };
         let Some(&(_, last_end)) = ws.last() else { return false };
         let words: Vec<String> = ws.into_iter().map(|x| x.0.unwrap_or_else(|| "?".into())).collect();
+        if words.iter().any(|w| w.contains("5NN")) && t - last_end > 1.0 && self.noted_before < t1 - 1e-9 {
+            self.noted_before = t1;
+            self.note_state(&words);
+        }
+        let words = self.mend_call(&words, call);
         let words = Self::his_words(&words, call);
         // his carrier off since his last word: past a word gap inside the transmission he keys
         // again

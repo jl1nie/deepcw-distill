@@ -402,7 +402,7 @@
 
 <main>
   <div class="right">
-    <WaterfallPanel bind:this={wf} lo={demo ? demo.band[0] : band[0]} hi={demo ? demo.band[1] : band[1]} {bw} truth={demo?.on_air ?? []} txing={!!demo?.sending} markers={channels} {focus} {running} bind:height={wfHeight}
+    <WaterfallPanel bind:this={wf} lo={demo ? demo.band[0] : band[0]} hi={demo ? demo.band[1] : band[1]} {bw} truth={demo?.on_air ?? []} txing={!!demo?.sending} ours={demo?.snp?.call_df && demo.working ? { f: demo.working[1] + demo.snp.call_df[0], df: demo.snp.call_df[0] } : null} markers={channels} {focus} {running} bind:height={wfHeight}
       onpick={single} onfocus={(id) => (focus = id)} />
     <div class="lower" class:demo={!!demo}>
       {#if demo}

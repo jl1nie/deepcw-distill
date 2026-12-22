@@ -43,6 +43,7 @@
     <span class="lbl">TX</span>
     {#if d.sending}
       <span class="done">{sentPart.done}</span><span class="rest">{sentPart.rest}</span>
+      {#if sp?.call_df && d.sending.t - sp.call_df[1] < 0.05 && sp.call_df[1] - d.sending.t < 0.05}<span class="df" title="Our call's pitch from the runner's: moved away from the others calling him">{sp.call_df[0] >= 0 ? '+' : ''}{sp.call_df[0].toFixed(0)} Hz</span>{/if}
     {:else}
       <span class="muted">—</span>
     {/if}
@@ -139,4 +140,5 @@
     .col + .col { display: none; }
     .list { max-height: 6.5em; }
   }
+  .df { margin-left: 8px; padding: 0 4px; border-radius: 3px; background: #fb923c; color: #0f172a; font-size: 11px; }
 </style>
