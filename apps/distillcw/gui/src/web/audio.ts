@@ -7,16 +7,72 @@ let volume = 0.5;
 // its strong stations are held under full scale there (core's monitor::Monitor, an AGC looking
 // 5 ms ahead). A DynamicsCompressor here let each onset through and added make-up gain: it clipped.
 
-/** The audio context; made (or resumed) from a click, as browsers require. */
+/** The audio context; made (or resumed) from a click, as browsers require. Safari and Firefox
+ * keep it suspended until the page has been clicked or a key pressed: then it is resumed (a start
+ * with none, as `?demo` does, would otherwise stay silent). */
 export async function audioContext(): Promise<AudioContext> {
   if (!ctx) {
+    // iPhone and iPad (every browser there is WebKit): Web Audio is "ambient" by default, silent
+    // while the ring/silent switch is on. iOS 17 lets a page say it plays (audioSession); older
+    // ones take that from a media element playing: a silent one, looped, from the first click.
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const nav = navigator as any;
+    if (nav.audioSession) {
+      try {
+        nav.audioSession.type = 'playback';
+      } catch {
+        /* not settable */
+      }
+    }
     ctx = new AudioContext();
     gain = ctx.createGain();
     gain.gain.value = volume;
     gain.connect(ctx.destination);
+    const unlock = () => {
+      if (ctx && ctx.state !== 'running') void ctx.resume();
+      if (!nav.audioSession && /iPhone|iPad|iPod|Macintosh/.test(navigator.userAgent) && 'ontouchend' in document) silentLoop();
+      if (ctx?.state === 'running') {
+        window.removeEventListener('pointerdown', unlock, true);
+        window.removeEventListener('keydown', unlock, true);
+      }
+    };
+    window.addEventListener('pointerdown', unlock, true);
+    window.addEventListener('keydown', unlock, true);
   }
-  if (ctx.state === 'suspended') await ctx.resume();
+  // not awaited: without a click it never settles in some browsers, and the start must go on
+  if (ctx.state === 'suspended') void ctx.resume().catch(() => {});
   return ctx;
+}
+
+let silent: HTMLAudioElement | null = null;
+
+/** A silent WAV played in a loop (older iOS: the page then counts as playing media). */
+function silentLoop() {
+  if (silent) return;
+  // 0.1 s of 8 kHz 8-bit silence
+  const n = 800;
+  const b = new Uint8Array(44 + n);
+  const v = new DataView(b.buffer);
+  const str = (o: number, t: string) => [...t].forEach((c, i) => (b[o + i] = c.charCodeAt(0)));
+  str(0, 'RIFF');
+  v.setUint32(4, 36 + n, true);
+  str(8, 'WAVEfmt ');
+  v.setUint32(16, 16, true);
+  v.setUint16(20, 1, true);
+  v.setUint16(22, 1, true);
+  v.setUint32(24, 8000, true);
+  v.setUint32(28, 8000, true);
+  v.setUint16(32, 1, true);
+  v.setUint16(34, 8, true);
+  str(36, 'data');
+  v.setUint32(40, n, true);
+  b.fill(128, 44);
+  silent = new Audio(URL.createObjectURL(new Blob([b], { type: 'audio/wav' })));
+  silent.loop = true;
+  silent.setAttribute('playsinline', '');
+  void silent.play().catch(() => {
+    silent = null;
+  });
 }
 
 export function setVolume(v: number) {
@@ -44,10 +100,67 @@ export async function setOutput(deviceId: string) {
 let next = 0;
 const playing = new Set<AudioBufferSourceNode>();
 
+// Firefox makes no buffer under 8000 Hz (Chrome and Safari take 3000): the demo's 3200 Hz is
+// played at 3x, 9600 Hz, everywhere, upsampled here by a windowed-sinc low-pass (cutoff 1500 Hz,
+// the tones are 400-1200 Hz), its history kept across blocks so that they join without a click.
+const UP = 3;
+const HALF = 16; // input samples each side
+const taps: Float32Array[] = (() => {
+  const n = 2 * HALF * UP + 1;
+  const h = new Float32Array(n);
+  const fc = 1500 / (3200 * UP); // cutoff over the output rate
+  for (let i = 0; i < n; i++) {
+    const m = i - (n - 1) / 2;
+    const sinc = m === 0 ? 2 * fc : Math.sin(2 * Math.PI * fc * m) / (Math.PI * m);
+    const w = 0.42 - 0.5 * Math.cos((2 * Math.PI * i) / (n - 1)) + 0.08 * Math.cos((4 * Math.PI * i) / (n - 1));
+    h[i] = sinc * w * UP;
+  }
+  // phase p: output sample UP*k + p from inputs k-HALF..k+HALF
+  return Array.from({ length: UP }, (_, p) => {
+    const t = new Float32Array(2 * HALF + 1);
+    for (let j = 0; j < t.length; j++) {
+      const i = (j - HALF) * UP + (HALF * UP) - p + ((n - 1) / 2 - HALF * UP);
+      t[j] = i >= 0 && i < n ? h[i] : 0;
+    }
+    return t;
+  });
+})();
+let hist = new Float32Array(2 * HALF); // the last input samples, for the next block
+let histRate = 0;
+
+/** `x` at `rate` upsampled 3x; delayed by HALF input samples (5 ms at 3200 Hz). */
+function upsample(x: Float32Array, rate: number): Float32Array {
+  if (rate !== histRate) {
+    hist = new Float32Array(2 * HALF);
+    histRate = rate;
+  }
+  const buf = new Float32Array(hist.length + x.length);
+  buf.set(hist);
+  buf.set(x, hist.length);
+  const out = new Float32Array(x.length * UP);
+  for (let k = 0; k < x.length; k++) {
+    // centre input buf[k + HALF]
+    for (let p = 0; p < UP; p++) {
+      const t = taps[p];
+      let v = 0;
+      for (let j = 0; j < t.length && k + j < buf.length; j++) v += t[j] * buf[k + j];
+      out[k * UP + p] = v;
+    }
+  }
+  hist = buf.slice(buf.length - hist.length);
+  return out;
+}
+
 export function play(x: Float32Array, rate: number) {
   if (!ctx || !gain || x.length === 0) return;
-  const b = ctx.createBuffer(1, x.length, rate);
-  b.copyToChannel(x as Float32Array<ArrayBuffer>, 0);
+  let y = x;
+  let r = rate;
+  if (rate < 8000) {
+    y = upsample(x, rate);
+    r = rate * UP;
+  }
+  const b = ctx.createBuffer(1, y.length, r);
+  b.copyToChannel(y as Float32Array<ArrayBuffer>, 0);
   const src = ctx.createBufferSource();
   src.buffer = b;
   src.connect(gain);
@@ -69,6 +182,7 @@ export function clearMonitor() {
   });
   playing.clear();
   next = 0;
+  hist = new Float32Array(2 * HALF);
 }
 
 // ---- input: a worklet hands blocks of 2048 mono samples to `onBlock`
