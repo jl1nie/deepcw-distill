@@ -261,7 +261,8 @@ zero-beat him; a machine working alone finds him by his call and zero-beats him 
 does as well (55). Not simulated: the spot's delay, runners that have moved, which spot to go
 to. What made the difference, largest first:
 
-1. **The peek** (section 6): 1.9 times the QSOs.
+1. **The peek** (section 6): 51 against 44 QSO/h; 1.8 times the QSOs (49.7 against 27.3) when the
+   runner began his CQ as we arrived, so that the final copy also came late for his first CQ.
 2. **Read your own call loosely, and keep waiting while there is signal** (section 7):
    answers given up on fell from 50 to 17.
 3. **Call 1.5 units after a word that ends his over**, not after a fixed wait: the others

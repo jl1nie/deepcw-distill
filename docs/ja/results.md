@@ -2,7 +2,7 @@
 
 [English](../en/results.md) ・ この文書は英語版（原本）の翻訳です（2026-12-22 の版）。
 
-モデルの今の成績です。ここまでの経過は [model_family_plan.md](model_family_plan.md)（2026-12-17 以降）と、それより前は [notes.md](notes.md) にあります。経過全体の記録は準備中です。
+モデルと DistillCW のプログラムの測定です。節ごとに日付を付け、節の中では新しい数字が後に来ます。モデルがここまで来た経過は [training.md](training.md) の 4 節と [model_family_plan.md](model_family_plan.md)（2026-12-17 以降）に、それより前は [notes.md](notes.md) にあります。各リリースで何が変わったかは [CHANGELOG.ja.md](../../CHANGELOG.ja.md) にあります。
 
 ## デコード精度（2026-12-17）
 

@@ -2,9 +2,11 @@
 
 [日本語](../ja/results.md)
 
-Where the models stand now. How each step got here is in
-[model_family_plan.md](model_family_plan.md) (2026-12-17 on) and, before that, in the Japanese
-notes ([docs/ja/notes.md](../ja/notes.md)); a full history is in preparation.
+Measurements of the models and of the DistillCW programs, each section dated; within a section
+the latest figures come last. How the models got here is in [training.md](training.md),
+section 4, and [model_family_plan.md](model_family_plan.md) (2026-12-17 on); before that, in the
+Japanese notes ([docs/ja/notes.md](../ja/notes.md)). What each release changed is in
+[CHANGELOG.md](../../CHANGELOG.md).
 
 ## Decode accuracy (2026-12-17)
 
@@ -915,7 +917,7 @@ runners' levels and speeds; a CQ style each: `CQ TEST W1XX`, `TEST W1XX`, `W1XX 
 `CQ W1XX TEST`; after a QSO `TU W1XX TEST`, `TU W1XX`, `TU`, `W1XX TEST`) and 0-5 other JA
 stations waiting for him (more now and then), each calling with probability 0.8.
 
-Conditions (each a choice of the user's or set on his correction):
+Conditions (each a choice of the user's, or set on the user's correction):
 - **We arrive from a spot, anywhere in his cycle, and zero-beat him.** When our tuning ends (a
   fixed 5-10 s after the last runner), the next runner has been on the air for 5-40 s already:
   his CQs and QSOs with the others have run from then, so we may land in his QSO with another,

@@ -1,8 +1,8 @@
 # モデルの学習
 
-[English](../en/training.md) ・ この文書は英語版（原本）の翻訳です（2026-12-18 の版）。
+[English](../en/training.md) ・ この文書は英語版（原本）の翻訳です（2026-12-22 の版）。
 
-モデルをさらに学習させたい人、別の構成を試したい人、st96la_c を再現したい人向けの説明です。環境の準備、蒸留のしくみ、st96la_c を作った手順、学習のフラグ、モデルの評価のしかた、新しいモデルをアプリに組み込む方法を扱います。
+モデルをさらに学習させたい人、別の構成を試したい人、今のモデルを再現したい人向けの説明です。今のモデルは、DistillCW のどのプログラムも使う H0b と、CoreS3 の S1b です。環境の準備、蒸留のしくみ、それらを作った手順（とその前の 0.1.0 のモデル st96la_c の手順）、学習のフラグ、モデルの評価のしかた、新しいモデルをプログラムに組み込む方法を扱います。
 
 このプロジェクトでは、どの変更も次のルールで判断しています。**強い信号の誤りは 0 のままでなければなりません。** 実際の運用では、強い信号を読み違えると交信を 1 つ失ったり、誤ったコールで記録したりします。弱い信号は、もともと耳でも難しい信号です。モデルを採用するのは、強い信号の文字誤り率が 0 のままで、そのモデルを使うとアプリの 1 時間あたりの交信数が増えるときだけです（7 節）。
 
@@ -55,9 +55,10 @@ L = α · CTC(生徒, 正解ラベル) + (1 − α) · τ² · KL(教師_τ ‖ 
 | `s128x6`、`s128x4`、`s96x6`、`s64x6` | 128〜64 | 6 / 4 | 4 | なし | 163 万〜42 万 | 全区間の生徒 |
 | `svd16`〜`svd64` | 192 | 6 | 6 | なし | 72 万〜199 万 | 教師の射影をすべてランク R に切り詰め SVD で分解したもの |
 | `st128`、`st96` | 128 / 96 | 6 | 4 | あり | 162 万 / 92 万 | チャンク 0.48 秒、過去 4.8 秒 |
-| **`st96la`** | 96 | 6 | 4 | あり、1 チャンク先読み | 92 万 | **st96la_c はこのプリセット** |
-| `st120la` | 120 | 4 | 4 | あり、1 チャンク先読み | 96 万 | ストリーミングの状態が 17% 小さい（小さな機器向け）。試験中 |
-| `st128la` | 128 | 6 | 4 | あり、1 チャンク先読み | 162 万 | 固定局（PC、スキマー）向け。学習中（`runs/st128la_fx`。スキマーの場面で、RTX 4060 で約 8 it/s。いまは GPU が上限） |
+| `st96la` | 96 | 6 | 4 | あり、1 チャンク先読み | 92 万 | st96la_c（0.1.0）はこのプリセット |
+| **`st120la`** | 120 | 4 | 4 | あり、1 チャンク先読み | 96 万 | **H0b はこのプリセットに `--left-chunks 2`**（4.2 節） |
+| **`st96x4`** | 96 | 4 | 4 | あり、1 チャンク先読み、過去 2 チャンク | 63 万 | **S1b（CoreS3）はこのプリセット**。線形層が `st120la` より約 36% 軽い |
+| `st128la` | 128 | 6 | 4 | あり、1 チャンク先読み | 162 万 | 固定局（スキマー）向けに試した（`runs/st128la_fx`）。過去 10 チャンクでは送信の途中で語ごと落とし、採らなかった（[model_family_plan.md](model_family_plan.md)） |
 | `st120c` | 120 | 4 | — | あり、1 チャンク先読み | 93 万 | `st120la` を `--left-chunks 2` にし、注意機構をなくしたもの。代わりに 2 つ目の畳み込みモジュール（因果的なカーネル 48 = 1.44 秒、最上層は 16 フレーム先も見る）で時間方向の情報を混ぜます（`mixer="conv"`）。注意機構の効果を確かめる比較用。S3 の交信の場面で注意機構より 1.3 ポイント悪く、CoreS3 でも速くなりませんでした（`docs/ja/wifi_eval.md`） |
 
 幅と層は `--d-model`、`--layers`、`--heads` でも、チャンクは `--chunk` と `--left-chunks` でも指定できます。新しい構成は、普通は新しいクラスではなく、`model.py` の設定項目とプリセットとして加えてください。`--init` は、名前と形の合う重みをすべて写し、残りは新しく始めます（その数を表示します）。学習済みのモデルから別の構成を始められます。
@@ -92,11 +93,11 @@ python -m deepcw_distill.train --preset st96la --prosign-tokens --out runs/st96l
   --ctc-gate 0.3 --ctc-gate-scope pileup --eval-pileup 48 --seed 13 $AUG
 ```
 
-各段階を入れた理由と、試して採らなかった案は [results.md](results.md)（準備中。今は [notes.md](notes.md) と `docs/training_plan.md`）にあります。
+各段階を入れた理由と、試して採らなかった案は [notes.md](notes.md) と `docs/training_plan.md`（当時の記録。results.md より前）にあります。st96la_c には無音のあとの初期化が要ります（9 節）。今のモデルには要りません。
 
 ### 4.2 H0b と S1b：今のモデルの作り方
 
-H0b はデスクトップのアプリのモデル（DistillCW 0.2.0、`apps/distillcw/models/model_stream.onnx`）、S1b は CoreS3 のモデル（`models/s3/s1b`）です。どちらも 1 つのレシピから大きさ違いで作りました（[model_family_plan.md](model_family_plan.md)）。`models/s3/` の各フォルダーに、チェックポイントと、実際のコマンドを書いた `cmd.sh` があります。
+H0b は 0.2.0 から DistillCW のすべてのプログラム（アプリ、Web 版、スキマー、C API、CLI）が使うモデルです。`models/s3/h0/h0.dcwt` を int8 で動かし、ONNX 版は `apps/distillcw/models/model_stream.onnx` です。S1b は CoreS3 のモデル（`models/s3/s1b`）です。どちらも 1 つのレシピから大きさ違いで作りました（[model_family_plan.md](model_family_plan.md)）。`models/s3/` の各フォルダーに、チェックポイントと、実際のコマンドを書いた `cmd.sh` があります。
 
 ```
 DeepCW の教師（3.6 M）
@@ -179,6 +180,7 @@ DeepCW の教師（3.6 M）
 | フラグ | 既定 | 意味 |
 |---|---|---|
 | `--steps`、`--batch` | 150000、64 | |
+| `--durations` | `4,8,12` | クリップの長さ（秒）。バッチごとに 1 つを順に使います（過去 2 チャンクのモデルでは `8,12,12`。クリップの後半で定常の状態を学習させるため。3 節） |
 | `--lr`、`--warmup`、`--weight-decay` | 1.5e-3、3000、0.01 | 線形のウォームアップのあと、`--lr` の 5% までコサインで下げます。学習済みの重みから続けるときは 3e-4〜5e-4 |
 | `--alpha`、`--tau` | 0.3、2 | CTC の重みと KL の温度（ストリーミングのモデルはすべて 0.5） |
 | `--kd-delay` | 0 | 生徒が教師より遅れてよいフレーム数（ストリーミングでは 4） |
@@ -186,12 +188,14 @@ DeepCW の教師（3.6 M）
 | `--kd-long` | なし | KL の項を長いクリップにもかける（`.pt` の先生が必要。DeepCW の 12 秒の窓では読めない） |
 | `--blank-weight` | 1.0 | 教師がほぼ確実に空白記号（blank）とするフレームの KL を軽くします |
 | `--kd-max-snr` | なし | この SNR を超えるクリップでは CTC だけで学習します |
+| `--peak-floor` | 1e-3 | 雑音の下限を、クリップのピークに対する比で抑えます（参照の前処理と同じ。変えないでください） |
 | `--ctc-gate G`、`--ctc-gate-scope` | なし、`pileup` | 目的局だけを聞いた教師の文字誤り率が G（0.3 = 30%）を超えるクリップでは、CTC の項を使いません。そこではラベルが読めないので、推測させる代わりに、KL の項で「自信がない」ことを教えます |
 | `--init` / `--resume` | | 重みから始めて最適化器は新しく作る / `last.pt` から学習を続ける |
 | `--amp`、`--teacher-amp`、`--compile` | bf16、なし、なし | 生徒・教師の混合精度、`torch.compile` |
 | `--compile-teacher`、`--compile-mode`、`--fused-adam`、`--compile-loss` | なし、default、なし、なし | 教師も compile する、`reduce-overhead` で CUDA Graphs、AdamW の fused カーネル（有限でないステップの判定も GPU 上で行う）、特徴量と KL も compile する（効果は測れず）。CUDA での高速化は 9 節 |
 | `--mid-start P` | 0 | 合成クリップのうち、送信の途中（0.3〜4 秒）から始まるものの割合（途中で切れた語はラベルに入れない） |
 | `--scene-mix` | `skimmer` | `--pileup-frac` で使う運用の場面：`skimmer`（密なパイルアップ）か `s3`（CoreS3 の場面、5 節） |
+| `--channel-bp` | 0.8 | パイルアップのクリップのうち、スキマーのチャネル（40〜100 Hz、局を 800 Hz に置く）を通して見せる割合。残りは約 500 Hz の無線機のフィルターを通す（H0 と S1 は 1.0） |
 | `--channel-bw LO HI` | 40 100 | チャネルの見え方の幅の範囲（Hz）。`--channel-synth` と場面のクリップに使います（CoreS3 は 50 Hz。S3 用の学習では 40 70） |
 | `--ema` | 0.999 | 重みの EMA（評価と書き出しに使うのはこちら） |
 | `--time-parts N`、`--profile N` | なし | N ステップを、ステップの部分ごとに計時する（CPU の時間と、CUDA イベントによる GPU の時間）／`torch.profiler` で N ステップをプロファイルする（`<out>/profile.txt`、`trace.json`）。どちらも結果を表示して終了する。ROCm の計画（[rocm_speed_plan.md](rocm_speed_plan.md)）で使用 |
@@ -208,6 +212,7 @@ DeepCW の教師（3.6 M）
 | `--eval-w1aw`、`--eval-w1aw-snrs`、`--eval-w1aw-clips`、`--eval-w1aw-min-wpm` | なし、`99,-10,-13`、256、12 | W1AW の実際の送信のセット（7.2 節） |
 | `--eval-pileup N` | 0 | 場面の種類ごとに N 個のパイルアップの場面を、目的局のコールで採点します |
 | `--select` | `strong` | `best.pt` を強い信号の評価で選びます。全体の CER は、ほぼ同点のときの判定にだけ使います |
+| `--clean-max` | 0.3 | `--select strong` のとき、強い信号の CER（合成の 10 dB 以上と W1AW の雑音なし）がこの % を超えるチェックポイントは、これを下回るものが 1 つもないときだけ選ばれます |
 | `--keep-every` | 10000 | N ステップごとに `stepN.pt` を残します |
 
 ## 7. モデルの評価
@@ -240,39 +245,51 @@ python -m deepcw_distill.export runs/X/best.pt --out export/X.onnx      # st* �
 python -m deepcw_distill.evaluate third_party/deepcw-engine/model.onnx export/X.onnx --w1aw data/w1aw/eval.npz
 python scripts/eval_pileup.py --clips 96 --model third_party/deepcw-engine/model.onnx --model export/X.onnx
 python scripts/stream_decode.py export/X_stream.onnx --synthetic 80 --snr -12     # ストリーミングの経路全体
+python scripts/export_tiny.py runs/X/best.pt --out export/X.dcwt                 # プログラムが動かす形（BN を畳み込む）
 ```
+
+Rust のプログラムは、CoreS3 と同じく `.dcwt` を int8 で動かします。int8 でも float32 と同じように読めるかを確かめてください（`distillcw-cli file.wav --model export/X.dcwt` を `--float` ありとなしで）。CoreS3 用のモデルは、模擬交信と CQ のコーパスを、実機と同じフロントエンドで採点します（`scripts/decode_parallel.py`、`scripts/compare_models.py`。コマンドは `models/s3/README.md` にあります）。
 
 ### 7.4 最後の判断：アプリのデモでの 1 時間あたりの交信数
 
-クリップごとの誤り率では見えないことがあります。初期化の振る舞い、語の切れ目のタイミング、ピッカーが確信度をどう使うかは、アプリ全体を動かして初めて分かります。`distillcw-cli --demo` は、デコーダーがコピーした文字だけで 10 分間の仮想パイルアップを運用します。次のスクリプトは、それを多くのシードで並列に動かし、結果を保存しておきます。
+クリップごとの誤り率では見えないことがあります。連続した音声での振る舞い、語の切れ目のタイミング、ピッカーが確信度をどう使うかは、アプリ全体を動かして初めて分かります。`distillcw-cli --demo` は、デコーダーがコピーした文字だけで 10 分間の仮想パイルアップを運用します。モデルは組み込みの H0b で、`--model` で別の `.dcwt` を指定できます。次のスクリプトは、それを多くのシードで並列に動かし、結果を保存しておきます。
 
 ```bash
 cd apps/distillcw && cargo build --release -p distillcw-cli && cd ../..
-M=$PWD/export/X_stream.onnx
+M=$PWD/export/X.dcwt
 python scripts/distillcw_demo_matrix.py --callers 10 3 --seeds 30 \
   --set base="--reliable-first --no-twice" --set new="--reliable-first --no-twice --model $M"
 python scripts/distillcw_demo_matrix.py --callers 3 --seeds 60 \
   --set Sbase="--reliable-first --no-twice --few" --set Snew="--reliable-first --no-twice --few --model $M"
 ```
 
-出力には、1 時間あたりの交信数（QSO/h）、誤ったコールで記録した交信（busted）、訂正の回数、AGN? の回数が出ます。Single モードは、30 シードの組ごとに ±5 QSO/h ほどばらつくので、60 シードを使ってください。モデルを採用するのは、強い信号の CER が 0 のまま、誤ったコールの記録がなく、QSO/h が上がるときです。`--oracle` を付けると上限（完全なデコーダー）が分かります。
+出力には、1 時間あたりの交信数（QSO/h）、誤ったコールで記録した交信（busted）、訂正の回数、AGN? の回数が出ます。Single モードは、30 シードの組ごとに ±5 QSO/h ほどばらつくので、60 シードを使ってください。モデルを採用するのは、強い信号の CER が 0 のまま、誤ったコールの記録がなく、QSO/h が上がるときです。`--oracle` を付けると上限（完全なデコーダー）が分かります。（ONNX のモデルは `--features ort` でビルドした CLI で動きます。）
 
-## 8. アプリへの組み込み
+コンテストの S&P では最後の文字の遅れが効くので、`cargo run --release -p distillcw-core --example sp_run -- 30 6`（30 分 × 6 シード）も動かします。これは H0b を組み込んでいるので、別のモデルを試すには `core/examples/sp_run.rs` のパスを変えます。スキマーは、ALL JA の合成バンド（`skim/examples/allja_iq` で作るファイルを `distillcw-skim --iq` で読み、正解のファイルと照合する）でスポットを比べます（[results.md](results.md) の「バンド全体を受けるコンテスト用スキマー」）。
+
+## 8. プログラムへの組み込み
+
+どのプログラムも `models/s3/h0/h0.dcwt` からモデルを組み込んでいます（`apps/distillcw/gui/src-tauri/src/main.rs`、`web/src/lib.rs`、`skim/src/main.rs`、`capi/src/lib.rs` の `include_bytes!`、`cli/src/main.rs` の既定値、core の例とテスト）。新しいモデルを採るには：
 
 ```bash
-cp export/X_stream.onnx      apps/distillcw/models/model_stream.onnx
-cp export/X_stream.onnx.json apps/distillcw/models/model_stream.onnx.json
+mkdir models/s3/X && cp runs/X/best.pt runs/X/last.pt models/s3/X/       # チェックポイントと、コマンドを書いた cmd.sh を残す
+python scripts/export_tiny.py runs/X/best.pt --out models/s3/X/X.dcwt
+python -m deepcw_distill.export runs/X/best.pt --out models/s3/X/X.onnx  # X_stream.onnx(.json) も書き出す
 python scripts/check_streaming.py --checkpoint runs/X/best.pt           # チャンク推論 == 全系列推論（約 1e-6、argmax 100%）
+cp models/s3/X/X_stream.onnx      apps/distillcw/models/model_stream.onnx
+cp models/s3/X/X_stream.onnx.json apps/distillcw/models/model_stream.onnx.json
 .venv-gui/bin/python scripts/make_distillcw_golden.py                  # Python の参照実装から Rust のテストデータを作る
+grep -rl 'models/s3/h0/h0.dcwt' apps/distillcw --include=*.rs           # これらを models/s3/X/X.dcwt に向ける
 cd apps/distillcw && cargo test --release -p distillcw-core
+cd ../../embedded && cargo test                                         # distillcw-tiny を ONNX Runtime と比べる
 ```
 
-画面付きのアプリは、ビルドのときにモデルを組み込みます。`.venv-gui` は torch を入れない小さな環境です（numpy、onnxruntime、soundfile）。
+`model_stream.onnx` は `scripts/stream_decode.py` とゴールデンテストが使い、リリースに添える ONNX にもなります。`.venv-gui` は torch を入れない小さな環境です（numpy、onnxruntime、soundfile）。CoreS3 のファームウェアは、ビルドのときに `DISTILLCW_BLOB` で指定した `.dcwt` を組み込みます（`embedded/cores3/build.rs`。S1b は `models/s3/s1b/s1b.dcwt`）。
 
 ## 9. はまりどころ
 
 - **強い信号の誤りの床。** −15 dB で良くなる一方で、強い信号に 0.1〜0.4% の誤り（多くは送信の最初で 2 語がつながる誤り）が出ることがあります。平均の CER ではなく、必ず `strong_cer` と W1AW の雑音なしを見てください。
-- **雑音で因果的なモデルが止まる。** 雑音だけが数秒続くとデコードしなくなります。全区間の推論でも同じです。クリップごとの評価では見えず、アプリの初期化で対処しています（[model.md](model.md) の 4 節）。雑音の区間を挟む長いクリップで学習しても（`--long-frac`）なくならず、パイルアップでの強い信号が悪くなりました。原因は、重なった文脈が学習のクリップより長いことです（3 節）。S3 用モデルを、8 秒と 12 秒のクリップで、過去 10・3・2 チャンクにして 5 万ステップ学習し直しました（2026-12-16、CoreS3 と同じ経路で採点、`docs/ja/wifi_eval.md`）。スイープの誤り率は、初期化なしで 18.0 / 7.9 / 4.1%、初期化ありで 3.1 / 4.4 / 4.0% でした。S3 の交信を模した 100 場面では、初期化を切ると、過去 10 チャンクで +2.9 ポイント、2 チャンクで +0.2 ポイントでした。2 チャンクのモデルは全体の精度が同じで（交信の場面で 21.0% 対 21.2%）、18 WPM 未満だけ少し悪くなります。
+- **雑音で因果的なモデルが止まる。** 雑音だけが数秒続くとデコードしなくなります。全区間の推論でも同じです。クリップごとの評価では見えません。過去 10 チャンクのモデル（st96la_c）では、文字が出ないまま 4 秒たったらデコーダーを初期化して対処します（[model.md](model.md) の 4 節）。過去 2 チャンクの今のモデルには要りません。雑音の区間を挟む長いクリップで学習しても（`--long-frac`）なくならず、パイルアップでの強い信号が悪くなりました。原因は、重なった文脈が学習のクリップより長いことです（3 節）。S3 用モデルを、8 秒と 12 秒のクリップで、過去 10・3・2 チャンクにして 5 万ステップ学習し直しました（2026-12-16、CoreS3 と同じ経路で採点、`docs/ja/wifi_eval.md`）。スイープの誤り率は、初期化なしで 18.0 / 7.9 / 4.1%、初期化ありで 3.1 / 4.4 / 4.0% でした。S3 の交信を模した 100 場面では、初期化を切ると、過去 10 チャンクで +2.9 ポイント、2 チャンクで +0.2 ポイントでした。2 チャンクのモデルは全体の精度が同じで（交信の場面で 21.0% 対 21.2%）、18 WPM 未満だけ少し悪くなります。
 - **ROCm での `--compile`** は、`st120la` で損失が有限でなくなりました。付けずに学習してください。
 - **ROCm での速さ**（RX 7900 XTX、st96x4、2026-12-17）。`--teacher-amp --compile --compile-teacher --fused-adam` で毎秒 14.3 ステップです。`reduce-overhead`（HIP Graphs）は ROCm では遅くなります（10.7）。MIOpen の小さい畳み込みを書き換える高速化（`DEEPCW_FAST_CONV=1`、標準では無効）は、ステップでは速くなりませんでした。[rocm_speed_plan.md](rocm_speed_plan.md) を参照してください。
 - **ファーンズワース方式の間隔**は、文字間と語間の区別をあいまいにします。20% の割合で最大 2.5 倍にしたときは語がつながるようになったので、今は 5% で最大 1.8 倍にしています。
@@ -282,4 +299,4 @@ cd apps/distillcw && cargo test --release -p distillcw-core
 
 ## 10. 新しいモデルを提案するとき
 
-次の 4 つの数字をそろえてください。強い信号の CER（0 であること）、W1AW の雑音なしと −10 dB、合成の −12 / −15 dB の CER、デモの QSO/h（Pileup の 10 局と 3 局は 30 シード、Single は 60 シード）です。QSO/h は、同じ実行ファイルで動かした st96la_c と比べます。結果と、これまでに試したことの経緯は [results.md](results.md) にまとめます。
+次の 4 つの数字をそろえてください。強い信号の CER（0 であること）、W1AW の雑音なしと −10 dB、合成の −12 / −15 dB の CER、デモの QSO/h（Pileup の 10 局と 3 局は 30 シード、Single は 60 シード）です。QSO/h は、同じ実行ファイルで動かした H0b と比べます。CoreS3 用のモデルは、交信と CQ のコーパスで、実機と同じフロントエンドの S1b と比べます。結果と、これまでに試したことの経緯は [results.md](results.md) にまとめます。

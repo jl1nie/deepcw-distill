@@ -168,6 +168,15 @@ to practise reading a pileup.
   station running near you. Worked with the single decoder; the log shows each state, and a
   QSO with the wrong state is marked. You send `5NN ATT` (100 W), and `TU JL1NIE TEST` when you give your call. A state is taken when it
   fits the call's area or is heard twice; else the app asks `ST?` (three times at most).
+- **Contest, S&P**: search and pounce instead of running. You tune from one W/VE runner to the
+  next as if from a spot, arrive anywhere in his cycle of CQs and QSOs, zero-beat him and call
+  him as his CQ ends, against 0-5 other JA stations calling him on pitches of their own (the
+  Log shows how many). The runner answers the call he copies clear first; we call where the
+  fewest callers were heard. With **Peek** ticked the app calls as soon as the decoder's peek
+  completes his CQ (about 0.2 s after he stops), otherwise once the final copy is out (0.5-1 s
+  later): compare the two. The Operator panel shows the state (tuning, waiting for his CQ to
+  end, called) and the QSOs an hour; [results.md](results.md) has the race measured against a
+  modelled human.
 
 The QSO goes CQ → a caller's call → `CALL 5NN` → its report (`5NN TU`, `R 5NN`, …) →
 `TU` (your call every 3–5 QSOs). If you send a call 1–2 characters off, that station sends
@@ -243,7 +252,7 @@ npm run build:web             # WASM engine (../web) + page, into dist-web/
 npx vite preview --mode web   # serve it at http://localhost:4173/
 ```
 
-It runs the model with `distillcw-tiny` (pure Rust, float32) from the same checkpoint's
+It runs the model with `distillcw-tiny` (pure Rust, int8, as the app does) from the same
 `.dcwt` (`models/s3/h0/h0.dcwt`). Pushes to `main` publish it on GitHub Pages
 (`.github/workflows/distillcw-pages.yml`).
 

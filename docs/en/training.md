@@ -3,9 +3,10 @@
 [日本語](../ja/training.md)
 
 This guide is for people who want to train the model further, train a variant, or
-reproduce st96la_c. It covers the setup, how the distillation works, the recipe that
-produced st96la_c, every training flag, how a model is judged, and how a new one gets into
-the app.
+reproduce the current models: H0b, which every DistillCW program runs, and S1b, the CoreS3's.
+It covers the setup, how the distillation works, the recipes that produced them (and
+st96la_c, 0.1.0's model, before them), every training flag, how a model is judged, and how a
+new one gets into the programs.
 
 The rule that decides every change in this project: **strong signals must stay error-free.**
 On the air a strong signal read wrong costs a QSO or logs a wrong call, while a weak signal
@@ -81,9 +82,10 @@ state, which `streaming.py` exports as a fixed-shape ONNX.
 | `s128x6`, `s128x4`, `s96x6`, `s64x6` | 128–64 | 6 / 4 | 4 | no | 1.63 M – 0.42 M | whole-window students |
 | `svd16` … `svd64` | 192 | 6 | 6 | no | 0.72 M – 1.99 M | the teacher with every projection factorised at rank R by truncated SVD |
 | `st128`, `st96` | 128 / 96 | 6 | 4 | yes | 1.62 M / 0.92 M | chunk 0.48 s, 4.8 s of past |
-| **`st96la`** | 96 | 6 | 4 | yes, 1 chunk look-ahead | 0.92 M | **st96la_c is this preset** |
-| `st120la` | 120 | 4 | 4 | yes, 1 chunk look-ahead | 0.96 M | streaming state 17% smaller (for small devices); in trial |
-| `st128la` | 128 | 6 | 4 | yes, 1 chunk look-ahead | 1.62 M | for a fixed station (a PC: the skimmer); in training (`runs/st128la_fx`, skimmer scenes, about 8 it/s on the RTX 4060, now bound by the GPU) |
+| `st96la` | 96 | 6 | 4 | yes, 1 chunk look-ahead | 0.92 M | st96la_c (0.1.0) is this preset |
+| **`st120la`** | 120 | 4 | 4 | yes, 1 chunk look-ahead | 0.96 M | **H0b is this preset with `--left-chunks 2`** (section 4.2) |
+| **`st96x4`** | 96 | 4 | 4 | yes, 1 chunk look-ahead, 2 past chunks | 0.63 M | **S1b (the CoreS3) is this preset**: linear layers about 36% cheaper than `st120la`'s |
+| `st128la` | 128 | 6 | 4 | yes, 1 chunk look-ahead | 1.62 M | tried for a fixed station (the skimmer, `runs/st128la_fx`); with 10 past chunks it dropped whole words mid-transmission and was not adopted ([model_family_plan.md](model_family_plan.md)) |
 | `st120c` | 120 | 4 | — | yes, 1 chunk look-ahead | 0.93 M | `st120la` with `--left-chunks 2` and no attention: a second conv module (causal kernel 48 = 1.44 s, the top layer's 16 frames ahead) as the token mixer (`mixer="conv"`); the attention-free ablation: 1.3 points worse than attention on the S3 QSOs (`docs/ja/wifi_eval.md`), not faster on the CoreS3 |
 
 Width and layers can also be set with `--d-model`, `--layers`, `--heads`; chunking with
@@ -135,13 +137,15 @@ python -m deepcw_distill.train --preset st96la --prosign-tokens --out runs/st96l
   --ctc-gate 0.3 --ctc-gate-scope pileup --eval-pileup 48 --seed 13 $AUG
 ```
 
-Why each stage exists, and what was tried and dropped, is in [results.md](results.md) (in
-preparation; for now [docs/ja/notes.md](../ja/notes.md) and `docs/training_plan.md`).
+Why each stage exists, and what was tried and dropped, is in [docs/ja/notes.md](../ja/notes.md)
+and `docs/training_plan.md` (written at the time, before results.md). st96la_c needs the reset
+after silence (section 9); the current models do not.
 
 ### 4.2 H0b and S1b: how the current models were made
 
-H0b is the desktop app's model (DistillCW 0.2.0, `apps/distillcw/models/model_stream.onnx`);
-S1b is the CoreS3's (`models/s3/s1b`). Both come from one recipe in two sizes
+H0b is the model of every DistillCW program since 0.2.0 (the app, the web version, the
+skimmer, the C API, the CLI): `models/s3/h0/h0.dcwt`, run in int8, and as ONNX
+`apps/distillcw/models/model_stream.onnx`. S1b is the CoreS3's (`models/s3/s1b`). Both come from one recipe in two sizes
 ([model_family_plan.md](model_family_plan.md)). Each folder in `models/s3/` keeps the
 checkpoints and a `cmd.sh` with the exact commands.
 
@@ -234,6 +238,7 @@ the whole clip.
 | Flag | Default | Meaning |
 |---|---|---|
 | `--steps`, `--batch` | 150000, 64 | |
+| `--durations` | `4,8,12` | Clip lengths in seconds, one per batch, drawn in turn (`8,12,12` for models with 2 past chunks, so the later part of each clip trains the steady state: section 3) |
 | `--lr`, `--warmup`, `--weight-decay` | 1.5e-3, 3000, 0.01 | Linear warm-up, then cosine decay to 5% of `--lr`. Use 3e-4 to 5e-4 when continuing from trained weights |
 | `--alpha`, `--tau` | 0.3, 2 | CTC weight and KL temperature (0.5 used for all streaming models) |
 | `--kd-delay` | 0 | Teacher frames the student may lag (4 for streaming) |
@@ -241,12 +246,14 @@ the whole clip.
 | `--kd-long` | off | The KL term on the long clips too (needs a `.pt` teacher: DeepCW's 12 s window cannot read them) |
 | `--blank-weight` | 1.0 | Lower the KL weight of frames the teacher is sure are blank |
 | `--kd-max-snr` | none | Above this SNR, CTC only |
+| `--peak-floor` | 1e-3 | Noise-floor clamp relative to the clip's peak (as the reference preprocessing; leave it) |
 | `--ctc-gate G`, `--ctc-gate-scope` | none, `pileup` | Drop the CTC term on clips where the teacher, hearing the wanted station alone, copies the label with a character error rate above G (0.3 = 30%): the label is not readable there, and the KL term teaches "unsure" instead of a guess |
 | `--init` / `--resume` | | Start from weights with a fresh optimiser / continue a run from `last.pt` |
 | `--amp`, `--teacher-amp`, `--compile` | bf16, off, off | Mixed precision for student / teacher; `torch.compile` |
 | `--compile-teacher`, `--compile-mode`, `--fused-adam`, `--compile-loss` | off, default, off, off | Compile the teacher too; `reduce-overhead` = CUDA graphs; AdamW's fused kernel (it also moves the non-finite check onto the GPU); compile the features and KL term (no gain measured). See section 9 for the CUDA speed-up |
 | `--mid-start P` | 0 | Share of synthetic clips that join a transmission 0.3–4 s in (the cut word is not labelled) |
 | `--scene-mix` | `skimmer` | Which operating scenes `--pileup-frac` draws: `skimmer` (dense pileups) or `s3` (the CoreS3's, section 5) |
+| `--channel-bp` | 0.8 | Share of pileup clips seen through the skimmer's channel (40-100 Hz, the station at 800 Hz); the rest through a ~500 Hz rig filter (1.0 for H0 and S1) |
 | `--channel-bw LO HI` | 40 100 | Width range of the channel view, Hz, for `--channel-synth` and the scenes (the CoreS3 uses 50; its run used 40 70) |
 | `--ema` | 0.999 | EMA of the weights (what is evaluated and exported) |
 | `--time-parts N`, `--profile N` | off | Time N steps by part of the step (CPU time and GPU time from CUDA events) / profile N steps with `torch.profiler` (`<out>/profile.txt`, `trace.json`); each prints and stops. Used for the ROCm plan, [rocm_speed_plan.md](rocm_speed_plan.md) |
@@ -263,6 +270,7 @@ the whole clip.
 | `--eval-w1aw`, `--eval-w1aw-snrs`, `--eval-w1aw-clips`, `--eval-w1aw-min-wpm` | none, `99,-10,-13`, 256, 12 | W1AW real-code set (section 7.2) |
 | `--eval-pileup N` | 0 | N pileup scenes per kind, scored by the wanted station's call |
 | `--select` | `strong` | Choose `best.pt` by the strong-signal sets; the overall CER only breaks near-ties |
+| `--clean-max` | 0.3 | With `--select strong`: a checkpoint whose strong-signal CER (synthetic ≥ 10 dB and W1AW noise-free) is above this % wins only if none is under it |
 | `--keep-every` | 10000 | Keep a `stepN.pt` every N steps |
 
 ## 7. Judging a model
@@ -297,18 +305,26 @@ python -m deepcw_distill.export runs/X/best.pt --out export/X.onnx      # also w
 python -m deepcw_distill.evaluate third_party/deepcw-engine/model.onnx export/X.onnx --w1aw data/w1aw/eval.npz
 python scripts/eval_pileup.py --clips 96 --model third_party/deepcw-engine/model.onnx --model export/X.onnx
 python scripts/stream_decode.py export/X_stream.onnx --synthetic 80 --snr -12     # the streaming path end to end
+python scripts/export_tiny.py runs/X/best.pt --out export/X.dcwt                 # the form the programs run (BN folded)
 ```
+
+The Rust programs run the `.dcwt` in int8, as the CoreS3 does; check that int8 copies as float32
+does (`distillcw-cli file.wav --model export/X.dcwt` with and without `--float`). For a CoreS3
+model, score it on the simulated QSO and CQ corpora with the device's front end
+(`scripts/decode_parallel.py`, `scripts/compare_models.py`; the commands are in
+`models/s3/README.md`).
 
 ### 7.4 The decision: QSOs an hour in the app's demo
 
-Per-clip error rates do not show everything: reset behaviour, word timing and how the
-picker uses confidence only show up when the whole app runs. `distillcw-cli --demo` runs a
-10-minute simulated pileup worked from the decoder's copy alone; the matrix script runs it
-over many seeds in parallel and caches results:
+Per-clip error rates do not show everything: behaviour on continuous audio, word timing and
+how the picker uses confidence only show up when the whole app runs. `distillcw-cli --demo`
+runs a 10-minute simulated pileup worked from the decoder's copy alone, with the built-in model
+(H0b) unless `--model` names another `.dcwt`; the matrix script runs it over many seeds in
+parallel and caches results:
 
 ```bash
 cd apps/distillcw && cargo build --release -p distillcw-cli && cd ../..
-M=$PWD/export/X_stream.onnx
+M=$PWD/export/X.dcwt
 python scripts/distillcw_demo_matrix.py --callers 10 3 --seeds 30 \
   --set base="--reliable-first --no-twice" --set new="--reliable-first --no-twice --model $M"
 python scripts/distillcw_demo_matrix.py --callers 3 --seeds 60 \
@@ -318,20 +334,39 @@ python scripts/distillcw_demo_matrix.py --callers 3 --seeds 60 \
 The lines report QSO/h, busted QSOs (logged with a wrong call), corrections and AGN?s.
 Single mode varies by about ±5 QSO/h between sets of 30 seeds: use 60. A model is adopted
 when strong-signal CER stays 0, no QSO is busted, and QSO/h rises. `--oracle` gives the
-ceiling (a perfect decoder).
+ceiling (a perfect decoder). (An ONNX model runs with a CLI built with `--features ort`.)
 
-## 8. Into the app
+For the contest's search and pounce, where the delay of the last character matters, run
+`cargo run --release -p distillcw-core --example sp_run -- 30 6` (30 minutes × 6 seeds; it
+builds in H0b: change the path in `core/examples/sp_run.rs` to try another). For the skimmer,
+compare the spots on the synthetic ALL JA bands (`distillcw-skim --iq` on files from
+`skim/examples/allja_iq`, checked against their truth files; [results.md](results.md), "A
+contest skimmer for the whole band").
+
+## 8. Into the programs
+
+Every program builds the model in from `models/s3/h0/h0.dcwt` (`include_bytes!` in
+`apps/distillcw/gui/src-tauri/src/main.rs`, `web/src/lib.rs`, `skim/src/main.rs`,
+`capi/src/lib.rs`, the default in `cli/src/main.rs`, and the core's examples and tests). To
+adopt a new model:
 
 ```bash
-cp export/X_stream.onnx      apps/distillcw/models/model_stream.onnx
-cp export/X_stream.onnx.json apps/distillcw/models/model_stream.onnx.json
+mkdir models/s3/X && cp runs/X/best.pt runs/X/last.pt models/s3/X/       # keep the checkpoint, and a cmd.sh with the commands
+python scripts/export_tiny.py runs/X/best.pt --out models/s3/X/X.dcwt
+python -m deepcw_distill.export runs/X/best.pt --out models/s3/X/X.onnx  # writes X_stream.onnx(.json) too
 python scripts/check_streaming.py --checkpoint runs/X/best.pt           # chunked == full sequence (~1e-6, 100% argmax)
+cp models/s3/X/X_stream.onnx      apps/distillcw/models/model_stream.onnx
+cp models/s3/X/X_stream.onnx.json apps/distillcw/models/model_stream.onnx.json
 .venv-gui/bin/python scripts/make_distillcw_golden.py                  # Rust test data from the Python reference
+grep -rl 'models/s3/h0/h0.dcwt' apps/distillcw --include=*.rs           # point these at models/s3/X/X.dcwt
 cd apps/distillcw && cargo test --release -p distillcw-core
+cd ../../embedded && cargo test                                         # distillcw-tiny against ONNX Runtime
 ```
 
-The GUI embeds the model at build time. `.venv-gui` is a small torch-free environment
-(numpy, onnxruntime, soundfile).
+`model_stream.onnx` is what `scripts/stream_decode.py` and the golden tests use, and the ONNX
+attached to a release. `.venv-gui` is a small torch-free environment (numpy, onnxruntime,
+soundfile). The CoreS3 firmware builds in the `.dcwt` named by `DISTILLCW_BLOB` at
+build time (`embedded/cores3/build.rs`; S1b is `models/s3/s1b/s1b.dcwt`).
 
 ## 9. Pitfalls
 
@@ -339,8 +374,9 @@ The GUI embeds the model at build time. `.venv-gui` is a small torch-free enviro
   error rate on strong signals (typically two words run together at the start of a
   transmission). Always look at `strong_cer` and W1AW noise-free, not at the mean CER.
 - **Noise stops a causal model.** After a few seconds of noise alone it stops decoding,
-  in whole-window inference too. Per-clip evaluations cannot see this; the app's reset
-  handles it ([model.md](model.md), section 4). Training on long clips with noise gaps
+  in whole-window inference too. Per-clip evaluations cannot see this. For models with 10 past
+  chunks (st96la_c) the decoder's reset after 4 s with no character handles it
+  ([model.md](model.md), section 4); the current models, with 2 past chunks, do not need it. Training on long clips with noise gaps
   (`--long-frac`) did not remove it and hurt strong signals in pileups. The cause is the
   stacked context outliving the training clips (section 3). Fine-tuning the S3 model for
   50k steps on clips of 8 and 12 s with 10, 3 and 2 past chunks (2026-12-16, scored through
@@ -377,5 +413,6 @@ The GUI embeds the model at build time. `.venv-gui` is a small torch-free enviro
 
 Bring the four numbers: strong-signal CER (must be 0), W1AW noise-free and −10 dB, the
 synthetic −12 / −15 dB CER, and the demo QSO/h (Pileup 10 and 3 callers at 30 seeds, Single
-at 60) against st96la_c run with the same binary. Results and the history of what was
+at 60) against H0b run with the same binary; for a CoreS3 model, the QSO and CQ corpora against
+S1b with the device's front end. Results and the history of what was
 tried are collected in [results.md](results.md).
