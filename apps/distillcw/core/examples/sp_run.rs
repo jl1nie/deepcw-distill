@@ -1,6 +1,6 @@
 //! The contest demo in search and pounce (`sp`): QSOs an hour and calls won, by when we call.
 //!
-//!     cargo run --release -p distillcw-core --example sp_run -- [MINUTES] [SEEDS] [oracle,human,confirmed,peek]
+//!     cargo run --release -p distillcw-core --example sp_run -- [MINUTES] [SEEDS] [oracle,human,confirmed,peek] [NEARBY, e.g. 2-4: other runners beside ours]
 use distillcw_core::decoder::Model;
 use distillcw_core::demo::Pitch;
 use distillcw_core::engine::{Config, Engine};
@@ -12,6 +12,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let minutes: f64 = a.get(1).map_or(20.0, |v| v.parse().unwrap());
     let seeds: u64 = a.get(2).map_or(3, |v| v.parse().unwrap());
     let modes: Vec<When> = a.get(3).map_or("oracle,human,confirmed,peek", |v| v.as_str()).split(',').map(|m| m.parse().unwrap()).collect();
+    let nearby = a.get(4).map_or((0, 0), |v| v.split_once('-').map(|(x, y)| (x.parse().unwrap(), y.parse().unwrap())).expect("NEARBY as 2-4"));
     let model = Model::from_dcwt_int8(include_bytes!("../../../../models/s3/h0/h0.dcwt"))?;
     let band = Pitch::single().band();
     println!("{minutes} min x {seeds} seeds each");
@@ -21,6 +22,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let (mut q, mut b, mut c, mut wn, mut off, mut d, mut t, mut ch) = (0, 0, 0, 0, 0, vec![], 0.0, 0);
         for seed in 0..seeds {
             let mut sp = Sp::new(seed, "JL1NIE", 28.0, when);
+            sp.nearby = nearby;
             let mut e = Engine::new(model.clone(), Config { lo: band.0, hi: band.1, ..Config::default() });
             let mut rs = Resampler::new(distillcw_core::FS as f64);
             while sp.t() < minutes * 60.0 {

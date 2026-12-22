@@ -85,6 +85,69 @@ const LATE_S: f64 = 1.0;
 const LATE_WORD_S: f64 = 1.8;
 const STAY_S: f64 = 45.0;
 const LOSSES: u32 = 3;
+/// the other JA stations waiting for a runner when we arrive, at least and at most
+pub const RIVALS: (usize, usize) = (0, 5);
+
+/// Other W/VE runners heard beside ours: this far from his pitch, Hz (inside the 500 Hz IF
+/// filter, outside the channel's), and this far from each other where there is room.
+const NEAR_HZ: (f64, f64) = (70.0, 250.0);
+const NEAR_SEP_HZ: f64 = 50.0;
+/// The most of them that can be set.
+pub const MAX_NEARBY: usize = 8;
+
+/// Another W/VE station running near the one we are on (`Sp::nearby`): CQ, the call he answers
+/// with his exchange, TU; his callers are not heard.
+struct Neighbour {
+    call: String,
+    qth: String,
+    f: f64,
+    snr: f64,
+    kp: Keying,
+    fade: Option<Fading>,
+    cq: &'static str,
+    tu: &'static str,
+    /// his next over, and which it is (0 CQ, 1 the exchange, 2 TU)
+    next: f64,
+    k: usize,
+}
+
+impl Neighbour {
+    /// Running already when we arrive at t; `taken`: the pitches of those there.
+    fn new(r: &mut Rng, f0: f64, taken: &[f64], t: f64) -> Self {
+        let c = Contest { snr_shift: 0.0, ..Contest::default() };
+        let call = contest::wve_call(r);
+        let qth = contest::state_of(r, &call);
+        let mut f = f0;
+        for _ in 0..50 {
+            let side = if r.random() < 0.5 { -1.0 } else { 1.0 };
+            f = f0 + side * r.uniform(NEAR_HZ.0, NEAR_HZ.1);
+            if taken.iter().all(|x| (x - f).abs() >= NEAR_SEP_HZ) {
+                break;
+            }
+        }
+        let fade = (r.random() < 0.7).then(|| {
+            let fd = r.uniform(0.05f64.ln(), 1.0f64.ln()).exp();
+            Fading::new(r, fd)
+        });
+        Self { call, qth, f, snr: c.snr(r), kp: Keying::exact(c.wpm(r)), fade, cq: CQ[r.below(CQ.len())], tu: TU[r.below(TU.len())], next: t + r.uniform(0.0, 3.0), k: r.below(3) }
+    }
+
+    fn step(&mut self, w: &mut World, r: &mut Rng, t: f64) {
+        if t < self.next {
+            return;
+        }
+        let text = match self.k {
+            0 => self.cq.replace("{c}", &self.call),
+            1 => format!("{} 5NN {}", Rival::new(r, self.f).call, self.qth),
+            _ => self.tu.replace("{c}", &self.call),
+        };
+        let t1 = w.put(format!("#N{}", self.call), &text, t, self.f, self.snr, &self.kp, self.fade.clone(), r);
+        trace(|| format!("{t:7.2}-{t1:7.2} nearby {} ({:.0} Hz, {:.0} dB): {text}", self.call, self.f, self.snr));
+        // someone calls after a CQ or a TU 2 times in 3, else he calls CQ again
+        self.k = if self.k == 1 { 2 } else if r.random() < 0.67 { 1 } else { 0 };
+        self.next = t1 + r.uniform(1.5, 3.5);
+    }
+}
 
 /// Another JA station calling the runner.
 struct Rival {
@@ -131,6 +194,8 @@ pub struct Runner {
     cq: &'static str,
     tu: &'static str,
     rivals: Vec<Rival>,
+    /// rivals calling him at once, at least and at most (`Sp::callers`)
+    callers: Option<(usize, usize)>,
     our_snr: f64,
     /// where the rivals called him last time (Hz from his pitch), heard by us
     prev_dfs: Vec<f64>,
@@ -150,7 +215,7 @@ const CQ: &[&str] = &["CQ TEST {c}", "TEST {c}", "{c} TEST", "CQ {c} TEST"];
 const TU: &[&str] = &["TU {c} TEST", "TU {c}", "TU", "{c} TEST"];
 
 impl Runner {
-    fn new(r: &mut Rng, pitch: &Pitch, t: f64) -> Self {
+    fn new(r: &mut Rng, pitch: &Pitch, t: f64, callers: Option<(usize, usize)>) -> Self {
         let c = Contest { snr_shift: 0.0, ..Contest::default() };
         let call = contest::wve_call(r);
         let qth = contest::state_of(r, &call);
@@ -166,7 +231,8 @@ impl Runner {
             Some(Fading::new(r, fd))
         };
         let f = pitch.center + r.uniform(-20.0, 20.0);
-        let n = r.below(6);
+        let (lo, hi) = callers.unwrap_or(RIVALS);
+        let n = lo + r.below(hi - lo + 1);
         let rivals = (0..n).map(|_| Rival::new(r, f)).collect();
         let cq = CQ[r.below(CQ.len())];
         let tu = TU[r.below(TU.len())];
@@ -181,6 +247,7 @@ impl Runner {
             cq,
             tu,
             rivals,
+            callers,
             our_snr,
             prev_dfs: vec![],
             next_df: None,
@@ -330,8 +397,16 @@ impl Runner {
         }
         self.prev_dfs = self.calls.iter().filter(|c| c.who.is_some()).map(|c| c.df).collect();
         self.calls.clear();
+        let (lo, hi) = self.callers.unwrap_or((0, usize::MAX));
+        while self.rivals.len() < lo {
+            let rv = Rival::new(r, self.f);
+            self.rivals.push(rv);
+        }
+        let n = self.rivals.len();
         for (i, rv) in self.rivals.iter().enumerate() {
-            if r.random() >= 0.8 {
+            // those left are all needed for the least number, or the most call already
+            let needed = self.calls.len() + (n - i) <= lo;
+            if self.calls.len() >= hi || (r.random() >= 0.8 && !needed) {
                 continue;
             }
             let t0 = te + heard_after + r.uniform(REACT.0, REACT.1);
@@ -350,10 +425,10 @@ impl Runner {
         self.calls.retain(|c| c.t0 <= t);
     }
 
-    /// Gone: his and his rivals' transmissions leave our receiver.
+    /// Gone: his, his rivals' and his neighbours' transmissions leave our receiver.
     fn leave(&self, w: &mut World) {
         let me = self.who();
-        w.txs.retain(|x| x.who != me && !x.who.starts_with("#C"));
+        w.txs.retain(|x| x.who != me && !x.who.starts_with("#C") && !x.who.starts_with("#N"));
     }
 }
 
@@ -490,6 +565,15 @@ struct Ch {
 pub struct Sp {
     pub world: World,
     pub when: When,
+    /// Other stations calling a runner at once, at least and at most (least <= most): as many
+    /// wait when we arrive, and no more call in a round. None: `RIVALS` wait, and those who
+    /// join later call too, however many.
+    pub callers: Option<(usize, usize)>,
+    /// Other W/VE runners heard near each runner, at least and at most (least <= most): their
+    /// own draws, so the runners are the same whatever this is; (0, 0): none.
+    pub nearby: (usize, usize),
+    neighbours: Vec<Neighbour>,
+    near_r: Rng,
     pub my: String,
     pub runner: Option<Runner>,
     pub stats: Stats,
@@ -599,6 +683,10 @@ impl Sp {
         Self {
             world,
             when,
+            callers: None,
+            nearby: (0, 0),
+            neighbours: vec![],
+            near_r: Rng::new(seed ^ 0x4e_a4b1),
             my: my.into(),
             runner: None,
             stats: Stats::default(),
@@ -642,6 +730,9 @@ impl Sp {
                 self.stats.chances += 1;
                 self.chance = Some(run.te);
             }
+        }
+        for n in self.neighbours.iter_mut() {
+            n.step(&mut self.world, &mut self.near_r, self.t);
         }
         self.world.advance(self.t)
     }
@@ -832,11 +923,15 @@ impl Sp {
         off_units >= SLOW_UNITS
     }
 
-    /// Our call in his answer: as sent, run into what came before it, one letter off, or 3 of its
-    /// letters in a row (part of it lost; then
-    /// we send it with the exchange, to set it right).
+    /// Our call in his answer: as sent, run into what came before it, one letter off, 3 of its
+    /// letters in a row (part of it lost), or a word about as long that holds all but two of its
+    /// letters in a row, 4 at least (JL1NHEE for JL1NIE: a letter's dits misread as two); then
+    /// we send it with the exchange, to set it right.
     fn is_mine(w: &str, my: &str) -> bool {
-        w == my || (w.ends_with(my) && w.len() <= my.len() + 2) || (w.len() >= 4 && crate::demo::edit_distance(w, my) <= 1) || (w.len() >= 3 && my.contains(w))
+        let run = my.len().saturating_sub(2).max(4);
+        let part = w.is_ascii() && my.is_ascii() && w.len() <= my.len() + 2 && (0..(my.len() + 1).saturating_sub(run)).any(|i| w.contains(&my[i..i + run]));
+        part
+            || w == my || (w.ends_with(my) && w.len() <= my.len() + 2) || (w.len() >= 4 && crate::demo::edit_distance(w, my) <= 1) || (w.len() >= 3 && my.contains(w))
     }
 
     /// His overs after a QSO (TU first) end apart from his CQs (`TU W1XX TEST` after `CQ TEST
@@ -897,8 +992,16 @@ impl Sp {
         match self.ours {
             Ours::Tuning { until } => {
                 if t >= until {
-                    let run = Runner::new(&mut self.r, &self.world.pitch, t);
+                    let run = Runner::new(&mut self.r, &self.world.pitch, t, self.callers);
                     e.set_single(run.f)?;
+                    let (lo, hi) = self.nearby;
+                    let n = lo + if hi > lo { self.near_r.below(hi - lo + 1) } else { 0 };
+                    let mut taken = vec![];
+                    for _ in 0..n {
+                        let nb = Neighbour::new(&mut self.near_r, run.f, &taken, t);
+                        taken.push(nb.f);
+                        self.neighbours.push(nb);
+                    }
                     self.runner = Some(run);
                     self.stats.runners += 1;
                     self.copied.clear();
@@ -1299,6 +1402,7 @@ impl Sp {
     fn move_on(&mut self, t: f64) -> Result<(), Error> {
         if let Some(run) = self.runner.take() {
             run.leave(&mut self.world);
+            self.neighbours.clear();
         }
         self.human = (f64::NEG_INFINITY, self.r.uniform(REACT.0, REACT.1));
         self.human_at = None;
@@ -1332,5 +1436,64 @@ impl Sp {
     /// QSOs an hour so far.
     pub fn rate(&self) -> f64 {
         self.stats.qsos as f64 * 3600.0 / self.t.max(1.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn our_call_misread_is_ours() {
+        // heard in the demo (2026-12-23): I E read as H E E; taken for another station's call
+        for w in ["JL1NIE", "JL1NHEE", "JL1NHE", "JL1N", "NIE", "TUJL1NIE", "JL1NIS"] {
+            assert!(Sp::is_mine(w, "JL1NIE"), "{w}");
+        }
+        for w in ["JL1ABC", "JA1NHE", "JH7XYZ", "5NN", "TEST", "K1NHEE"] {
+            assert!(!Sp::is_mine(w, "JL1NIE"), "{w}");
+        }
+        assert!(!Sp::is_mine("W1AB", "K1AW") && Sp::is_mine("W1AW", "W1AW"));
+    }
+
+    #[test]
+    fn rivals_calling_at_once_stay_in_range() {
+        for (lo, hi) in [(0, 0), (2, 2), (3, 6), (0, 1)] {
+            let mut r = Rng::new(7);
+            let mut w = World::with_contest(7, "JL1NIE", 0.0, 0, 0, vec![], Pitch::single(), Some(Contest::default()));
+            let mut seen = std::collections::HashSet::new();
+            for k in 0..60 {
+                let mut run = Runner::new(&mut r, &w.pitch, 0.0, Some((lo, hi)));
+                for j in 0..4 {
+                    run.enter_listen(&mut w, &mut r, (10 * (4 * k + j)) as f64, 0.0);
+                    seen.insert(run.calls.len());
+                }
+            }
+            assert!(seen.iter().all(|n| (lo..=hi).contains(n)), "{lo}-{hi}: {seen:?}");
+            assert_eq!(seen.len(), hi - lo + 1, "{lo}-{hi}: {seen:?}");
+        }
+    }
+
+    #[test]
+    fn runners_nearby_overlap_ours() {
+        let mut r = Rng::new(5);
+        let mut w = World::with_contest(5, "JL1NIE", 0.0, 0, 0, vec![], Pitch::single(), Some(Contest::default()));
+        let mut nb: Vec<Neighbour> = vec![];
+        for _ in 0..3 {
+            let taken: Vec<f64> = nb.iter().map(|n| n.f).collect();
+            nb.push(Neighbour::new(&mut r, 700.0, &taken, 0.0));
+        }
+        assert!(nb.iter().all(|n| (NEAR_HZ.0..=NEAR_HZ.1).contains(&(n.f - 700.0).abs())));
+        let mut most = 0;
+        for i in 0..600 {
+            let t = i as f64 / 10.0;
+            nb.iter_mut().for_each(|n| n.step(&mut w, &mut r, t));
+            most = most.max(w.on_air(t).len());
+        }
+        assert!(most >= 2, "{most}");
+        // one over at a time each
+        for n in &nb {
+            let v: Vec<_> = w.txs.iter().filter(|x| x.who == format!("#N{}", n.call)).collect();
+            assert!(v.len() > 4 && v.windows(2).all(|p| p[1].t0 >= p[0].t1));
+        }
     }
 }

@@ -153,15 +153,15 @@ The demo is a simulated DX pileup that the app works by itself, from nothing but
 decoder copies. Your call is JL1NIE unless you set another in ⚙ (My call). Use it to see how the skimmer and the picker behave, or
 to practise reading a pileup.
 
-- **Pileup**: 60 stations are waiting at the start, 6 more arrive each minute, and up to 10
-  call at once; worked with the skimmer. Most callers are at your frequency (zero beat,
+- **Pileup**: 60 stations are waiting at the start, 6 more arrive each minute, and 1 to 10
+  call at once (⚙ Stations at once); worked with the skimmer. Most callers are at your frequency (zero beat,
   ±30 Hz); the rest spread over ±650 Hz around 850 Hz.
 - **Single**: a few callers (2 a minute) within ±250 Hz of 700 Hz, worked with the single
   decoder.
 - On every demo's band the noise rises and falls, static crashes, and a caller flutters
   now and then (one in ten; in the contest, east-coast stations).
 - **Contest**: you run in the ARRL International DX CW contest from Japan. Only W/VE
-  stations call (4 a minute by default, ⚙ Contest arrivals; up to 3 at once), at the speeds and strengths the Reverse Beacon
+  stations call (4 a minute by default, ⚙ Contest arrivals; 2 to 5 at once, ⚙ Stations at once), at the speeds and strengths the Reverse Beacon
   Network shows for them in Japan, and send `5NN` and their state or province (the ARRL DX rules' list: 48 states, DC, the
   Canadian provinces and territories, and LB). The band has
   noise that rises and falls, static crashes, a fluttery signal now and then, and another JA
@@ -176,7 +176,7 @@ its call back until you get it right, then answers `TU` alone; you close with `T
 The Operator panel shows what you sent, the QSOs an hour so far, the log and who is really
 on the air. In the Pick panel each copy is marked right (✓) or wrong (✗, with the true
 call), and callers that were not copied are listed as missed. In ⚙ you can set the arrival
-rate, your sending speed and the seed (the same seed gives the same pileup).
+rate, how many stations call at once, your sending speed and the seed (the same seed gives the same pileup).
 
 Callsigns come from JTDX's `ALLCALL7.TXT` if the app finds it (90% of them); set the
 `JTDX_ALLCALL7` environment variable to its path if it is somewhere unusual. Otherwise the
@@ -196,6 +196,8 @@ Changes apply at the next Start.
 | Detection threshold | 6 dB | How far over the noise a signal must be to get a channel |
 | Channels at most | 12 | The most channels open at once; set by Radio filter when that is on |
 | Demo: arrivals, my call, our speed, seed | 6/min, JL1NIE, 30 wpm, 0 | See section 6 |
+| Stations at once: Pileup, Single, Contest Run, Contest S&P | 1–10, 1–3, 2–5, 2–5 | The least and the most stations calling at the same time in each demo (30 at most). In the first three they call you: with a least of 0, as many as are waiting call, up to the most; with 1 or more, each round has a number between the two, and new stations come when too few are waiting. In S&P they are the other JA stations calling the runner besides you (0–0: you call alone) |
+| S&P: runners nearby | 2–4 | In S&P, how many other W/VE stations run within 70–250 Hz of the one you call (8 at most): a number drawn for each station you tune to |
 
 ## 8. Troubleshooting
 

@@ -127,6 +127,9 @@ pub fn picker_rule() -> crate::demo::Crowd {
 /// Our call in the app's demo unless the operator sets another (⚙ Demo: My call).
 pub const DEFAULT_MY_CALL: &str = "JL1NIE";
 
+/// Stations calling at once in a demo: the most that can be set.
+pub const MAX_CALLERS: usize = 30;
+
 /// A call the operator typed, as the demo sends it: upper case, letters, digits and "/" only;
 /// the default when nothing is left.
 pub fn my_call(s: &str) -> String {
@@ -153,6 +156,28 @@ impl DemoRun {
         let mut r = Self::new(seed, 0.0, wpm, true, true, my, vec![], "made-up calls".into());
         r.sp = Some(Box::new(Sp::new(seed, &my_call(my), wpm, if peek { When::Peek } else { When::Confirmed })));
         r
+    }
+
+    /// Stations calling at once, least and most, as the operator set them for this demo (S&P: the
+    /// other stations calling the runner; else those calling us: `World::set_callers`).
+    pub fn with_callers(mut self, callers: Option<(usize, usize)>) -> Self {
+        let Some((lo, hi)) = callers else { return self };
+        let hi = hi.max(lo).min(MAX_CALLERS);
+        let lo = lo.min(hi);
+        match self.sp.as_mut() {
+            Some(sp) => sp.callers = Some((lo, hi)),
+            None => self.d.world.set_callers(lo, hi),
+        }
+        self
+    }
+
+    /// S&P: other W/VE runners heard near the one we are on, least and most.
+    pub fn with_nearby(mut self, nearby: Option<(usize, usize)>) -> Self {
+        if let (Some(sp), Some((lo, hi))) = (self.sp.as_mut(), nearby) {
+            let hi = hi.max(lo).min(crate::sp::MAX_NEARBY);
+            sp.nearby = (lo.min(hi), hi);
+        }
+        self
     }
 
     /// `calls`: real callsigns (empty: made-up ones), `calls_from` says where they came from.
@@ -216,12 +241,12 @@ impl DemoRun {
             sending: sp.sends.last().filter(|x| t < x.t1 + 0.3).cloned(),
             sends: sp.sends[tail(40, sp.sends.len())..].to_vec(),
             log: sp.log[tail(200, sp.log.len())..].to_vec(),
-            // the runner and the JA stations calling him ('#R' / '#C'); the other run station
+            // the runner and the JA stations calling him ('#R' / '#C'); the other runners ('#N', '#')
             on_air: sp
                 .world
                 .on_air(t)
                 .into_iter()
-                .map(|x| OnAir { call: x.who.trim_start_matches("#R").trim_start_matches("#C").trim_start_matches('#').into(), f: x.f, snr: x.snr, wpm: x.wpm, text: x.text.clone() })
+                .map(|x| OnAir { call: x.who.trim_start_matches("#R").trim_start_matches("#C").trim_start_matches("#N").trim_start_matches('#').into(), f: x.f, snr: x.snr, wpm: x.wpm, text: x.text.clone() })
                 .collect(),
             waiting: sp.rivals(),
             calls_from: "made-up calls".into(),

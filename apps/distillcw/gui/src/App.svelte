@@ -24,6 +24,24 @@
   // the contest in search and pounce (we call W/VE runners), calling on the decoder's peek or not
   let demoSnp = $state<boolean>(saved.demoSnp ?? false);
   let demoPeek = $state<boolean>(saved.demoPeek ?? true);
+  // stations calling at once in each demo, [least, most] (least 0: as many as are waiting)
+  type Range = [number, number];
+  const CALLERS: { key: 'pileup' | 'single' | 'run' | 'snp' | 'near'; label: string; def: Range; min: number; max: number; title: string }[] = [
+    { key: 'pileup', label: 'Pileup', def: [1, 10], min: 1, max: 30, title: 'Pileup (skimmer): stations calling us at once' },
+    { key: 'single', label: 'Single', def: [1, 3], min: 1, max: 30, title: 'Single: stations calling us at once' },
+    { key: 'run', label: 'Contest Run', def: [2, 5], min: 1, max: 30, title: 'Contest, Run: W/VE stations calling us at once' },
+    { key: 'snp', label: 'Contest S&P', def: [2, 5], min: 0, max: 30, title: 'Contest, S&P: other JA stations calling the runner at once, besides us (0-0: we call alone)' },
+    { key: 'near', label: 'S&P: runners nearby', def: [2, 4], min: 0, max: 8, title: 'Contest, S&P: other W/VE stations running within 250 Hz of the one we call' },
+  ];
+  let callers = $state(Object.fromEntries(CALLERS.map((c) => [c.key, [...(saved.callersAtOnce?.[c.key] ?? c.def)]])) as Record<string, Range>);
+  /** A range as typed, made whole: numbers from the field's least to its most, the other end moved along. */
+  function fixRange(key: string, changed: 0 | 1) {
+    const c = CALLERS.find((x) => x.key === key)!;
+    const n = (v: unknown, d: number, lo: number) => (typeof v === 'number' && isFinite(v) ? Math.min(Math.max(Math.round(v), lo), c.max) : d);
+    let [a, b] = [n(callers[key][0], c.def[0], 0), n(callers[key][1], c.def[1], c.min)];
+    if (a > b) changed === 0 ? (b = a) : (a = b);
+    callers[key] = [a, b];
+  }
   let demoSeed = $state<number>(saved.demoSeed ?? 0);
   // our call in the demo (distillcw_core::ui::DEFAULT_MY_CALL)
   let demoMy = $state<string>(saved.demoMy ?? 'JL1NIE');
@@ -54,7 +72,7 @@
     invoke('set_volume', { v: muted ? 0 : volume });
   });
   $effect(() => {
-    localStorage.setItem('distillcw', JSON.stringify({ source, device, wavPath, speed, bw, thresh, maxCh, reset, lo, hi, rxPitch, rxWidth, wfHeight, volume, muted, output, demoRate, contestRate, ourWpm: demoWpm, demoSeed, demoFew, demoContest, demoSnp, demoPeek, demoMy }));
+    localStorage.setItem('distillcw', JSON.stringify({ source, device, wavPath, speed, bw, thresh, maxCh, reset, lo, hi, rxPitch, rxWidth, wfHeight, volume, muted, output, demoRate, contestRate, ourWpm: demoWpm, demoSeed, demoFew, demoContest, demoSnp, demoPeek, demoMy, callersAtOnce: callers }));
   });
 
   // ---- live state
@@ -114,9 +132,11 @@
     showSettings = false;
     demo = null;
     logged = 0;
+    CALLERS.forEach((c) => fixRange(c.key, 0));
+    const demoKey = demoContest ? (demoSnp ? 'snp' : 'run') : demoFew ? 'single' : 'pileup';
     const src =
       source === 'wav' ? { kind: 'wav', path: wavPath, speed }
-      : source === 'demo' ? { kind: 'demo', seed: demoSeed, rate: demoContest ? contestRate : demoFew ? 2 : demoRate, wpm: demoWpm, speed, few: demoFew && !demoContest, contest: demoContest, my: demoMy, snp: demoContest && demoSnp, peek: demoPeek }
+      : source === 'demo' ? { kind: 'demo', seed: demoSeed, rate: demoContest ? contestRate : demoFew ? 2 : demoRate, wpm: demoWpm, speed, few: demoFew && !demoContest, contest: demoContest, my: demoMy, snp: demoContest && demoSnp, peek: demoPeek, callers: callers[demoKey], nearby: callers.near }
       : { kind: 'device', name: device || null };
     try {
       // the demo has its own receiver and band: the radio filter is for live audio and WAV files
@@ -386,10 +406,15 @@
         {/if}
         <h2>Demo pileup</h2>
         <label title="New callers a minute (60 are waiting at the start)">Arrivals <span><input type="number" bind:value={demoRate} min="1" max="30" disabled={running} /> /min</span></label>
-        <label title="Contest: new W/VE callers a minute (up to 3 call at once; each calls for 20-180 s)">Contest arrivals <span><input type="number" bind:value={contestRate} min="1" max="12" disabled={running} /> /min</span></label>
+        <label title="Contest: new W/VE callers a minute (each calls for 20-180 s)">Contest arrivals <span><input type="number" bind:value={contestRate} min="1" max="12" disabled={running} /> /min</span></label>
         <label title="The call we send in CQ and TU">My call <input type="text" class="call" bind:value={demoMy} maxlength="12" spellcheck="false" autocapitalize="characters" disabled={running} oninput={() => (demoMy = demoMy.toUpperCase())} /></label>
         <label title="Our sending speed">Our speed <span><input type="number" bind:value={demoWpm} min="12" max="45" disabled={running} /> wpm</span></label>
         <label title="Same seed, same pileup">Seed <input type="number" bind:value={demoSeed} min="0" disabled={running} /></label>
+        <h2>Stations at once</h2>
+        {#each CALLERS as c (c.key)}
+          <label title="{c.title}, at least and at most.{c.key === 'snp' || c.key === 'near' ? '' : ' At least 0: as many as are waiting, up to the most. 1 or more: each round a number between the two, new stations coming when too few wait.'}">{c.label}
+            <span><input type="number" bind:value={callers[c.key][0]} onchange={() => fixRange(c.key, 0)} min="0" max={c.max} aria-label="{c.label}: at least" disabled={running} />–<input type="number" bind:value={callers[c.key][1]} onchange={() => fixRange(c.key, 1)} min={c.min} max={c.max} aria-label="{c.label}: at most" disabled={running} /></span></label>
+        {/each}
         <p class="muted small">Changes apply at the next Start.</p>
       </div>
     {/if}

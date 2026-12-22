@@ -533,6 +533,10 @@ pub struct World {
     pub my: String,
     rate: f64,
     max_callers: usize,
+    /// see `set_callers`; 0: as many as are waiting
+    min_callers: usize,
+    /// how many call in a round, when `min_callers` is set: its own draws
+    count_r: Rng,
     pub pool: Vec<Caller>,
     pub txs: VecDeque<Tx>,
     seen: HashSet<String>,
@@ -701,6 +705,8 @@ impl World {
             my: my.into(),
             rate,
             max_callers,
+            min_callers: 0,
+            count_r: Rng::new(seed ^ 0xca11_e125),
             pool: vec![],
             txs: Default::default(),
             seen: Default::default(),
@@ -933,6 +939,14 @@ impl World {
         }
     }
 
+    /// Stations calling at once after our CQ, TU or AGN?: with `min` 0 as many as are waiting
+    /// and care to call, `max` at most; else a number drawn from `min` to `max` each round, new
+    /// ones coming when fewer are waiting.
+    pub fn set_callers(&mut self, min: usize, max: usize) {
+        self.max_callers = max.max(1);
+        self.min_callers = min.min(self.max_callers);
+    }
+
     /// Callers answer our TU / AGN? / partial: staggered starts, at most `max_callers`.
     fn call_round(&mut self, t_end: f64, frag: Option<&str>) {
         self.update_pool(t_end);
@@ -955,8 +969,23 @@ impl World {
             let j = self.r.below(i + 1);
             cand.swap(i, j);
         }
+        // a partial is for one station: no least number then
+        let mut most = self.max_callers;
+        if self.min_callers > 0 && frag.is_none() {
+            most = self.min_callers + self.count_r.below(self.max_callers - self.min_callers + 1);
+            for i in 0..self.pool.len() {
+                if cand.len() < most && !cand.contains(&i) {
+                    cand.push(i);
+                }
+            }
+            while cand.len() < most {
+                let c = self.new_caller(t_end);
+                cand.push(self.pool.len());
+                self.pool.push(c);
+            }
+        }
         self.last_cycle.clear();
-        for &ci in cand.iter().take(self.max_callers) {
+        for &ci in cand.iter().take(most) {
             // from 0.4 s: on the IC-705 recordings of 2026-12-19 (a POTA pileup and a QSO, 42
             // overs) no one started sooner (0.2 s before; user, 2026-12-19)
             let delay = if self.r.random() < 0.03 { self.r.uniform(2.0, 3.5) } else { self.r.uniform(CALL_MIN_S, 1.5) };
@@ -1057,7 +1086,7 @@ impl World {
             }
         }
         // nobody: a few callers go again
-        for _ in 0..1 + self.r.below(3) {
+        for _ in 0..(1 + self.r.below(3)).min(self.max_callers) {
             if self.pool.is_empty() {
                 break;
             }
@@ -2921,6 +2950,21 @@ mod tests {
         assert_eq!(strip_de("DEJA1HQR", ""), "JA1HQR");
         assert!(is_fragment("JA1", "XX9DX"));
         assert_eq!(edit_distance("JA1ABC", "JA1ABD"), 1);
+    }
+
+    #[test]
+    fn callers_at_once_stay_in_range() {
+        for contest in [None, Some(Contest::default())] {
+            // one waiting, no arrivals: new ones come as needed
+            let mut w = World::with_contest(3, "JL1NIE", 0.0, 1, 3, vec![], Pitch::single(), contest);
+            w.set_callers(2, 5);
+            let mut seen = HashSet::new();
+            for k in 0..100 {
+                w.call_round(10.0 * k as f64, None);
+                seen.insert(w.last_cycle.len());
+            }
+            assert!(seen.iter().all(|n| (2..=5).contains(n)) && seen.contains(&2) && seen.contains(&5), "{seen:?}");
+        }
     }
 
     #[test]
