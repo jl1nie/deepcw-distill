@@ -255,9 +255,10 @@ model that sends 0.1-0.3 s after the word it expected; without it 0.94 s.
 
 Measured in DistillCW's S&P demo (ARRL DX from Japan, a W/VE runner at a time, 0-5 other JA
 callers spread ±150 Hz) against a human model and an oracle under the same conditions
-[Search and pounce]. The decoder with the peek reaches 52 QSO/h against the human model's
-61; without the peek 42. We arrive from a spot anywhere in the runner's CQ-QSO cycle and
-zero-beat him; a machine working alone must first find him by his call (48 QSO/h). Not simulated: the spot's delay, runners that have moved, which spot to go
+[Search and pounce]. The decoder with the peek reaches 51 QSO/h against the human model's
+61; without the peek 44. We arrive from a spot anywhere in the runner's CQ-QSO cycle and
+zero-beat him; a machine working alone finds him by his call and zero-beats him itself, and
+does as well (55). Not simulated: the spot's delay, runners that have moved, which spot to go
 to. What made the difference, largest first:
 
 1. **The peek** (section 6): 1.9 times the QSOs.
@@ -289,10 +290,12 @@ to. What made the difference, largest first:
 8. **Finding him.** Zero-beat the runner (by ear, or the rig's CW auto-tune) and put the
    channel on your pitch. Without an operator, a spot's frequency is rounded to 0.1 kHz, so
    he is up to 50 Hz off, among his callers: find him by his call, as an ear does. Decode every
-   station within 70 Hz and keep the one whose copy holds the spotted call (or a W's
-   exchange). DistillCW found 97% of runners this way, 8 s after arriving (median): 48 QSO/h
-   against 52 zero-beaten. Picking the carrier keyed most (he sends more than any caller) gave
-   39: callers were taken for him and weak runners missed.
+   station within 70 Hz, keep the one whose copy holds the spotted call (or a W's exchange),
+   then retune the rig to zero-beat him. DistillCW found 98% of runners this way, 8 s after
+   arriving (median), and made 55 QSO/h against 51 zero-beaten by ear. Without the retune it
+   made 48: the callers on his far side sat on the IF filter's skirt, missing from the pile
+   map. Picking the carrier keyed most (he sends more than any caller) did worse still: callers
+   were taken for him and weak runners missed.
 
 The human model hears only what the receiver heard, as the machine does; but it never tires,
 and its copy is that of a skilled operator (to −15 dB in 2500 Hz at 20 wpm). The remaining

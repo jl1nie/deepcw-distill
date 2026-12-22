@@ -537,11 +537,16 @@ pub struct World {
     pub txs: VecDeque<Tx>,
     seen: HashSet<String>,
     pub pitch: Pitch,
+    /// where the strong QRM is placed around (120-230 Hz off): our pitch if None; S&P sets the
+    /// runner's, so it is the same distance from him however we tuned
+    pub qrm_around: Option<f64>,
     next_arrival: f64,
     last_cycle: Vec<(f64, String)>,
     pos: usize,
     /// the receiver's IF filter (band noise and stations; not our sidetone)
     iff: Option<Fir>,
+    /// where the IF filter is centred: our pitch if None (`retune`)
+    if_center: Option<f64>,
     hiss_r: Rng,
     /// a contest run (None: the DXpedition pileup / single demo)
     pub contest: Option<Contest>,
@@ -696,6 +701,7 @@ impl World {
                 hist: VecDeque::new(),
             },
             pitch,
+            qrm_around: None,
             r: Rng::new(seed),
             calls,
             my: my.into(),
@@ -708,6 +714,7 @@ impl World {
             last_cycle: vec![],
             pos: 0,
             iff: None,
+            if_center: None,
             hiss_r: Rng::new(seed ^ 0x5eed_0f41),
         };
         {
@@ -873,6 +880,16 @@ impl World {
             fade,
         });
         t1
+    }
+
+    /// The rig retuned so that a station heard at audio pitch `f` is centred in the IF filter
+    /// (S&P: zero-beating the runner once found); None: back to our pitch. The station's audio
+    /// pitch is kept (the channel stays on it); only the filter moves, which is what matters.
+    pub(crate) fn retune(&mut self, f: Option<f64>) {
+        if self.if_center != f {
+            self.if_center = f;
+            self.iff = None;
+        }
     }
 
     /// Our own transmission in S&P: the stations we call do not stop for it (`put`'s).
@@ -1154,7 +1171,7 @@ impl World {
         }
         // the receiver's IF filter: as wide as the callers are spread (single: the 500 Hz
         // crystal filter, pileup: ±650 Hz); DISTILLCW_IF=HZ another width, "off": none
-        let (fc, span) = (self.pitch.center, self.pitch.span);
+        let (fc, span) = (self.if_center.unwrap_or(self.pitch.center), self.pitch.span);
         if self.iff.is_none() {
             self.iff = match std::env::var("DISTILLCW_IF").ok().as_deref() {
                 Some("off") => Some(Fir { h: vec![1.0], hist: [0.0].into() }),
@@ -1245,12 +1262,13 @@ impl World {
             nz.next_qrn += nz.r.exponential(1.0 / b.qrn);
         }
         let Some(c) = self.contest.clone() else { return };
-        // another JA station running 120-230 Hz off our frequency, strong, now and then
+        // another JA station running 120-230 Hz off our frequency (`qrm_around`), strong, now and
+        // then
         if t >= nz.qrm_next_on && t > nz.qrm_until {
             nz.qrm_until = t + nz.r.uniform(0.5, 1.5) * QRM_ON_S;
             nz.qrm_next_on = nz.qrm_until + nz.r.exponential(QRM_ON_S * (1.0 - c.qrm) / c.qrm.max(1e-6));
             let side = if nz.r.random() < 0.5 { -1.0 } else { 1.0 };
-            nz.qrm_f = self.pitch.center + side * nz.r.uniform(120.0, 230.0);
+            nz.qrm_f = self.qrm_around.unwrap_or(self.pitch.center) + side * nz.r.uniform(120.0, 230.0);
             nz.qrm_snr = nz.r.uniform(8.0, 25.0);
             let pre = ["JA", "JH", "JR", "JE", "JF", "JG", "JI", "JJ", "JK", "JL", "JM", "JN", "JO", "JP", "JQ", "JS", "7K", "7L"];
             let sfx: String = (0..2 + nz.r.below(2)).map(|_| (b'A' + nz.r.below(26) as u8) as char).collect();

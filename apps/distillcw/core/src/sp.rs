@@ -39,7 +39,9 @@
 //! gives his frequency to 0.1 kHz (up to 50 Hz off) and the decoder modes find him as an ear
 //! does (`Ours::Find`): every station within 70 Hz of our pitch decoded at once (the skimmer),
 //! he is the one whose copy holds the spotted call or a W's exchange (`is_him`); that channel
-//! is kept, copy and all. The human and the oracle hear him anywhere in the passband. His call
+//! is kept, copy and all, and the rig is retuned to zero-beat him (the IF filter centred on him:
+//! else the callers on his far side sit on its skirt). The strong QRM is placed around the
+//! runner, not our pitch. The human and the oracle hear him anywhere in the passband. His call
 //! is known (the spot). Not simulated:
 //! the spot's delay, runners that have moved, choosing which spot to go to.
 
@@ -510,7 +512,8 @@ pub struct Sp {
     pub world: World,
     pub when: When,
     /// the machine works alone: no operator zero-beats the runner, it finds him by his call
-    /// (`Ours::Find`); else he is zero-beaten, within `ZERO_BEAT_HZ` of our pitch
+    /// (`Ours::Find`) and zero-beats him (`World::retune`); else he is zero-beaten, within
+    /// `ZERO_BEAT_HZ` of our pitch
     pub alone: bool,
     pub my: String,
     pub runner: Option<Runner>,
@@ -958,6 +961,10 @@ impl Sp {
                         tt = ((tt + 0.1) * 10.0).round() / 10.0;
                         run.step(&mut self.world, &mut self.r, tt, &self.my);
                     }
+                    // the band's QRM is where it is, not where our tuning puts it
+                    self.world.qrm_around = Some(run.f);
+                    // tuned to the spot (or zero-beaten): the IF filter on our pitch
+                    self.world.retune(None);
                     self.runner = Some(run);
                     // the oracle too calls only on overs ending after we came
                     self.human.0 = t;
@@ -970,7 +977,8 @@ impl Sp {
                     self.losses = 0;
                     if self.alone && matches!(self.when, When::Peek | When::Confirmed) {
                         // no one to zero-beat him: the machine knows his call and the spot, not
-                        // his pitch; it decodes every station near our pitch until one is he
+                        // his pitch; it decodes every station near our pitch until one is he,
+                        // then zero-beats him
                         e.set_skimmer();
                         let ids: Vec<u64> = e.channels.iter().map(|c| c.id).collect();
                         for id in ids {
@@ -1027,6 +1035,9 @@ impl Sp {
                     self.copied = self.heard.remove(&id).unwrap_or_default();
                     self.heard.clear();
                     e.single_on(id);
+                    // and zero-beat him (the rig retuned by CAT): the IF filter centred on him,
+                    // else the callers on his far side sit on its skirt, missing from our map
+                    self.world.retune(Some(f));
                     self.ours = Ours::Hunt;
                 }
                 return Ok(());

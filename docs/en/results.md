@@ -927,7 +927,10 @@ Conditions (each a choice of the user's or set on his correction):
   up to 50 Hz off our pitch, and the machine finds him as an ear does: every station within 70
   Hz is decoded at once (the skimmer), and he is the one whose copy holds the spotted call (one
   letter off allowed) or a W's exchange (`5NN MA`; the JA callers send their power); that
-  channel is kept with its copy, and our calls go relative to it.
+  channel is kept with its copy, and the rig is retuned to zero-beat him (by CAT), so the IF
+  filter is centred on him.
+- The strong QRM (another JA station 120-230 Hz away, now and then) is placed around the
+  runner, as on the band, not around our pitch.
 - The human and the oracle hear him anywhere in the passband (the human model knows which
   transmission is his, but calls only once his call is heard). Not simulated: the spot's delay,
   runners that have moved, which spot to go to. (Until 2026-12-22 the runner was put on our
@@ -968,23 +971,28 @@ the same machine):
 | | QSO/h (CQ on arrival) | QSO/h | chances | calls | won | delay (median) | answers not read | QSO/h alone |
 |---|---|---|---|---|---|---|---|---|
 | human (ear) | 60.0 | 61.0 | 436 | 374 | 51% | 0.61 s | 11 | |
-| peek | 49.7 | **52.0** | 427 | 359 | 48% | 0.27 s | 24 | 48.3 |
-| confirmed | 27.3 | 42.3 | 455 | 260 | 51% | 0.91 s | 14 | 37.7 |
+| peek | 49.7 | **51.3** | 440 | 353 | 48% | 0.28 s | 18 | 55.3 |
+| confirmed | 27.3 | 44.0 | 449 | 275 | 51% | 0.93 s | 16 | 40.3 |
 
-Arriving mid-cycle, the peek stays 9 QSO/h behind the human, as when the CQ began on our
-arrival (10); without the peek QSOs rise (42.3 against 27.3) as the decoder has heard him
-before his first chance. The human's median delay grows to 0.61 s as more of its calls follow
-overs it judged by a word gap.
+Arriving mid-cycle, the peek stays 10 QSO/h behind the human, as when the CQ began on our
+arrival; without the peek QSOs rise (44.0 against 27.3) as the decoder has heard him before his
+first chance. The human's median delay grows to 0.61 s as more of its calls follow overs it
+judged by a word gap.
 
-Alone, the peek's machine found 231 of 238 runners, 7.7 s after arriving (median), 7 of them on
-another's channel (15 Hz or more from his: a caller's copy that looked like his call), and
-missed 7: 48.3 QSO/h. Two finders on the carrier alone did worse: the carrier keyed most within
-70 Hz over 16 s (39.3 QSO/h: 15 runners on a caller's carrier, 14 missed), and that carrier
-tried and left when his call or exchange was not read there in 20 s (44.0 on 30 minutes x 3).
-(Chances count the overs ending while we wait in the hunt; alone, the machine also calls on the
-over in which it found him, so its calls, 328, outnumber its chances, 317.) Between runs of
-different code the figures move by about ±4 QSO/h (the random paths change); the same code
-gives the same figures.
+Alone, the machine does as well as zero-beaten (55.3 and 40.3 against 51.3 and 44.0: within
+the ±4 the paths move): the peek's found 245 of 250 runners, 7.6 s after arriving (median), 4
+of them on another's channel (15 Hz or more from his: a caller's copy that looked like his
+call). It had made 48.3 before two corrections: the strong QRM was placed around our pitch,
+so a runner tuned 50 Hz off could have it 70 Hz away (zero-beaten never under 110 Hz); and
+without retuning to zero-beat him, the callers 150 Hz on his far side sat on the IF filter's
+skirt, missing from the pile map, so the machine called on top of them (its win rate fell
+from 56% to 47% as he lay 0 to 50 Hz off; with the filter off it did not). Two finders on the
+carrier alone did worse: the carrier keyed most within 70 Hz over 16 s (39.3 QSO/h before the
+corrections: callers taken for him, weak runners missed), and that carrier tried and left when
+his call or exchange was not read there in 20 s (44.0 on 30 minutes x 3). (Chances count the
+overs ending while we wait in the hunt; alone, the machine also calls on the over in which it
+found him, so its calls can outnumber them.) Between runs of different code the figures move by
+about ±4 QSO/h (the random paths change); the same code gives the same figures.
 
 What the trace showed on the way, each a rule the operator follows and the code had not:
 the answer to our call taken as over at the word gap after our call (AGN? sent before his
