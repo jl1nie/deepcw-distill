@@ -202,7 +202,7 @@ same stations call again at about the same moment, so a pileup does not spread o
   QSOs with the others too, so an answer whose state was lost is still logged. With **Peek**
   ticked the app calls as soon as the decoder's peek completes his CQ (about 0.2 s after he
   stops), otherwise once the final copy is out (0.5-1 s later): compare the two. The Operator
-  panel shows the frequency you are on (`spot → 7.023.40`), the runner, the state (tuning,
+  panel shows the frequency you are on (`7.023.40`; it blinks as you move), the runner, the state (tuning,
   waiting for his CQ to end, called) and the QSOs an hour; [results.md](results.md) has the
   race measured against a modelled human.
 

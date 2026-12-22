@@ -41,7 +41,7 @@
     <span class="me mono">{d.my}</span>
     <span class="muted small">{d.wpm.toFixed(0)} wpm</span>
     <span class="muted small">{sp ? `S&P, ${sp.peek ? 'peek on' : 'peek off'}` : d.contest ? 'contest, single decoder' : d.kind === 'single' ? 'single decoder' : 'skimmer'}</span>
-    {#if sp}<span class="mono freq" title="The frequency we are on{sp.by_spot ? ', come to from a spot' : ''}">{sp.by_spot ? 'spot → ' : ''}{fmtKhz(sp.freq_khz)}</span><span class="mono" title="The W/VE runner we are on">{sp.runner ?? '—'}</span>{/if}
+    {#if sp}{#key fmtKhz(sp.freq_khz)}<span class="mono freq" title="The frequency we are on{sp.by_spot ? ', come to from a spot' : ''} (blinks as we move)">{fmtKhz(sp.freq_khz)}</span>{/key}<span class="mono" title="The W/VE runner we are on">{sp.runner ?? '—'}</span>{/if}
     <span class="state {d.state}">{STATE[d.state]}</span>
     <span class="spacer"></span>
     <span class="big mono" title="QSOs an hour so far">{rate.toFixed(0)}<small> QSO/h</small></span>
@@ -148,5 +148,8 @@
     .list { max-height: 6.5em; }
   }
   .df { margin-left: 8px; padding: 0 4px; border-radius: 3px; background: #fb923c; color: #0f172a; font-size: 11px; }
-  .freq { color: #fbbf24; }
+  /* made anew at each move ({#key}), so it blinks then */
+  .freq { color: #fbbf24; animation: moved 0.3s step-end 3; }
+  @keyframes moved { 0% { opacity: 0.15; } 50% { opacity: 1; } }
+  @media (prefers-reduced-motion: reduce) { .freq { animation: none; } }
 </style>
