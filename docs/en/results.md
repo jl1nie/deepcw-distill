@@ -1291,7 +1291,7 @@ QSO/h, +4.5 ± 1.2; on the 30 seeds not looked at while making it, +4.8 ± 1.5; 
 | Pileup (30 seeds) | 133.6 | 133.4 (1 bust) | 251.0 | 100% |
 | Single (60) | 114.9 | 109.5 (4) | 140.9 | 105% |
 | Contest run (60; valid QSOs: call and state right, no dupes) | 121.4 (6 busts) | 123.0 (12) | 179.3 (9) | 99% |
-| S&P on the band, the app with the peek, 1-2 runners nearby (30) | 56.6 | 59.8 | 90.8 | 95% |
+| S&P on the band, the app with the peek, 1-2 runners nearby (120; perfect 30) | 55.0 | 64.8 (2) | 89.4 (2) | 85% |
 
 **The contest run answers whom its skimmer copied** (2026-12-23; 60 seeds: 99.5 → 108.1, about
 +8.6 ± 3.7; +7.2 ± 5.3 on the 30 seeds not looked at before). The passband's skimmer ran beside
@@ -1349,6 +1349,54 @@ The first three rows moved with the callsigns first (before them the app made 13
 perfect decoder's busts in the run come from them). The figures before this section were
 measured on the earlier conditions, and with the human's ear at -15 dB and no static: so he made
 160.0, 125.7 and 137.8 in the first three rows (133.4 when the contest was first measured).
+
+**S&P: called whatever the others do** (2026-12-23; the rule is the user's: in a real pileup one
+calls regardless of the others). 120 seeds, both rules in the same new conditions: 43.1 → 55.0
+QSO/h (+11.9 ± 1.4; +11.7 and +12.1 on the two halves); app − human -9.8 ± 1.5.
+
+| | Old rule | New rule | Human |
+|---|---|---|---|
+| Called, of the chances | 57% | 88% | 95% |
+| Answered and read, of the calls | 44% | 42% | 45% |
+| Calls he could not hear | 70 | 132 | 117 |
+| His answer to us not read | 67 | 102 | 52 |
+
+- **What was wrong.** After any word not known to end his overs we waited for 10 units of silence.
+  The others calling near his pitch passed for his going on, and the count began again.
+- **The rule now** (`Sp::invites`): his words decide, not silence. With his call out we call, a TEST
+  that may follow or not; where his overs are known to end in TEST it is waited for. After `TU`
+  alone, whose sender may go on with his call, a word gap; with a carrier on near his pitch 24
+  units, by when a letter would have been read: the start of his call, or of a caller's exchange, is
+  waited for, anything else is not (`Sp::goes_on`).
+- **The human and the rivals use the same rule.** A rival who has heard an over of the runner knows
+  how they end; a new one does not.
+- **The runner hears what is left of a call begun over his own over**, and takes it with half of it
+  or more heard (an assumption; before, a call begun over 0.3 s early was lost whole).
+- On the way: the human's ear gave a word only once it was whole, so he called over a runner in the
+  middle of his call; letters come one by one now.
+- Also: a TU run into the caller's exchange (`1KTU`) is the runner's; a caller's TU is known by the
+  call and 5NN before it when the state was misread; a whole call three letters or more from ours is
+  another's (JL1MEN).
+- Tried and not taken: keeping the peek's words and the silence measured after them while others
+  call (+0.2 ± 1.1 under the old rule).
+
+The earlier S&P figures (56.6 for the app, 59.8 human) are of the old conditions and do not compare:
+the rivals call sooner now.
+
+**What is left to the human** (about 10 QSO/h, the same 120 runs), in two halves:
+- **Fewer calls** (about 5). Of the 415 more chances missed within 1 s, 353 were overs of `TU` alone,
+  most often not read at all, or read and then the wait to tell his call from the others'.
+- **Answers not turned into a QSO** (about 5). He answers the app and the human alike, 45% of the
+  calls. After 273 of 1499 answers the app never sent its number (the human 207 of 1630): in 182 hardly
+  anything of our call was copied.
+
+Tried on these and not taken (+0.4 ± 0.8 over the 120 runs): the peek at all times while his answer
+is awaited, `AGN?` by his words and the time passed instead of silence, and our call split from a
+report run into it (`JL1NIE5NN`). `AGN?` was no longer held back (45 → 17), but as many more failed
+after it (31 → 57). The peek at all times while waiting for his over to end reads his TU no sooner
+(0.18 s after it either way) and sent more calls over his call (-1.5 ± 1.8, 60 runs). While a
+station sends, only the peek's last letter is unsure: 14 of 59817 were wrong before it
+(`PEEK_GATE=0 peek_latency`).
 
 Not simulated: a caller who sends a wrong call, callers zero-beaten on top of each other more
 often than our spread gives, conditions that change over the hours, how often stations really

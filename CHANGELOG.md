@@ -6,19 +6,6 @@ Releases of DistillCW (the app, the contest skimmer, the C API and the model fil
 CoreS3 firmware. Measurements and their history are in [results.md](docs/en/results.md); how
 the models were made is in [training.md](docs/en/training.md), section 4.
 
-## Unreleased
-
-- **Contest Run answers more callers**: a caller copied by the skimmer that runs beside the single
-  decoder is answered too, not only the one the single decoder is on. It also misreads
-  fewer calls: one whose last letters are still to come is waited for, and what cannot be a W/VE
-  call is not answered. The decoder stays with
-  the station we answer while we send. 121 QSOs an hour, was 100 (the modelled human 123).
-- **S&P logs far fewer wrong states**: a state that does not fit the call's area waits for the
-  decoder's final copy (11 → 1 in 10 hours). 57 QSOs an hour, against 60 for the modelled human.
-- A caller in the demo no longer sends over himself now and then, which also stopped parts of the
-  window from updating.
-- The demo's results are the same every time for the same seed.
-
 ## DistillCW 0.4.3 (2026-12-23)
 
 Same model (H0b). The demo is closer to a real contest, after a user's report from the band.
@@ -30,6 +17,11 @@ rules are written by hand, and these are what changed.
   The operator leaves a station that sends CQ/TEST or a call that is no contact for us (a JA),
   and a background skimmer over the passband remembers where those stations run, as a runner
   hears the band around him: a W/VE call heard on such a frequency is calling that station.
+- **Contest Run answers more callers**: a caller copied by the skimmer that runs beside the single
+  decoder is answered too, not only the one the single decoder is on, and the decoder stays with the
+  station we answer while we send. Fewer calls are misread: one whose last letters are still to come
+  is waited for, and what cannot be a W/VE call is not answered. 121 QSOs an hour (the modelled
+  human 123).
 - **Callers that do not spread out on AGN?**: each caller has habits of its own (how fast it
   calls, how keen it is) and calls again round after round, so a pileup stays a pileup.
 - **Dupes**: 1% of the stations worked call again 1-10 minutes later; they are worked as any QSO
@@ -58,14 +50,19 @@ rules are written by hand, and these are what changed.
   answer that comes late is waited for while it is being sent.
 - **S&P corrected**: the other callers are heard (most were cut off before they began), we no longer
   call while the runner is still sending, and a runner left without a QSO is not gone back to for 3
-  minutes. The runner's call, known from the spot, is confirmed by the letters heard of it. 54 QSOs
-  an hour, against 60 for the modelled human, who now hears the same noise, is told no more than
+  minutes. The runner's call, known from the spot, is confirmed by the letters heard of it. A
+  state that does not fit the call's area waits for the decoder's final copy. The modelled human now hears the same noise, is told no more than
   the app and has an ear set from published measurements ([results.md](docs/en/results.md)).
+- **S&P calls whatever the others do**, as one does in a pileup: it calls once the runner's call is
+  copied, and does not wait for the other callers to fall silent. They do the same, and the runner
+  hears the rest of a call begun over the end of his own. 55 QSOs an hour (the modelled human 65).
 - **The S&P band is more real**: 15 JA stations run too (no contacts), the runners nearby have
   callers of their own and may answer you, the strongest of those heard together is called, a
   station that cannot be copied is left after 15 s, and nobody stays silent for the first half
   minute.
 - **JA callsigns as issued**: two-letter suffixes only with JA, 7K-7N only with 1-4, in every demo.
+- A caller in the demo no longer sends over himself now and then, which also stopped parts of the
+  window from updating. The demo's results are the same every time for the same seed.
 - **`distillcw-fake-spyserver` is as busy as the peak hour**: 120 runners, 6 CQs in 10 answered by
   1-4 callers (`--runners`, `--answer`).
 

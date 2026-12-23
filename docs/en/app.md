@@ -194,8 +194,8 @@ same stations call again at about the same moment, so a pileup does not spread o
   nearby), closer than on the band itself. You go from a spot to the nearest runner not yet worked (the call
   comes with the spot) and zero-beat him; the band moves with you, so his neighbours and their
   callers are other stations every time, and you land anywhere in his cycle of CQs and QSOs.
-  After a QSO he always sends TU (`TU W1XX TEST`, `TU W1XX` or `TU`). You call him as his CQ
-  or TU ends; he answers the call he copies clear first, and you call on his pitch unless a
+  After a QSO he always sends TU (`TU W1XX TEST`, `TU W1XX` or `TU`). You call him once his
+  call is out or his TU has ended, whoever else is calling; he answers the call he copies clear first, and you call on his pitch unless a
   caller was heard there while he listened, then 40 Hz or more from the callers heard, within
   60 Hz of him (he listens through a 250-500 Hz filter; the waterfall and the TX line show how
   far from him, e.g. `◆ -40`). When fading

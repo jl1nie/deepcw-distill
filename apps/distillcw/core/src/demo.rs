@@ -454,18 +454,21 @@ impl World {
         let mut words: Vec<(f64, Vec<(f64, char)>)> = vec![];
         for tx in self.txs.iter().filter(|x| !x.who.is_empty() && (x.f - f).abs() <= df && x.t0 <= t && x.t1 > after) {
             for (w, &e) in tx.text.split_whitespace().zip(&tx.word_ends) {
-                if e > t || e < after {
+                if e < after {
                     continue;
                 }
                 let k = Token { text: w.into(), t_first: tx.t0, t_end: e, conf: 1.0, f: tx.f, level: tx.snr, ch: None, open: false };
                 let Some(heard) = self.hear_chars(h, &k) else { continue };
                 let mut v: Vec<(f64, char)> = heard
                     .into_iter()
-                    .filter(|&(_, a, b)| a >= after && !deaf.iter().any(|d| d.0 < b && d.1 > a))
+                    .filter(|&(_, a, b)| a >= after && b.min(e) <= t && !deaf.iter().any(|d| d.0 < b && d.1 > a))
                     .filter_map(|(c, _, b)| c.map(|c| (b.min(e), c)))
                     .collect();
                 let Some(&(end, _)) = v.last() else { continue };
-                v.push((end, ' '));
+                // (letter by letter: a word still coming has no end yet)
+                if e <= t {
+                    v.push((end, ' '));
+                }
                 words.push((e, v));
             }
         }

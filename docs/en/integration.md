@@ -265,8 +265,9 @@ to. What made the difference, largest first:
    runner began his CQ as we arrived, so that the final copy also came late for his first CQ.
 2. **Read your own call loosely, and keep waiting while there is signal** (section 7):
    answers given up on fell from 50 to 17.
-3. **Call 1.5 units after a word that ends his over**, not after a fixed wait: the others
-   are 0.1-0.3 s behind him.
+3. **Let his words decide, not silence**: call once his call is out, whoever else is calling. Waiting
+   for silence gave 43 QSO/h where this gave 55 (2026-12-23, a later demo than the figures above).
+   After `TU` alone wait a word gap, longer only while the start of his call is being read.
 4. **Call only once his call has been heard.** TEST alone may be the start of `TEST W1XX` in
    a new runner's first CQ; a fifth of the calls went out while he was not listening. `TU`
    alone after a QSO does invite.

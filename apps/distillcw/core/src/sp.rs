@@ -9,7 +9,8 @@
 //! him (each where he habitually calls, ±20 Hz; he hears through a filter 250-500 Hz wide,
 //! `filter_loss`, and is no louder than +15 dB here), as our human
 //! does: ready as the word that ends his over comes (`Sp::invites`), 0.1-0.3 s after its last
-//! element (`REACT`); past a word gap (10 of his units) when nothing he sent says it ends. He answers once every call heard has ended, 0.2-0.4
+//! element (`REACT`), and one new to him once his call is out, or past a word gap after TU alone. He
+//! hears the rest of a call begun over his own over (`HEARD_PART`). He answers once every call heard has ended, 0.2-0.4
 //! s later, picking among the calls by when they began and how strong they are at his end:
 //! weight exp(-(start - first)/0.25 s + SNR/6 dB) (`pick`): starting 0.25 s sooner is worth 6
 //! dB. Our signal at his end and each rival's are drawn alike (8 ± 6 dB).
@@ -33,9 +34,7 @@
 //!   ends it (ready as it comes), else once past a word gap, and takes `HUMAN_THINK_S` over an
 //!   answer;
 //! - `Confirmed`: the decoder's copy says so: the over (characters with no gap of 1.2 s) holds
-//!   his call or CQ/TEST/TU and no exchange (5NN), and his carrier has been off 2 of his units
-//!   (`StreamingDecoder::keying`) when it ends in TEST after his call, else 8 (past a word gap:
-//!   more may follow);
+//!   his call, or TU alone and a word gap, and no exchange (5NN) (`Sp::invites`);
 //! - `Peek`: the same, the copy completed by `StreamingDecoder::peek` while the carrier is off.
 //!   Answers are read from the decoder's copy (with the peek, but `Confirmed`) except by `Oracle`.
 //!
@@ -99,11 +98,17 @@ const GAP_OVER_S: f64 = 1.2;
 const FAST_UNITS: f64 = 1.5;
 /// A human's reaction to the end he expects (he is ready as the last word comes), s.
 const REACT: (f64, f64) = (0.1, 0.3);
-/// ... and with no word known to end it: past a word's gap (7) with a margin for the gap
-/// measured at 5 ms
+/// A TU alone, and his way of ending not known: he may go on with his call after a word's gap (7).
+/// Off this many of his units, he has not.
 const SLOW_UNITS: f64 = 10.0;
-/// ... and where his overs are known to end in a TEST not heard yet: twice a word's gap
-const LONG_UNITS: f64 = 14.0;
+/// ... and with a carrier on near his pitch, his or a caller's: had it been his, the first letter
+/// of his call would have been read by now (the gap, 13 units at most, the peek after it)
+const LETTER_UNITS: f64 = 24.0;
+/// Where his overs are known to end in a TEST and none was read: it has ended by now all the same
+/// (a word's gap and TEST's 21 units)
+const TEST_UNITS: f64 = 30.0;
+/// The runner takes a call begun over the end of his own over if he hears this much of it.
+const HEARD_PART: f64 = 0.5;
 /// his answer is waited for this long after our call while he sends (else 12 s)
 const ANSWER_MAX_S: f64 = 20.0;
 /// a word is final once the decoder's final copy has gone this far past its last letter, s
@@ -115,6 +120,11 @@ const UNLEARNT_UNIT_S: f64 = 1.2 / 22.0;
 /// a caller's TU ends within this of the runner's exchange to him (he starts it 0.3-0.6 s
 /// after); the runner's own comes after the caller's exchange, 2.5 s or more
 const CALLERS_TU_S: f64 = 1.8;
+/// ... and within this of the 5NN to him, when the state after it was misread
+const CALLERS_TU_RST_S: f64 = 2.8;
+/// With the runner's exchange to another heard, a TU this long after it is the runner's own,
+/// though the caller's exchange was not copied.
+const AWAIT_TU_S: f64 = 2.5;
 const OUR_REACT_S: f64 = 0.05;
 /// The human's ear copies half the characters of a 20 wpm signal this strong (key-down, dB in
 /// 2500 Hz): the median of 391 operators in AMSAT's ZRO tests (W2RS, "The Weak-Signal Capability
@@ -197,6 +207,8 @@ fn has_rst(w: &str) -> bool {
 
 /// Another JA station calling the runner.
 struct Rival {
+    /// he has heard an over of this runner: he knows how they end
+    knows: bool,
     call: String,
     f: f64,
     snr_us: f64,
@@ -299,7 +311,7 @@ impl Runner {
         let f = pitch.center + r.uniform(-off, off);
         let (lo, hi) = callers.unwrap_or(RIVALS);
         let n = lo + r.below(hi - lo + 1);
-        let rivals = (0..n).map(|_| Rival::new(r, f)).collect();
+        let rivals = (0..n).map(|_| Rival { knows: true, ..Rival::new(r, f) }).collect();
         let cq = CQ[r.below(CQ.len())];
         let tu = TU[r.below(TU.len())];
         let our_snr = 8.0 + 6.0 * r.normal();
@@ -345,7 +357,7 @@ impl Runner {
             Fading::new(r, fd)
         });
         for i in 0..run.rivals.len() {
-            run.rivals[i] = Rival::wve(r, run.f);
+            run.rivals[i] = Rival { knows: true, ..Rival::wve(r, run.f) };
         }
         run
     }
@@ -413,16 +425,19 @@ impl Runner {
                 if t >= at {
                     let text = if tu { self.tu } else { self.cq }.replace("{c}", &self.call);
                     let te = self.over(w, r, &text, at);
-                    // the rivals hear his over end as our human does: ready as the word that ends
-                    // it comes, at once; past a word gap otherwise (`Sp::invites`)
+                    // the rivals judge as we do (`Sp::invites`): those here before know how his
+                    // overs end; a new one calls after his call, or past a word gap after TU
                     let words: Vec<String> = text.split_whitespace().map(String::from).collect();
-                    let wait = if Sp::invites(&words, &self.call, FAST_UNITS, None) { 0.0 } else { SLOW_UNITS * 1.2 / self.kp.wpm };
-                    self.enter_listen(w, r, te, wait);
+                    let new = match words.iter().position(|x| *x == self.call) {
+                        Some(i) => w.txs.back().map_or(te, |x| x.word_ends[i]),
+                        None => te + SLOW_UNITS * 1.2 / self.kp.wpm,
+                    };
+                    self.enter_listen(w, r, te, new);
                 }
             }
             Phase::Listen { te, react } => {
                 for (t0, t1, text) in self.ours(w, t) {
-                    if t0 >= te - 0.3 && text.split_whitespace().any(|x| x == my) {
+                    if heard_part(t0, t1, te) >= HEARD_PART && text.split_whitespace().any(|x| x == my) {
                         let df = self.next_df.take().unwrap_or_else(|| our_df(&self.prev_dfs));
                         // outside his filter: not heard
                         if filter_loss(df, self.bw).is_infinite() {
@@ -432,7 +447,9 @@ impl Runner {
                         self.calls.push(Call { who: None, t0, t1, snr_run: self.our_snr, df });
                     }
                 }
-                let started: Vec<Call> = self.calls.iter().filter(|c| c.t0 <= t).cloned().collect();
+                // (he hears none of them till his own over has ended)
+                let started: Vec<Call> =
+                    self.calls.iter().filter(|c| c.t0 <= t && heard_part(c.t0, c.t1, te) >= HEARD_PART).map(|c| Call { t0: c.t0.max(te), ..c.clone() }).collect();
                 if started.is_empty() {
                     if t >= te + 3.0 {
                         self.drop_rival_calls(w, t);
@@ -511,7 +528,7 @@ impl Runner {
         }
     }
 
-    fn enter_listen(&mut self, w: &mut World, r: &mut Rng, te: f64, heard_after: f64) {
+    fn enter_listen(&mut self, w: &mut World, r: &mut Rng, te: f64, new: f64) {
         self.te = te;
         // a new one now and then, and never none waiting (DISTILLCW_SP_EMPTY=1: may be none)
         // the least number set, he may be left with none (0) and has that many at least
@@ -534,13 +551,14 @@ impl Runner {
             if self.calls.len() >= hi || (r.random() >= 0.8 && !needed) {
                 continue;
             }
-            let t0 = te + heard_after + r.uniform(REACT.0, REACT.1);
+            let t0 = if rv.knows { te } else { new } + r.uniform(REACT.0, REACT.1);
             let text = if r.random() < 0.1 { format!("{0} {0}", rv.call) } else { rv.call.clone() };
             // each where he habitually calls, give or take 20 Hz
             let f = rv.f + r.uniform(-JITTER_HZ, JITTER_HZ);
             let t1 = w.put(format!("#C{}", rv.call), &text, t0, f, rv.snr_us, &rv.kp.clone(), None, r);
             self.calls.push(Call { who: Some(i), t0, t1, snr_run: rv.snr_run, df: f - self.f });
         }
+        self.rivals.iter_mut().for_each(|x| x.knows = true);
         self.phase = Phase::Listen { te, react: r.uniform(0.2, 0.4) };
     }
 
@@ -560,7 +578,7 @@ impl Rival {
     fn new(r: &mut Rng, f: f64) -> Self {
         let call = contest::ja_call(r).0;
         let exch = format!("TU {}", contest::ja_exchange(&call));
-        Self { call, f: f + r.uniform(-SPREAD_HZ, SPREAD_HZ), snr_us: r.uniform(5.0, 30.0), snr_run: 8.0 + 6.0 * r.normal(), kp: Keying::exact(r.uniform(24.0, 34.0)), exch }
+        Self { call, f: f + r.uniform(-SPREAD_HZ, SPREAD_HZ), snr_us: r.uniform(5.0, 30.0), snr_run: 8.0 + 6.0 * r.normal(), kp: Keying::exact(r.uniform(24.0, 34.0)), exch, knows: false }
     }
 
     /// A W/VE station calling a JA one.
@@ -568,8 +586,13 @@ impl Rival {
         let c = Contest { snr_shift: 0.0, ..Contest::default() };
         let call = contest::wve_call(r);
         let exch = format!("TU 5NN {}", contest::state_of(r, &call));
-        Self { call, f: f + r.uniform(-SPREAD_HZ, SPREAD_HZ), snr_us: c.snr(r).min(RUN_MAX_DB), snr_run: 8.0 + 6.0 * r.normal(), kp: Keying::exact(c.wpm(r)), exch }
+        Self { call, f: f + r.uniform(-SPREAD_HZ, SPREAD_HZ), snr_us: c.snr(r).min(RUN_MAX_DB), snr_run: 8.0 + 6.0 * r.normal(), kp: Keying::exact(c.wpm(r)), exch, knows: false }
     }
+}
+
+/// How much of a call from t0 to t1 is heard by one whose own over ends at te.
+fn heard_part(t0: f64, t1: f64, te: f64) -> f64 {
+    ((t1 - t0.max(te)) / (t1 - t0)).max(0.0)
 }
 
 fn trace(f: impl FnOnce() -> String) {
@@ -1317,11 +1340,6 @@ impl Sp {
         Some(out)
     }
 
-    /// Whether the over invites a call now, given how long his carrier has been off. It may end
-    /// at once (`FAST_UNITS`) after TEST following his call, or after the word his inviting
-    /// overs have ended with so far (`end_word`); else only past a word gap (`SLOW_UNITS`).
-    /// The over must end in a whole word of his (his call, TEST or TU: not a partial, not CQ),
-    /// and hold his call unless it is TU alone.
     /// A word over (`Hunt`) after the last exchange in it (`5NN` and the word after: another's
     /// exchange run into his TU), his call and TEST read with a character wrong taken as such.
     fn his_words(words: &[String], call: &str) -> Vec<String> {
@@ -1357,7 +1375,11 @@ impl Sp {
             .collect()
     }
 
-    fn invites(words: &[String], call: &str, off_units: f64, end_word: Option<&str>) -> bool {
+    /// Whether the over invites a call now. His words decide, not silence: others calling is what
+    /// a pileup sounds like. It must end in a whole word of his (his call, TEST or TU: not a
+    /// partial, not CQ) and hold his call unless it is TU alone. `since`: units since that word in
+    /// which he has not gone on; `end_word`: what his overs of this kind have ended with so far.
+    fn invites(words: &[String], call: &str, since: f64, end_word: Option<&str>) -> bool {
         if words.is_empty() || words.iter().any(|w| has_rst(w)) {
             return false;
         }
@@ -1372,23 +1394,20 @@ impl Sp {
         if !(last == call || last == "TEST" || last == "TU") || (!has_call && !(n == 1 && last == "TU")) {
             return false;
         }
-        // TEST after a call (his, misread) ends his over: nobody else sends TEST
-        if last == "TEST" && n >= 2 && misread(&words[n - 2]) {
-            return off_units >= FAST_UNITS;
+        if last == "TU" && !has_call {
+            // he may go on with his call: at once if he never has, not if he always has
+            return match end_word {
+                Some(w) => w == "TU",
+                None => since >= SLOW_UNITS,
+            };
         }
-        // TEST after his call ends it; so does his call after TEST (no style sends TEST twice)
-        // (right before it: a TEST with others' calls after it was the over before)
-        let test_before = n >= 2 && words[n - 2] == "TEST";
-        // (a TEST after others' calls is his next over, his call still to come)
-        if (last == "TEST" && n >= 2 && words[n - 2] == call) || (last == call && test_before) {
-            return off_units >= FAST_UNITS;
+        // a TEST after others' calls begins his next over: his call is still to come
+        if last == "TEST" && !(n >= 2 && (words[n - 2] == call || misread(&words[n - 2]))) {
+            return since >= SLOW_UNITS;
         }
-        // the word his overs of this kind ended with before (`learn`: a runner keeps one style,
-        // "TU W1XX" ends on his call): it ends this one too, as a human who has heard him expects
-        if end_word == Some(last) && std::env::var("DISTILLCW_SP_ENDWORD").map_or(true, |v| v != "0") {
-            return off_units >= FAST_UNITS;
-        }
-        off_units >= SLOW_UNITS
+        // his call is out: the others call now, and so do we. A TEST may follow; where his overs
+        // are known to end in one, it is waited for
+        last == "TEST" || end_word != Some("TEST") || (n >= 2 && words[n - 2] == "TEST") || since >= TEST_UNITS
     }
 
     /// Our call in his answer: as sent, run into what came before it, one letter off, 3 of its
@@ -1403,7 +1422,9 @@ impl Sp {
         let suffix = w.len() - w.rfind(|c: char| c.is_ascii_digit()).map_or(0, |i| i + 1);
         let other = suffix <= 3 && crate::demo::is_call(w, my) && !my.contains(w);
         (part && !other)
-            || (w.len() >= 4 && keyed_alike(w, my))
+            // (a whole call three letters off or more is another's, however alike in dots and
+            // dashes: JL1MEN and JE3MDU are two of 18 from JL1NIE)
+            || (w.len() >= 4 && keyed_alike(w, my) && (suffix > 3 || !crate::demo::is_call(w, my) || crate::demo::edit_distance(w, my) <= 2))
             || w == my || (w.ends_with(my) && w.len() <= my.len() + 2) || (w.len() >= 4 && crate::demo::edit_distance(w, my) <= 1) || (w.len() >= 3 && my.contains(w))
     }
 
@@ -1451,11 +1472,29 @@ impl Sp {
         *ws = out;
     }
 
-    /// His words end as his overs do: TEST right after his call, his call right after TEST, or
-    /// his call where his overs of this kind have ended with it.
-    fn ended_whole(&self, ws: &[(String, f64)], call: &str) -> bool {
-        let [.., a, b] = ws else { return false };
-        (a.0 == call && b.0 == "TEST") || (b.0 == call && (a.0 == "TEST" || (Self::kind(&ws.iter().map(|x| x.0.clone()).collect::<Vec<_>>(), call) == 1 && self.end_word[1].as_deref() == Some(call))))
+    /// The word after his TU is his: his call begun (known from the spot: a caller's begins with
+    /// another letter), or an exchange, the TU then a caller's (`TU 5NN 100`).
+    fn goes_on(w: &str, call: &str) -> bool {
+        w.chars().next() == call.chars().next() || w.starts_with(['5', '9']) || (w.len() >= 3 && Self::begins(w, call))
+    }
+
+    /// What has been read of the word after `at`, his carrier on or not: the letters he is in the
+    /// middle of are not waited for (`read` peeks only while he is off).
+    fn next_word(&self, e: &mut Engine, at: f64) -> Result<Option<String>, Error> {
+        let mut v: Vec<Ch> = self.copied.iter().filter(|x| x.t > at).cloned().collect();
+        if self.when == When::Peek {
+            if let Some(ch) = e.channels.first_mut() {
+                let end = ch.dec.heard_end_frame();
+                for ev in ch.dec.peek()? {
+                    let t = ch.frame_time(ev.frame);
+                    if let Some(c) = ev.ch.chars().next().filter(|_| ev.frame < end && t > at) {
+                        v.push(Ch { t, c });
+                    }
+                }
+            }
+        }
+        let text: String = v.iter().map(|x| x.c).collect();
+        Ok(text.split_whitespace().next().map(String::from))
     }
 
     /// A word is the start of his call, a letter wrong at most: he is still sending it (W5B of
@@ -1483,6 +1522,32 @@ impl Sp {
         }
         let Some(i) = words.iter().rposition(|w| has_rst(&w.0)) else { return false };
         words.get(i + 1).is_some_and(|w| contest::STATES.contains(&w.0.as_str()) && at - w.1 < CALLERS_TU_S)
+            || (i > 0 && crate::demo::is_call(&words[i - 1].0, "") && at - words[i].1 < CALLERS_TU_RST_S)
+    }
+
+    /// Ends in a TU run into the word before it (`1KTU`), or is one; no call.
+    fn ends_in_tu(w: &str, call: &str) -> bool {
+        w == "TU" || (w.ends_with("TU") && w != call && !crate::demo::is_call(w, ""))
+    }
+
+    /// Where his words begin after the last exchange in `words`: past the 5NN and the word after
+    /// it, but for a TU, his (`599 ATTTU`, `5NN TU`).
+    fn after_exchange(words: &[(String, f64)], call: &str) -> usize {
+        words.iter().rposition(|x| has_rst(&x.0)).map_or(0, |i| {
+            if words.get(i + 1).is_some_and(|x| Self::ends_in_tu(&x.0, call)) { i + 1 } else { i + 2 }
+        })
+        .min(words.len())
+    }
+
+    /// His over after a QSO begins with TU: what is left of the caller's exchange before it is
+    /// taken off (`9 1KTU W1XX`: `TU W1XX`), unless his call or TEST is there.
+    fn from_his_tu(ws: &mut Vec<(String, f64)>, call: &str) {
+        if let Some(i) = ws.iter().rposition(|x| Self::ends_in_tu(&x.0, call))
+            && !ws[..i].iter().any(|x| x.0 == call || x.0 == "TEST")
+        {
+            ws.drain(..i);
+            ws[0].0 = "TU".into();
+        }
     }
 
     /// His exchange sent again after our AGN? (`5NN MA`, no other station's call before it):
@@ -1976,7 +2041,8 @@ impl Sp {
                         // what we have dealt with) the runner's TU follows it
                         if let Some(t0) = self.await_exch {
                             if let Some(i) = all.iter().rposition(|x| has_rst(&x.0)).filter(|&i| i + 1 < all.len()) {
-                                self.done_before = all[i + 1].1;
+                                // (a TU there is the runner's: kept)
+                                self.done_before = if Self::ends_in_tu(&all[i + 1].0, &call) { all[i].1 } else { all[i + 1].1 };
                                 self.await_exch = None;
                             } else if t - t0 >= 8.0 {
                                 self.await_exch = None;
@@ -1984,51 +2050,59 @@ impl Sp {
                         }
                         // each of his words with the time of the copied word it came from (a word
                         // split in two gives both its time)
-                        let from = all.iter().rposition(|x| has_rst(&x.0)).map_or(0, |i| i + 2).min(all.len());
+                        let from = Self::after_exchange(&all, &call);
                         let mut ws: Vec<(String, f64)> = all[from..]
                             .iter()
                             .flat_map(|(w, tw)| Self::his_words(std::slice::from_ref(w), &call).into_iter().map(move |x| (x, *tw)))
                             .collect();
+                        Self::from_his_tu(&mut ws, &call);
                         Self::confirm(&mut ws, &call, coming);
                         let my = self.my.clone();
                         let n = ws.len();
                         while ws.last().is_some_and(|(w, _)| w != &call && w != "TEST" && w != "TU" && crate::demo::is_call(w, &my) && !Self::begins(w, &call)) {
                             ws.pop();
                         }
-                        // others calling after his words: his over has ended, whatever his
-                        // carrier seems to do (theirs leaks into his pitch)
+                        // after a TU, what is neither the start of his call nor of an exchange is
+                        // others calling, read in pieces
+                        let others = ws.len() == 2 && ws[0].0 == "TU" && !Self::goes_on(&ws[1].0, &call);
+                        if others {
+                            ws.pop();
+                        }
                         let t_his = ws.last().map_or(f64::NEG_INFINITY, |x| x.1);
-                        // a weak carrier's elements missed make his silence look long: it began
-                        // no sooner than the last character copied of his, a unit or two after
-                        let off = match kq {
-                            Some((_, unit)) if t_his.is_finite() => off.min((t - t_his) / unit + 2.0),
-                            _ => off,
+                        let unit = kq.map_or_else(|| hint.unwrap_or(UNLEARNT_UNIT_S), |k| k.1);
+                        let after = (t - t_his) / unit;
+                        // time since his last word, whoever else is sending: they call him, and
+                        // so do we. Only while it may be he who sends on, till a letter of it
+                        // would have been read, is it no time at all (a weak carrier's elements
+                        // missed make his silence look long: no longer than since that word)
+                        let since = if ws.len() < n && !ws.is_empty() && !others {
+                            f64::INFINITY
+                        } else if off.min(after + 2.0) >= SLOW_UNITS {
+                            after.max(SLOW_UNITS)
+                        } else if after >= LETTER_UNITS && !self.next_word(e, t_his)?.is_some_and(|w| Self::goes_on(&w, &call)) {
+                            after
+                        } else {
+                            0.0
                         };
-                        let off = if ws.len() < n && !ws.is_empty() { f64::INFINITY } else { off };
-                        // nor can he be sending once his words have ended as his overs do: a
-                        // carrier on his pitch then is another's, calling him
-                        let off = if self.ended_whole(&ws, &call) { off.max(FAST_UNITS) } else { off };
-                        self.why = format!("{:?} off {off:.1} units, his last word {:.1} s ago, late {late}, await {:?}, end word {:?}", ws.iter().map(|x| &x.0).collect::<Vec<_>>(), t - t_his, self.await_exch, self.end_word);
+                        self.why = format!("{:?} off {off:.1} units, since {since:.0}, his last word {:.1} s ago, late {late}, await {:?}, end word {:?}", ws.iter().map(|x| &x.0).collect::<Vec<_>>(), t - t_his, self.await_exch, self.end_word);
                         let words: Vec<String> = ws.into_iter().map(|x| x.0).collect();
                         match Self::last_over(&chars, self.done_before).map(|o| (words, o.1, o.2)) {
                             Some((words, _, t_last)) if !words.is_empty() && t - t_his < LATE_WORD_S && !late => {
                                 let his = words.iter().any(|w| w == &call || w == "TEST");
                                 let _ = t_last;
                                 match self.await_exch {
-                                    Some(_) if !his => false,
+                                    Some(t0) if !his && !(words == ["TU"] && t_his - t0 > AWAIT_TU_S) => false,
                                     _ if words == ["TU"] && Self::callers_tu(&chars, t_his) => false,
                                     _ => {
                                         let kind = Self::kind(&words, &call);
                                         let end_word = self.end_word[kind].clone();
                                         // a CQ has a TEST in it: his call alone does not end one
                                         let known = end_word.clone().filter(|w| kind == 1 || *w != call);
-                                        let go = Self::invites(&words, &call, off, known.as_deref());
-                                        // his overs end in TEST: not heard yet
-                                        let go = go && (off >= LONG_UNITS || end_word.as_deref() != Some("TEST") || words.last().is_some_and(|w| w == "TEST") || Self::invites(&words, &call, FAST_UNITS, None));
+                                        let go = Self::invites(&words, &call, since, known.as_deref());
                                         if go {
                                             // expected: he was ready as the word came
-                                            let ready = Self::invites(&words, &call, FAST_UNITS, known.as_deref());
-                                            self.ended = if ready { t - kq.map_or(0.0, |k| k.0) } else { t };
+                                            let ready = Self::invites(&words, &call, 0.0, known.as_deref());
+                                            self.ended = if ready { t_his } else { t };
                                             self.await_exch = None;
                                             // (its end is only what we took for one: TEST is sure;
                                             // the rest is learnt from overs known to have ended)
@@ -2117,7 +2191,7 @@ impl Sp {
                     self.stats.calls += 1;
                     self.stats.delays.push(t0 - run.te);
                     // his phase is already listening while his over goes out (`te` its end)
-                    if run.listening_since().is_none_or(|te| t0 < te - 0.3) {
+                    if run.listening_since().is_none_or(|te| heard_part(t0, end, te) < HEARD_PART) {
                         self.stats.off_turn += 1;
                     }
                     self.ours = Ours::Calling { end, agn: false };
@@ -2422,7 +2496,7 @@ mod tests {
         for w in ["JL1NIE", "JL1NHEE", "JL1NHE", "JL1N", "NIE", "TUJL1NIE", "JL1NIS", "JL16E", "JL1NH", "JP2NIE"] {
             assert!(Sp::is_mine(w, "JL1NIE"), "{w}");
         }
-        for w in ["JL1ABC", "JA1NHE", "JH7XYZ", "5NN", "TEST", "K1NHEE"] {
+        for w in ["JL1ABC", "JA1NHE", "JH7XYZ", "5NN", "TEST", "K1NHEE", "JL1MEN", "JE3MDU"] {
             assert!(!Sp::is_mine(w, "JL1NIE"), "{w}");
         }
         assert!(!Sp::is_mine("W1AB", "K1AW") && Sp::is_mine("W1AW", "W1AW"));
@@ -2504,8 +2578,23 @@ mod tests {
         sp.learn(&w("TU"), call);
         assert_eq!(sp.end_word[1].as_deref(), Some("TEST"));
         // a TEST after another's call begins his next over
-        assert!(!Sp::invites(&w("KD6GFU JE5LCG TEST"), call, FAST_UNITS, None));
-        assert!(Sp::invites(&w("TU KD6GFU TEST"), call, FAST_UNITS, None));
+        assert!(!Sp::invites(&w("KD6GFU JE5LCG TEST"), call, 0.0, None));
+        assert!(Sp::invites(&w("TU KD6GFU TEST"), call, 0.0, None));
+    }
+
+    #[test]
+    fn others_calling_do_not_hold_us_back() {
+        let go = |s: &str, since: f64, end: Option<&str>| Sp::invites(&s.split(' ').map(String::from).collect::<Vec<_>>(), "W1XX", since, end);
+        // his call out: at once, a TEST that may follow or not
+        assert!(go("TU W1XX", 0.0, None) && go("CQ W1XX", 0.0, None) && go("CQ TEST W1XX", 0.0, None));
+        // known to come: waited for, not for ever
+        assert!(!go("TU W1XX", 0.0, Some("TEST")) && go("TU W1XX TEST", 0.0, Some("TEST")) && go("TU W1XX", TEST_UNITS, Some("TEST")));
+        // TU alone: his call may follow
+        assert!(!go("TU", 0.0, None) && go("TU", SLOW_UNITS, None) && go("TU", 0.0, Some("TU")) && !go("TU", 60.0, Some("W1XX")));
+        // after his TU: his call or a caller's exchange coming, or somebody calling him
+        assert!(Sp::goes_on("W", "W1XX") && Sp::goes_on("5N", "W1XX") && Sp::goes_on("E1XX", "W1XX") && !Sp::goes_on("JA", "W1XX"));
+        // the runner hears what is left of a call begun over his over
+        assert!((heard_part(9.0, 11.0, 10.0) - 0.5).abs() < 1e-9 && heard_part(10.1, 12.0, 10.0) == 1.0 && heard_part(5.0, 9.0, 10.0) == 0.0);
     }
 
     #[test]
@@ -2593,12 +2682,25 @@ mod tests {
         // the runner's, after the caller's exchange, or that lost and the time gone by
         assert!(!Sp::callers_tu(&chars(&[("5NN", 2.0), ("MA", 2.6), ("TU", 3.5), ("5NN", 4.0), ("KW", 4.6), ("TU", 5.5)]), 5.6));
         assert!(!Sp::callers_tu(&chars(&[("5NN", 2.0), ("MA", 2.6), ("TU", 5.5)]), 5.6));
+        // the caller's, the state misread; the runner's later on
+        assert!(Sp::callers_tu(&chars(&[("JM3AIC", 1.0), ("5NN", 2.0), ("AEN", 2.6), ("TU", 3.5)]), 3.6));
+        assert!(!Sp::callers_tu(&chars(&[("JM3AIC", 1.0), ("5NN", 2.0), ("AEN", 2.6), ("TU", 6.0)]), 6.1));
+        // the runner's TU run into the caller's exchange, or left with some of it
+        let his = |v: &str| {
+            let all: Vec<(String, f64)> = v.split(' ').map(|w| (w.to_string(), 0.0)).collect();
+            let mut ws = all[Sp::after_exchange(&all, "W5BIZ")..].to_vec();
+            Sp::from_his_tu(&mut ws, "W5BIZ");
+            ws.into_iter().map(|x| x.0).collect::<Vec<_>>().join(" ")
+        };
+        for (heard, is) in [("9 1KTU", "TU"), ("599 ATTTU", "TU"), ("5NN TU", "TU"), ("TT TU W5BIZ", "TU W5BIZ"), ("5NN KW TU", "TU"), ("5NN MA", ""), ("CQ W5BIZ TEST", "CQ W5BIZ TEST"), ("W5BIZ TEST JA1XTU", "W5BIZ TEST JA1XTU")] {
+            assert_eq!(his(heard), is, "{heard}");
+        }
         assert!(Sp::begins("W5B", "W5BIZ") && Sp::begins("W3N", "W3NHP"));
         assert!(!Sp::begins("JM1ZOC", "KN0CLO") && !Sp::begins("JA1XYZ", "W5BIZ"));
         // the TEST of his last over, another's call, his next over begun
         let w = |s: &str| s.split(' ').map(String::from).collect::<Vec<_>>();
-        assert!(!Sp::invites(&w("TEST JM1ZOC KN0CLO"), "KN0CLO", 3.0, None));
-        assert!(Sp::invites(&w("CQ TEST KN0CLO"), "KN0CLO", 3.0, None));
+        assert!(!Sp::invites(&w("TEST JM1ZOC KN0CLO"), "KN0CLO", 0.0, Some("TEST")));
+        assert!(Sp::invites(&w("CQ TEST KN0CLO"), "KN0CLO", 0.0, None));
     }
 
     #[test]
