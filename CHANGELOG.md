@@ -11,7 +11,8 @@ the models were made is in [training.md](docs/en/training.md), section 4.
 - **Contest Run answers more callers**: a caller copied by the skimmer that runs beside the single
   decoder is answered too, not only the one the single decoder is on. It also misreads
   fewer calls: one whose last letters are still to come is waited for, and what cannot be a W/VE
-  call is not answered. 112 QSOs an hour, was 100 (the modelled human 117).
+  call is not answered. The decoder stays with
+  the station we answer while we send. 121 QSOs an hour, was 100 (the modelled human 123).
 - **S&P logs far fewer wrong states**: a state that does not fit the call's area waits for the
   decoder's final copy (11 → 1 in 10 hours). 57 QSOs an hour, against 60 for the modelled human.
 - A caller in the demo no longer sends over himself now and then, which also stopped parts of the

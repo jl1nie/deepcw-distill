@@ -1290,7 +1290,7 @@ QSO/h, +4.5 ± 1.2; on the 30 seeds not looked at while making it, +4.8 ± 1.5; 
 |---|---|---|---|---|
 | Pileup (30 seeds) | 133.6 | 133.4 (1 bust) | 251.0 | 100% |
 | Single (60) | 114.9 | 109.5 (4) | 140.9 | 105% |
-| Contest run (60; valid QSOs: call and state right, no dupes) | 112.3 (7 busts) | 117.4 (12) | 173.3 (13) | 96% |
+| Contest run (60; valid QSOs: call and state right, no dupes) | 121.4 (6 busts) | 123.0 (12) | 179.3 (9) | 99% |
 | S&P on the band, the app with the peek, 1-2 runners nearby (30) | 56.6 | 59.8 | 90.8 | 95% |
 
 **The contest run answers whom its skimmer copied** (2026-12-23; 60 seeds: 99.5 → 108.1, about
@@ -1304,7 +1304,7 @@ station's run frequency, is answered, and the single decoder goes to him while w
 
 Then a mistake of the simulation was put right (it had been there all along): when nobody had the
 call we sent and a few callers went again, one could be drawn twice and sent over himself. With it
-gone the app makes 106.9 over the 60 seeds; the table above is measured so (S&P has no such draw).
+gone the app makes 106.9 over the 60 seeds (S&P has no such draw).
 
 **Calls misread in the run** (2026-12-23; 60 seeds: wrong picks 114 → 87, 106.9 → 112.3 QSO/h, +5.4 ±
 2.1; app − human -5.1 ± 3.5). Of 677 calls answered in 30 runs 83 were wrong. From the code:
@@ -1319,6 +1319,27 @@ gone the app makes 106.9 over the 60 seeds; the table above is measured so (S&P 
 - 21 of the 55 calls less than 70% sure were wrong, and 26 of the 83 had another signal near them
   (the picker's crowd rule is off). Not changed: a stricter picker sends AGN? more often.
 - Most of the rest are the decoder's own, a letter wrong (`KG8DZ` for KG8DO).
+
+**Answers sent again** (2026-12-23; 60 seeds, 112.3 → 121.4 QSO/h, +9.1 ± 2.8; app − human -1.6 ±
+3.7, the table above). Our call and number went out 1772 times for 1127 QSOs. Of the 506 times no
+answer was confirmed:
+- 191: the decoder was not on the station. The demo held the channel only at the moment our
+  transmission ended, and a channel with no signal for 5 s (`single_release`) had been closed
+  before that; the decoder then went to a louder station. Held while we send, 17 are left
+  (this alone +3.7 ± 2.4; `core/tests/demo_single.rs`). Listening to a radio (`single_switch`) the
+  engine sees our transmission and holds the channel already.
+- 89: the call was right but its station had gone, its patience ending between its call and our
+  answer. A station that has just called and hears its call now stays. This helps every operator:
+  the human 117.4 → 123.0, the perfect decoder 173.3 → 179.3.
+- 27: all he sent was copied and we sent again; in a few he gave his number before ours and then
+  once more, and only `R` or `TU` was taken for the end. The same number again, with nothing else
+  copied, ends the QSO too.
+- The rest: a wrong call sent (82), the answer misread (104) or not copied (13).
+
+Pileup and four S&P runs come out as before, Single the same on average. Tried and not taken: a
+call copied near another station's run answered when it begins just after our transmission (+0.2 ±
+2.1, busts 7 → 23), or only when heard the round before too (+1.5 ± 1.4); the skimmer's copy of
+the single decoder's own station (-2.4 ± 3.5).
 
 Runs are repeatable now: a tie between two copies was settled by a hash table's order, which
 changed from run to run (one seed of Single gave 96, 138 or 144 QSO/h; the mean is the same).

@@ -1188,6 +1188,12 @@ impl World {
     /// nearly is (1-2 characters off) sends its call back, with or without "DE" and the
     /// report, as often as it takes (user, 2026-12-13).
     fn answer(&mut self, sent: &str, t_end: f64) -> (Answer, Option<String>) {
+        // a station that has just called and hears its call (or nearly) does not leave now
+        for c in self.pool.iter_mut() {
+            if edit_distance(&c.call, sent) <= 2 && self.txs.iter().any(|x| x.who == c.call && x.t1 > t_end - 15.0) {
+                c.leave = c.leave.max(t_end + 20.0);
+            }
+        }
         self.update_pool(t_end);
         let delay = self.r.uniform(CALL_MIN_S, 1.0);
         if let Some(ci) = self.pool.iter().position(|c| c.call == sent) {
@@ -2902,6 +2908,13 @@ impl Operator {
         // ("TU", "R": anything else may be its call sent back, correcting ours)
         let acked = !self.pre_report
             || heard.iter().any(|k| self.lock_f.is_none_or(|f| (k.f - f).abs() <= 30.0) && ["TU", "R", "RR", "QSL"].contains(&k.text.as_str()));
+        // or its exchange once more and nothing else: it has no correction to make
+        let again = st_now.iter().any(|x| Some(&x.0) == state.as_ref())
+            && heard.iter().filter(|k| self.lock_f.is_none_or(|f| (k.f - f).abs() <= 30.0)).all(|k| {
+                let w = k.text.as_str();
+                contest::STATES.contains(&w) || REPORT.contains(&w) || EXCH.contains(&w)
+            });
+        let acked = acked || again;
         let got_full = if self.contest.is_some() { (confirmed || (state.is_some() && self.st_asks >= ST_ASKS)) && acked } else { got_exch };
         let early = early && corr.is_none();
         // a call-like word near ours came back with the report but could not be read (unsure,
@@ -3308,6 +3321,11 @@ impl Demo {
                 }
             }
         }
+        // and while we send to him, not only once we have: he has been silent since his call, and a
+        // channel without a signal for `single_release` (5 s) is let go
+        if e.mode == crate::engine::Mode::Single && self.op.state == State::Exchange && self.op.tx_end > self.t {
+            e.single_hold();
+        }
         let my = self.op.my.clone();
         // While we wait for calls, a word also ends once its channel has been quiet for 3 dits
         // (not only after WORD_GAP of decoded audio): we answer 0.6 s sooner, +7 QSO/h in the
@@ -3382,6 +3400,18 @@ mod tests {
             let who: Vec<&String> = w.txs.iter().filter(|x| !x.who.is_empty()).map(|x| &x.who).collect();
             let one: HashSet<&&String> = who.iter().collect();
             assert_eq!(one.len(), who.len(), "seed {seed}: {who:?}");
+        }
+    }
+
+    #[test]
+    fn a_station_that_called_waits_for_our_answer() {
+        for seed in 0..20 {
+            let mut w = World::new(seed, "JL1NIE", 0.0, 1, 1, vec![], Pitch::pileup());
+            w.update_pool(0.0);
+            let call = w.pool[0].call.clone();
+            w.transmit(0, &call, 1.0);
+            w.pool[0].leave = 5.0; // his patience ends while we send his call
+            assert_eq!(w.answer(&call, 8.0), (Answer::Ok, Some(call)), "seed {seed}");
         }
     }
 
