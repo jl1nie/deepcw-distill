@@ -1,8 +1,11 @@
 //! distillcw-fake-spyserver: a stand-in SpyServer with a synthetic ALL JA contest on 40 m
 //! (`distillcw_skim::scene`), to try the contest skimmer, and a logger fed by it, without a radio.
 //!
-//!     distillcw-fake-spyserver [--listen 127.0.0.1:5555] [--seed N] [--runners 80] [--truth FILE]
+//!     distillcw-fake-spyserver [--listen 127.0.0.1:5555] [--seed N] [--runners 120] [--answer 0.6] [--truth FILE]
 //!     distillcw-skim --spyserver 127.0.0.1:5555
+//!
+//! `--runners`: stations calling CQ at once; `--answer`: the share of CQs answered (80 and 0.3: a
+//! quiet hour).
 //!
 //! It acts as an Airspy HF+ (912 kS/s, decimation 0-8) and serves one client at a time, each a
 //! band of its own from the seed (the same seed: the same band), starting when it starts
@@ -26,6 +29,7 @@ fn main() -> std::io::Result<()> {
             "--listen" => listen = next(),
             "--seed" => cfg.seed = next().parse().unwrap(),
             "--runners" => cfg.runners = next().parse().unwrap(),
+            "--answer" => cfg.answer = next().parse().unwrap(),
             "--truth" => truth = Some(next()),
             _ => {
                 eprintln!("{}", include_str!("distillcw-fake-spyserver.rs").lines().take_while(|l| l.starts_with("//!")).map(|l| l.trim_start_matches("//!")).collect::<Vec<_>>().join("\n"));

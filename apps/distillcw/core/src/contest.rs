@@ -183,6 +183,79 @@ impl Contest {
     }
 }
 
+/// Individual calls issued to JA stations: call area, licences by area (roughly as the
+/// population), prefixes used up (of `JA_PREFIXES`, in the order of issue), and the newest call's
+/// suffix with the next prefix (the bureaus' newest calls on 2026-11-02, hamlife.jp:
+/// JO4PAK, JJ5TPS, JQ7GFW, JM8WLH, JF9TQP, JK0ATT; areas 1, 2, 3 and 6 have been through all of
+/// theirs and issue old ones again: JQ6 was the last there, JS6 is Okinawa's, up to JS6VAL).
+const JA_AREAS: [(u8, f64, usize, &str); 10] = [
+    (0, 5.0, 8, "ATT"),
+    (1, 30.0, 16, ""),
+    (2, 12.0, 16, ""),
+    (3, 15.0, 16, ""),
+    (4, 6.0, 12, "PAK"),
+    (5, 3.0, 7, "TPS"),
+    (6, 9.0, 15, "VAL"),
+    (7, 7.0, 14, "GFW"),
+    (8, 5.0, 11, "WLH"),
+    (9, 3.0, 4, "TQP"),
+];
+const JA_PREFIXES: [&str; 16] = ["JA", "JH", "JR", "JE", "JF", "JG", "JI", "JJ", "JK", "JL", "JM", "JN", "JO", "JP", "JQ", "JS"];
+/// Shares assumed: two-letter suffixes among the JA prefix's stations (1952-54, still active), of
+/// 7K-7N in area 1 (issued 1990-2003), of club stations (Y.., Z..).
+const JA_TWO: f64 = 0.3;
+const JA_7K: f64 = 0.15;
+const JA_CLUB: f64 = 0.04;
+
+/// A JA call as issued, and its call area. Two-letter suffixes only with JA (area 1, 2: AA-VZ,
+/// 9: AA-DS, 0: AA-EF); 7K-7N only with 1-4, all of them area 1; no suffix that reads as a Q code
+/// or a distress call.
+pub fn ja_call(r: &mut Rng) -> (String, u8) {
+    let letter = |r: &mut Rng, n: usize| (b'A' + r.below(n) as u8) as char;
+    let mut u = r.random() * JA_AREAS.iter().map(|x| x.1).sum::<f64>();
+    let &(area, _, full, newest) = JA_AREAS
+        .iter()
+        .find(|x| {
+            u -= x.1;
+            u < 0.0
+        })
+        .unwrap_or(&JA_AREAS[1]);
+    if r.random() < JA_CLUB {
+        return (format!("JA{area}{}{}{}", if r.random() < 0.5 { 'Y' } else { 'Z' }, letter(r, 26), letter(r, 26)), area);
+    }
+    let digit = |d: u8| (b'0' + d) as char;
+    let (pre, d, newest) = if area == 1 && r.random() < JA_7K {
+        (["7K", "7L", "7M", "7N"][r.below(4)], digit(1 + r.below(4) as u8), "")
+    } else {
+        // the prefix under way, as much of it as has been issued
+        let part = newest.bytes().next().map_or(0.0, |c| (c - b'A') as f64 / 24.0);
+        let i = ((r.random() * (full as f64 + part)) as usize).min(JA_PREFIXES.len() - 1);
+        (JA_PREFIXES[i], digit(area), if i == full { newest } else { "" })
+    };
+    if pre == "JA" && r.random() < JA_TWO {
+        let last = match area {
+            1 | 2 => "VZ",
+            9 => "DS",
+            0 => "EF",
+            _ => "ZZ",
+        };
+        loop {
+            let s: String = (0..2).map(|_| letter(r, 26)).collect();
+            if s.as_str() <= last {
+                return (format!("{pre}{d}{s}"), area);
+            }
+        }
+    }
+    loop {
+        // A-X: individuals (Y, Z: clubs)
+        let s: String = [letter(r, 24), letter(r, 26), letter(r, 26)].iter().collect();
+        let never = (s.as_str() >= "QRA" && s.as_str() <= "QTZ") || ["SOS", "OSO", "TTT", "XXX", "DDD"].contains(&s.as_str());
+        if !never && (newest.is_empty() || s.as_str() <= newest) {
+            return (format!("{pre}{d}{s}"), area);
+        }
+    }
+}
+
 /// A W/VE call (48 states and Canada): K, W, N, AA-AL, VE, VA, VO, VY; not KH6, KL7, KP4 and
 /// the like, nor portables.
 pub fn is_wve(call: &str) -> bool {
@@ -343,6 +416,35 @@ mod tests {
         let mut w: Vec<f64> = (0..20000).map(|_| c.wpm(&mut r)).collect();
         w.sort_by(f64::total_cmp);
         assert!((w[10000] - 29.5).abs() < 1.0, "{}", w[10000]);
+    }
+
+    #[test]
+    fn ja_calls_as_issued() {
+        let mut r = Rng::new(1);
+        let (mut two, mut k7) = (0, 0);
+        for _ in 0..20000 {
+            let (c, area) = ja_call(&mut r);
+            assert!(crate::demo::is_call(&c, ""), "{c}");
+            let (pre, d, s) = (&c[..2], c.as_bytes()[2] - b'0', &c[3..]);
+            if s.len() == 2 {
+                assert_eq!(pre, "JA", "{c}");
+                two += 1;
+            } else {
+                assert_eq!(s.len(), 3, "{c}");
+            }
+            if pre.starts_with('7') {
+                assert!((1..=4).contains(&d) && area == 1, "{c}");
+                k7 += 1;
+            } else {
+                assert_eq!(d, area, "{c}");
+            }
+            // not issued yet
+            let &(_, _, full, newest) = JA_AREAS.iter().find(|x| x.0 == area).unwrap();
+            if let Some(i) = JA_PREFIXES.iter().position(|p| *p == pre) {
+                assert!(i < full || (i == full && s <= newest), "{c}");
+            }
+        }
+        assert!(two > 100 && k7 > 500, "{two} {k7}");
     }
 
     #[test]

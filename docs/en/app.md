@@ -189,7 +189,7 @@ same stations call again at about the same moment, so a pileup does not spread o
 - **Contest, S&P**: search and pounce instead of running, on 40 m. The band from 7.000 to
   7.045 MHz holds 60 W/VE runners (most below 7.030, the CW segment of the JA band plan; none
   closer than 300 Hz), each running all along with 1-5 JA stations (⚙ Stations at once) calling him on pitches of
-  their own. Around the one you call, 1 to 4 more W/VE runners are put 70-250 Hz away (⚙ S&P: runners
+  their own. Around the one you call, 1 or 2 more runners are put 100-250 Hz away (⚙ S&P: runners
   nearby), closer than on the band itself. You go from a spot to the nearest runner not yet worked (the call
   comes with the spot) and zero-beat him; the band moves with you, so his neighbours and their
   callers are other stations every time, and you land anywhere in his cycle of CQs and QSOs.
@@ -225,7 +225,7 @@ Changes apply at the next Start.
 
 | Setting | Default | What it does |
 |---|---|---|
-| Channel filter | 50 Hz | Width of each channel's filter. 25 Hz rejects close neighbours better; 100 Hz tolerates drift |
+| Channel filter | ±50 Hz | Each channel's filter, either side of the station (±50 is 100 Hz in all). ±25 Hz rejects close neighbours better, but the S&P demo works far fewer stations with it; ±100 Hz tolerates drift |
 | Reset after silence | on | A channel's decoder starts afresh after 4 s with no character, for models that can otherwise stop decoding after a long stretch of noise. The built-in model does not need it, so the app skips the reset whatever this says; it matters only with another model. Leave it on |
 | Audio output | system default | Where WAV and demo audio is played |
 | Radio filter | Off | Your radio's CW filter (its −6 dB width) and the pitch it is centred on. The skimmer and Single then look for signals only inside it: the Band is set a tenth of the width (at least 25 Hz) inside each edge, and Channels at most to as many channel filters as fit in that band (at most 12). For live audio and WAV files; the demo has its own receiver |
@@ -235,7 +235,7 @@ Changes apply at the next Start.
 | Demo: arrivals, my call, our speed, seed | 6/min, JL1NIE, 30 wpm, 0 | See section 6 |
 | Stations at once: Pileup, Single, Contest Run, Contest S&P | 1–10, 1–3, 1–5, 1–5 | The least and the most stations calling at the same time in each demo (30 at most). In the first three they call you: with a least of 0, as many as are waiting call, up to the most; with 1 or more, each round has a number between the two, and new stations come when too few are waiting. In S&P they are the other JA stations calling the runner besides you (0–0: you call alone) |
 | My power | ATT | What you send for your power in the contest, after `5NN`. The other JA stations send theirs in many forms (`ATT`, `1TT`, `KW`, `5TT`, `2TT`, `5T`, …), each station always the same one, and one in ten sends `599` for `5NN` |
-| S&P: runners nearby | 1–4 | In S&P, how many other W/VE stations run within 70–250 Hz of the one you call (8 at most): a number drawn for each station you tune to |
+| S&P: runners nearby | 1–2 | In S&P, how many other stations (W/VE, some JA) run 100–250 Hz from the one you go to (4 at most), with callers of their own. The strongest W/VE one is called, and any of them may answer you |
 
 ## 8. Troubleshooting
 

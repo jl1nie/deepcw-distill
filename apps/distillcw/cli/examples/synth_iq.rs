@@ -59,6 +59,10 @@ fn dits(text: &str, gap: usize) -> Vec<bool> {
 fn call(r: &mut Rng) -> String {
     let pre = ["K", "W", "N", "JA", "JH", "JR", "DL", "G", "VK", "UA", "BY", "HL", "W", "K"];
     let p = pre[r.below(pre.len())];
+    if p.starts_with('J') {
+        let seed = r.below(1 << 30) as u64;
+        return distillcw_core::contest::ja_call(&mut distillcw_core::demo::Rng::new(seed)).0;
+    }
     let n = 1 + r.below(3);
     let s: String = (0..n).map(|_| (b'A' + r.below(26) as u8) as char).collect();
     format!("{p}{}{s}", r.below(10))

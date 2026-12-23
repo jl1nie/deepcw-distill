@@ -7,7 +7,8 @@
 //! logs, the top 7 MHz CW entry 822 QSOs):
 //!
 //! - **Runners at once**: 59 (median of 10 min samples), 76 at the 90th percentile, 90 at most
-//!   ([`SceneConfig::runners`], default 80). A run lasts minutes to an hour (sessions p75 20 min,
+//!   ([`SceneConfig::runners`], default 120: the peak hour, with those RBN's skimmers
+//!   did not spot; 80 with `answer` 0.3 looked too empty to the user, who works the contest). A run lasts minutes to an hour (sessions p75 20 min,
 //!   p90 50 min): exponential, mean [`RUN_MEAN_S`]; a runner who stops is replaced by another
 //!   elsewhere.
 //! - **Where**: [`FREQ_PER_KHZ`], the sessions per kHz from 7.000 to 7.040 MHz (flat from 7.010,
@@ -20,11 +21,12 @@
 //!   within a distance drawn from [`SPACING_HZ`]); RBN's busiest skimmer had the nearest other
 //!   station 300 Hz away at the median, within 100 Hz for 5 %.
 //!
-//! **How busy**: a CQ is answered 3 times in 10 ([`SceneConfig::answer`]), about 65 QSOs an hour a
-//! runner (0.5 gave 110: JARL's top 7 MHz CW entry of 2025 made 822 in 24 h).
+//! **How busy**: a CQ is answered 6 times in 10 ([`SceneConfig::answer`]), by 1-4 callers
+//! ([`SceneConfig::more_callers`]): the peak hour. (3 in 10 and 1-2 callers, about 65 QSOs an hour
+//! a runner, is nearer the average of the 24 hours: JARL's top 7 MHz CW entry of 2025 made 822.)
 //!
 //! A runner calls `CQ TEST JA1ABC JA1ABC TEST`, `CQ TEST JA1ABC TEST` or `TEST JA1ABC`; with
-//! [`SceneConfig::answer`] a caller answers near his frequency (sometimes two), and the QSO goes
+//! [`SceneConfig::answer`] 1-4 callers answer near his frequency, and the QSO goes
 //! `JH1XYZ` / `JH1XYZ 5NN 10H` / `R 5NN 25M` / `TU` (or `TU JA1ABC TEST`). The exchange is the
 //! prefecture (or Hokkaido district) number matching the call area and the power code.
 //!
@@ -35,6 +37,7 @@
 use std::collections::VecDeque;
 use std::f64::consts::TAU;
 
+use distillcw_core::contest::ja_call;
 use distillcw_core::demo::{envelope, Keying, Rng};
 use distillcw_core::FS;
 use num_complex::Complex32;
@@ -66,18 +69,14 @@ const PREFECTURES: [(u8, &[u32]); 10] = [
     (8, &[101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114]),
     (9, &[28, 29, 30]),
 ];
-/// Licences by call area, roughly as the population.
-const AREA_WEIGHT: [f64; 10] = [5.0, 30.0, 12.0, 15.0, 6.0, 3.0, 9.0, 7.0, 5.0, 3.0];
-const PREFIXES: [&str; 20] = ["JA", "JE", "JF", "JG", "JH", "JI", "JJ", "JK", "JL", "JM", "JN", "JO", "JP", "JQ", "JR", "JS", "7K", "7L", "7M", "7N"];
-
 #[derive(Clone, Debug)]
 pub struct SceneConfig {
     /// runners on the band at once
     pub runners: usize,
     /// chance that a CQ is answered
     pub answer: f64,
-    /// chance that an answered CQ is answered by two
-    pub two_callers: f64,
+    /// chance that an answered CQ is answered by one more (and again by another, 4 at most)
+    pub more_callers: f64,
     /// stations with a slow fade
     pub qsb: f64,
     pub seed: u64,
@@ -85,7 +84,7 @@ pub struct SceneConfig {
 
 impl Default for SceneConfig {
     fn default() -> Self {
-        Self { runners: 80, answer: 0.3, two_callers: 0.15, qsb: 0.3, seed: 1 }
+        Self { runners: 120, answer: 0.6, more_callers: 0.4, qsb: 0.3, seed: 1 }
     }
 }
 
@@ -160,24 +159,6 @@ fn decile(r: &mut Rng, d: &[f64; 11]) -> f64 {
     let u = r.random() * 10.0;
     let i = (u as usize).min(9);
     d[i] + (d[i + 1] - d[i]) * (u - i as f64)
-}
-
-/// A JA callsign (and its call area digit).
-pub fn ja_call(r: &mut Rng) -> (String, u8) {
-    let total: f64 = AREA_WEIGHT.iter().sum();
-    let mut u = r.random() * total;
-    let mut area = 0u8;
-    for (i, w) in AREA_WEIGHT.iter().enumerate() {
-        if u < *w {
-            area = i as u8;
-            break;
-        }
-        u -= w;
-    }
-    let p = PREFIXES[r.below(PREFIXES.len())];
-    let n = if p.starts_with('J') && r.random() < 0.3 { 2 } else { 3 };
-    let s: String = (0..n).map(|_| (b'A' + r.below(26) as u8) as char).collect();
-    (format!("{p}{area}{s}"), area)
 }
 
 /// The ALL JA exchange for a station in `area`: number and power (`10H`, `107M`).
@@ -331,12 +312,15 @@ impl Scene {
         }
     }
 
-    /// Callers answering a CQ of `runner` that ended at `t`: none, one, or two.
+    /// Callers answering a CQ of `runner` that ended at `t`: none, or 1-4.
     fn answer(&mut self, runner: usize, t: f64) -> Vec<usize> {
         if self.r.random() >= self.cfg.answer {
             return vec![];
         }
-        let n = if self.r.random() < self.cfg.two_callers { 2 } else { 1 };
+        let mut n = 1;
+        while n < 4 && self.r.random() < self.cfg.more_callers {
+            n += 1;
+        }
         let mut v = vec![];
         for _ in 0..n {
             // zero-beat within a few tens of Hz
@@ -449,16 +433,20 @@ mod tests {
     /// Runners call CQ and are answered; every transmission's station is in the truth.
     #[test]
     fn a_minute_of_contest() {
-        let mut s = Scene::new(SceneConfig { runners: 20, ..Default::default() });
         let rate = 24_000.0;
-        let mut out = vec![Complex32::new(0.0, 0.0); 2400];
-        let mut nr = Rng::new(2);
-        for _ in 0..600 {
-            s.fill(rate, 7_025_000.0, &mut nr, &mut out);
+        let mut callers = vec![];
+        for seed in 1..=5 {
+            let mut s = Scene::new(SceneConfig { runners: 20, seed, ..Default::default() });
+            let mut out = vec![Complex32::new(0.0, 0.0); 2400];
+            let mut nr = Rng::new(2);
+            for _ in 0..600 {
+                s.fill(rate, 7_025_000.0, &mut nr, &mut out);
+            }
+            callers.push(s.stations.iter().filter(|x| !x.runner).count());
+            assert!(s.stations.iter().filter(|x| x.runner).count() >= 20);
         }
-        let callers = s.stations.iter().filter(|x| !x.runner).count();
-        // 20 runners, a CQ every ~6 s answered 3 times in 10: about 60 callers a minute
-        assert!((25..200).contains(&callers), "{callers} callers");
-        assert!(s.stations.iter().filter(|x| x.runner).count() >= 20);
+        let mean = callers.iter().sum::<usize>() as f64 / callers.len() as f64;
+        // 20 runners: about 60 callers a minute
+        assert!((42.0..85.0).contains(&mean), "{callers:?} callers");
     }
 }

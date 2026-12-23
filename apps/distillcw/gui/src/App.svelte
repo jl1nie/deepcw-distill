@@ -31,8 +31,10 @@
     { key: 'single', label: 'Single', def: [1, 3], min: 1, max: 30, title: 'Single: stations calling us at once' },
     { key: 'run', label: 'Contest Run', def: [1, 5], min: 1, max: 30, title: 'Contest, Run: W/VE stations calling us at once' },
     { key: 'snp', label: 'Contest S&P', def: [1, 5], min: 0, max: 30, title: 'Contest, S&P: other JA stations calling the runner at once, besides us (0-0: we call alone)' },
-    { key: 'nearby', label: 'S&P: runners nearby', def: [1, 4], min: 0, max: 8, title: 'Contest, S&P: other W/VE stations running within 250 Hz of the one we call' },
+    { key: 'nearby', label: 'S&P: runners nearby', def: [1, 2], min: 0, max: 4, title: 'Contest, S&P: other stations (W/VE, some JA) running within 250 Hz of the one we go to; of the W/VE ones heard together we call the strongest' },
   ];
+  // (the nearby runners' default was 1-4 for a while: too crowded)
+  if (String(saved.stationsAtOnce?.nearby) === '1,4') delete saved.stationsAtOnce.nearby;
   let callers = $state(Object.fromEntries(CALLERS.map((c) => [c.key, [...(saved.stationsAtOnce?.[c.key] ?? c.def)]])) as Record<string, Range>);
   /** A range as typed, made whole: numbers from the field's least to its most, the other end moved along. */
   function fixRange(key: string, changed: 0 | 1) {
@@ -380,7 +382,7 @@
         <h2>Decoder</h2>
         <label>Channel filter
           <select bind:value={bw} disabled={running}>
-            <option value={25}>25 Hz</option><option value={50}>50 Hz</option><option value={100}>100 Hz</option>
+            <option value={25}>±25 Hz</option><option value={50}>±50 Hz</option><option value={100}>±100 Hz</option>
           </select></label>
         <label title="After 4 s without a character the channel's decoder starts afresh (a long stretch of noise otherwise stops a causal model)">
           <span>Reset after silence</span><input type="checkbox" bind:checked={reset} disabled={running} /></label>

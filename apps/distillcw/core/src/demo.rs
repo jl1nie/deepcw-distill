@@ -181,6 +181,11 @@ pub fn callsign(r: &mut Rng) -> String {
     for _ in 0..1 + r.below(3) {
         c.push((b'A' + r.below(26) as u8) as char);
     }
+    // a JA one: a call that has been issued, drawn from this one alone (no other draw moves)
+    if c.starts_with('J') || c.starts_with("7K") || c.starts_with("7L") {
+        let seed = c.bytes().fold(0u64, |h, b| h.wrapping_mul(131).wrapping_add(b as u64));
+        c = contest::ja_call(&mut Rng::new(seed)).0;
+    }
     if r.random() < 0.08 {
         let s = ["P", "M", "QRP"];
         c += "/";
@@ -1468,9 +1473,7 @@ impl World {
                         break;
                     }
                 }
-                let pre = ["JA", "JH", "JR", "JE", "JF", "JG", "JI", "JJ", "JK", "JL", "JM", "JN", "JO", "JP", "JQ", "JS", "7K", "7L"];
-                let sfx: String = (0..2 + nz.r.below(2)).map(|_| (b'A' + nz.r.below(26) as u8) as char).collect();
-                let call = format!("{}{}{}", pre[nz.r.below(pre.len())], nz.r.below(10), sfx);
+                let call = contest::ja_call(&mut nz.r).0;
                 let until = t + nz.r.uniform(0.5, 1.5) * QRM_ON_S;
                 let next_on = until + nz.r.exponential(QRM_ON_S * (1.0 - c.qrm) / c.qrm.max(1e-6));
                 let snr = nz.r.uniform(8.0, 25.0);

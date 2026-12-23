@@ -34,7 +34,7 @@ rules are written by hand, and these are what changed.
   and from the first tap when the demo starts by itself.
 - **Stations at once** (⚙): the least and the most stations calling at the same time in each demo
   (Pileup 1-10, Single 1-3, Contest Run 1-5, S&P 1-5 other JA stations), and in S&P how many more
-  W/VE runners are put 70-250 Hz from the one you call (1-4). Measured figures are for the
+  runners are put 100-250 Hz from the one you go to (1-2). Measured figures are for the
   command line's settings, not these.
 - **Contest numbers**: the other JA stations send their power in the forms used on the air (`ATT`,
   `1TT`, `KW`, `5TT`, `2TT`, `5T`, ...), one in ten with `599`; yours is set in ⚙ My power.
@@ -43,9 +43,16 @@ rules are written by hand, and these are what changed.
   sent with the exchange to set it right.
 - **S&P corrected**: the other callers are heard (most were cut off before they began), we no longer
   call while the runner is still sending, and a runner left without a QSO is not gone back to for 3
-  minutes. The runner's call, known from the spot, is confirmed by the letters heard of it. 62 QSOs
-  an hour, against 66 for the modelled human, who now hears the same noise, is told no more than
+  minutes. The runner's call, known from the spot, is confirmed by the letters heard of it. 50 QSOs
+  an hour, against 62 for the modelled human, who now hears the same noise, is told no more than
   the app and has an ear set from published measurements ([results.md](docs/en/results.md)).
+- **The S&P band is more real**: 15 JA stations run too (no contacts), the runners nearby have
+  callers of their own and may answer you, the strongest of those heard together is called, a
+  station that cannot be copied is left after 15 s, and nobody stays silent for the first half
+  minute.
+- **JA callsigns as issued**: two-letter suffixes only with JA, 7K-7N only with 1-4, in every demo.
+- **`distillcw-fake-spyserver` is as busy as the peak hour**: 120 runners, 6 CQs in 10 answered by
+  1-4 callers (`--runners`, `--answer`).
 
 ## DistillCW 0.4.2 (2026-12-22)
 

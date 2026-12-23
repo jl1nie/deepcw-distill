@@ -687,6 +687,14 @@ callers near his frequency; the QSO goes `JH1XYZ` / `JH1XYZ 5NN 10H` / `R 5NN 25
 number matching the call area. `examples/allja_iq` writes it with a truth file (40 times real
 time); `distillcw-fake-spyserver` serves it live.
 
+Since 2026-12-23 the default is the peak hour: that band looked too empty to the user. 120 runners
+(those RBN's skimmers did not spot with them), 6 CQs in 10 answered, by 1-4 callers: 356 callers a
+minute instead of 111, the nearest runner 218 Hz away at the median, 5% within 100 Hz. The
+numbers are a judgement, not RBN's; `--runners 80 --answer 0.3` is close to the band the figures
+below were measured on. On the busy one (seeds 2-4, five minutes each, int8): 387 of 400 runners on
+60 s or more spotted, 1522 of 5249 callers, 18 busts in 1944 spots, up to about 300 channels open,
+4.2 times real time on 3 threads of this Mac.
+
 Five minutes (521 callers), H0b (tiny), this Mac (M5), 9 threads: 175-184 channels open, 1.75
 times real time (about 2.4 cores).
 
@@ -770,7 +778,7 @@ the 1.5 minutes 12 s on 4 threads (7.5 times). In int8 a third of the time is th
 ### The contest's peak: 90 runners
 
 RBN saw 59 runners at once on 40 m CW at the median of the 2026 contest, 76 at the 90th
-percentile and 90 at most; the scene's default is 80. With 90 (`allja_iq OUT 5 SEED 90`, the
+percentile and 90 at most; the scene's default was 80. With 90 (`allja_iq OUT 5 SEED 90`, the
 same seeds 2-4), int8, five minutes each:
 
 | | 80 runners | 90 runners |
@@ -1205,26 +1213,66 @@ with our decoder. It now reads the truth: 76.8 → 100.0 QSO/h.
   caller's, not his. The rule is the same for the human. App +8.0 ± 4.5; most of the chances it had
   let pass (80 of 105 looked at) had his call unread.
 
-| 15 seeds, 10 minutes, QSO/h | Before the review | Now |
-|---|---|---|
-| App, peek | 45.2 | **61.6** |
-| Human model | 58.8 | 66.0 |
-| Perfect decoder | 73.2 (not perfect) | 100.0 |
+| 15 seeds (the last column 30), 10 minutes, QSO/h | Before the review | After it | On the band below, nobody nearby | ... 1-2 nearby (the window's default) |
+|---|---|---|---|---|
+| App, peek | 45.2 | 61.6 | 64.0 | **50.2** |
+| Human model | 58.8 | 66.0 | 73.6 | 61.8 |
+| Perfect decoder | 73.2 (not perfect) | 100.0 | 102.8 | 90.8 |
 
-The app is 4.4 ± 5.4 (standard error) under the human: no difference shown. With 1-4 more runners
-nearby (the window's default) 58.4 against 64.8 (-6.4 ± 3.6). The app logs a wrong state 7 times in
-150 minutes, the human none; it calls too early 11 times in 322, he 5 in 330.
+App − human: -9.6 ± 5.1 (standard error) and about -12 ± 3. With 1-2 nearby the app logs a wrong
+state 4 times in 300 minutes (the human never) and calls too early 7 times in 595, he 16 in 709.
+
+**Calls over his over, again** (2026-12-23; app 29 in 606 → 9 in 595 (7 with the skimmer's shorter start), -1.8 ± 1.7 QSO/h; human 22 in
+707 → 16 in 709). Nearly all came from a wrong idea of how his overs end:
+- An over cut short was learnt as his way to end (`WY7CR` of `WY7CR TEST`), most of all the one we
+  had just called over, so the next was called over too. Now only a TEST is learnt from the over we
+  call on; the rest from overs known to have ended, and a shorter ending never replaces a longer.
+- Noise before the TU, or the TU spoilt (`00 TU KD6GFU`, `T KD6GFU`), made an over after a QSO look
+  like a CQ, which may end otherwise.
+- A CQ is not over on his call alone with no TEST heard, and where his overs end in TEST we wait 14
+  units after his call instead of 10; a TEST after another's call begins his next over.
+- Waiting for a TU alone to be heard twice, or 14 units after every TU, cost QSOs and was dropped.
+
+**The band made real** (2026-12-23):
+- **The runners nearby are runners**: with callers of their own, spotted, workable, and hearing us
+  if our call falls in their filter. Before, they sent a script and nobody called them. If one of
+  them answers our call to another, we work him: the app reads the whole passband (a skimmer
+  beside the single decoder), the human hears it. The skimmer runs only from our call until 12 s
+  after it, started on the 4 s before, taken in at three times real time at most:
+  as good as all the time (-0.2 ± 0.7 with 6 s, 30 seeds; 4 s against 6 s +0.4 ± 0.9) for half its
+  cost (10.6 s of CPU for 5 minutes, 14.1 all the time, 6.9 without); worth +2.6 ± 1.7. The web
+  version kept real time in a browser tab running seven times slower than this Mac's fast cores
+  (load 40% at the median, over 100% for moments after a call).
+- **15 JA runners** for W/VE (the number and their +8 to +25 dB are assumptions), called by W/VE
+  stations: no contacts for us. Without them: +4.0 ± 3.9 for the app.
+- **Of the W/VE runners heard together the strongest is called**; between frequencies, the nearest.
+- **How close**: 1-2 more within ±250 Hz, 100 Hz or more from each other (the user: one or two in
+  500 Hz is a crowded band; RBN's nearest is 300 Hz away at the median, 5% within 100 Hz). With
+  1-4 at 70-250 Hz, 50 Hz apart, the app made 32.0 and the human 47.2: of 33 answers the app
+  missed, 9 had another station within 25 Hz of him as loud or louder (1 of 84 it read), which no
+  filter separates.
+- **A narrower channel filter does not help.** `Config::bw` is the half width: 50 is 100 Hz between
+  the -6 dB points (H0 was trained on 40-70 Hz in all). 70 Hz: 0.0 ± 3.8 with 1-4 nearby, -0.4 ± 5.1
+  with none; 50 Hz: 45 fewer with none.
+- **Silence**: the band's runners began up to 30 s after the start, so a strong one could stay silent
+  on our pitch for half a minute; now within 6 s. A runner of whom next to nothing is copied for 15 s
+  is left (both), not after 45 s.
+- **JA calls as issued** (`contest::ja_call`, the bureaus' newest calls on 2026-11-02 from
+  [hamlife.jp](https://www.hamlife.jp/2026/11/02/ja-callsign-fuyojyoukyou20261102/), two-letter
+  ranges from [Wikipedia](https://ja.wikipedia.org/wiki/日本の呼出符号)): two-letter suffixes only
+  with JA, 7K-7N only with 1-4, no prefix an area has not reached. In every demo and the ALL JA band.
 
 ### Every demo now
 
 | 10-minute runs | App | Human model | Perfect decoder | App / human |
 |---|---|---|---|---|
-| Pileup (30 seeds) | 138.6 | 145.4 | 261.6 | 95% |
-| Single (60) | 111.8 | 112.8 | 145.0 | 99% |
-| Contest run (30; valid QSOs: call and state right, no dupes) | 97.2 (7 busts) | 122.2 (5) | 171.2 (8) | 80% |
-| S&P on the band, the app with the peek (15) | 61.6 | 66.0 | 100.0 | 93% |
+| Pileup (30 seeds) | 131.2 | 133.8 (1 bust) | 251.0 | 98% |
+| Single (60) | 112.6 | 109.7 (4) | 141.4 | 103% |
+| Contest run (30; valid QSOs: call and state right, no dupes) | 97.6 (4 busts) | 119.6 (4) | 170.4 (7) | 82% |
+| S&P on the band, the app with the peek, 1-2 runners nearby (30) | 50.2 | 61.8 | 90.8 | 81% |
 
-The human model and the perfect decoder hear the other runners too and use the same rules (the
+The first three rows moved with the callsigns alone (before them the app made 138.6, 111.8 and
+97.2). The human model and the perfect decoder hear the other runners too and use the same rules (the
 perfect decoder's busts in the run come from them). The figures before this section were
 measured on the earlier conditions, and with the human's ear at -15 dB and no static: so he made
 160.0, 125.7 and 137.8 in the first three rows (133.4 when the contest was first measured).
