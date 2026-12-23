@@ -1816,6 +1816,14 @@ fn channel_quiet(ch: &crate::engine::Channel, a: &Assembler, dits: f64) -> bool 
     horizon - a.last_t >= need && ch.quiet_since(a.last_t, need, env_f("DISTILLCW_QUIET_SNR", 8.0), env_f("DISTILLCW_QUIET_FRAC", 0.5))
 }
 
+/// The decoder still holds a character of the word that ended at `last_t` so far: its peek puts
+/// one out before the next space, within a word gap.
+fn more_to_come(ch: &crate::engine::Channel, last_t: f64) -> bool {
+    let end = ch.dec.heard_end_frame();
+    let Ok(ev) = ch.dec.peek() else { return false };
+    ev.iter().find(|e| e.frame < end).is_some_and(|e| e.ch != " " && ch.frame_time(e.frame) - last_t < WORD_GAP_DEFAULT)
+}
+
 fn collect_tokens(e: &mut Engine, asm: &mut BTreeMap<u64, Assembler>, chars: &mut Vec<f64>, quiet_ok: bool, deaf: &[(f64, f64)]) -> Vec<Token> {
     let mut out = vec![];
     for ch in e.channels.iter_mut() {
@@ -1857,7 +1865,7 @@ fn collect_tokens(e: &mut Engine, asm: &mut BTreeMap<u64, Assembler>, chars: &mu
             }
         }
         let horizon = ch.frame_time(ch.dec.frames_out);
-        let quiet = quiet_ok && channel_quiet(ch, a, env_f("DISTILLCW_QUIET_DITS", 3.0));
+        let quiet = quiet_ok && channel_quiet(ch, a, env_f("DISTILLCW_QUIET_DITS", 3.0)) && !more_to_come(ch, a.last_t);
         if !a.cur.is_empty() && (horizon - a.last_t > word_gap() || quiet) {
             // no more characters, but the carrier is still on: the rest may be lost
             let open = !quiet && ch.on_after(a.last_t + 0.2, 8.0);
@@ -2802,7 +2810,9 @@ impl Operator {
         let best: Option<&&Token> = if exact {
             None
         } else {
+            // (a reading that is no contact's call is a miscopy: ours is sent again instead)
             near.iter()
+                .filter(|k| self.picker.valid.is_none_or(|v| v(&k.text)))
                 .max_by(|a, b| {
                     let n = |k: &&&Token| near.iter().filter(|j| j.text == k.text).count();
                     n(a).cmp(&n(b)).then(a.conf.total_cmp(&b.conf))
@@ -3124,10 +3134,10 @@ struct RunFinder {
 }
 
 impl RunFinder {
-    fn feed(&mut self, words: &[Token], my: &str, valid: fn(&str) -> bool, picker: &mut Picker) {
+    fn feed(&mut self, words: &[Token], my: &str, picker: &mut Picker) {
         for k in words {
             let cq = k.text == "CQ" || k.text == "TEST";
-            let other = is_call(&k.text, my) && k.text.len() >= 4 && k.conf >= 0.9 && !valid(&k.text);
+            let other = is_call(&k.text, my) && k.text.len() >= 4 && k.conf >= 0.9 && !contest::wve_prefix(&k.text);
             if !cq && !other {
                 continue;
             }
@@ -3214,7 +3224,7 @@ impl Demo {
             sc.ears.quiet = Some(calls);
         }
         let h = sc.ears.take(&mut sc.e, &my);
-        self.runs.feed(&h.words, &my, valid, &mut self.op.picker);
+        self.runs.feed(&h.words, &my, &mut self.op.picker);
         if !calls {
             return Ok(vec![]);
         }
@@ -3274,9 +3284,9 @@ impl Demo {
         if let Some(h) = human {
             toks = toks.into_iter().filter_map(|k| self.world.hear(&h, k)).collect();
         }
-        if let Some(valid) = self.op.picker.valid {
+        if self.op.picker.valid.is_some() {
             let my = self.op.my.clone();
-            self.runs.feed(&toks, &my, valid, &mut self.op.picker);
+            self.runs.feed(&toks, &my, &mut self.op.picker);
         }
         let chars: Vec<f64> = toks.iter().flat_map(|k| [k.t_first, k.t_end]).collect();
         self.op.step(&mut self.world, t, toks, &chars);
@@ -3322,7 +3332,7 @@ impl Demo {
             && std::env::var("DISTILLCW_NOT_OURS").map_or(true, |v| v != "0")
         {
             let cur = e.channels.first().filter(|c| !c.pinned).map(|c| c.id);
-            let runner = |k: &Token| k.ch == cur && (k.text == "CQ" || k.text == "TEST" || (is_call(&k.text, &my) && k.text.len() >= 4 && !contest::is_wve(&k.text) && k.conf >= 0.9));
+            let runner = |k: &Token| k.ch == cur && (k.text == "CQ" || k.text == "TEST" || (is_call(&k.text, &my) && k.text.len() >= 4 && !contest::wve_prefix(&k.text) && k.conf >= 0.9));
             let on_run = e.channels.first().filter(|c| !c.pinned).is_some_and(|c| self.op.picker.near_run(c.f));
             if cur.is_some() && (on_run || h.words.iter().chain(h.pending.iter()).any(runner)) {
                 e.single_next(120.0, 0.0);

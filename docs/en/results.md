@@ -1288,9 +1288,9 @@ QSO/h, +4.5 ± 1.2; on the 30 seeds not looked at while making it, +4.8 ± 1.5; 
 
 | 10-minute runs | App | Human model | Perfect decoder | App / human |
 |---|---|---|---|---|
-| Pileup (30 seeds) | 131.4 | 133.4 (1 bust) | 251.0 | 98% |
-| Single (60) | 113.2 | 109.5 (4) | 140.9 | 103% |
-| Contest run (30; valid QSOs: call and state right, no dupes) | 107.4 (3 busts) | 116.4 (7) | 172.4 (8) | 92% |
+| Pileup (30 seeds) | 133.6 | 133.4 (1 bust) | 251.0 | 100% |
+| Single (60) | 114.9 | 109.5 (4) | 140.9 | 105% |
+| Contest run (60; valid QSOs: call and state right, no dupes) | 112.3 (7 busts) | 117.4 (12) | 173.3 (13) | 96% |
 | S&P on the band, the app with the peek, 1-2 runners nearby (30) | 56.6 | 59.8 | 90.8 | 95% |
 
 **The contest run answers whom its skimmer copied** (2026-12-23; 60 seeds: 99.5 → 108.1, about
@@ -1305,6 +1305,20 @@ station's run frequency, is answered, and the single decoder goes to him while w
 Then a mistake of the simulation was put right (it had been there all along): when nobody had the
 call we sent and a few callers went again, one could be drawn twice and sent over himself. With it
 gone the app makes 106.9 over the 60 seeds; the table above is measured so (S&P has no such draw).
+
+**Calls misread in the run** (2026-12-23; 60 seeds: wrong picks 114 → 87, 106.9 → 112.3 QSO/h, +5.4 ±
+2.1; app − human -5.1 ± 3.5). Of 677 calls answered in 30 runs 83 were wrong. From the code:
+- 13 had lost their end (`KX1N` of KX1NYJ), 11 of them copied 98% sure: a word's confidence is that
+  of the letters copied and says nothing of one missing. While we wait for calls a word ends after
+  3 dits of silence (0.2 s at least), a letter's gap. Now the decoder's peek is asked first: with a
+  letter still to come the word goes on. Waiting 4 or 5 dits instead gained nothing (-1.0 ± 1.7,
+  -0.6 ± 3.1). Pileup +2.2 ± 2.2, Single +1.7 ± 2.5.
+- 10 were no W/VE call at all (`N99FC`, `KB1FVDG`): `contest::is_wve` looked only before the first
+  digit. One digit and one to three letters now, for the calls we answer and those sent back to
+  correct us; what only begins as a W/VE call is still no JA station (`wve_prefix`).
+- 21 of the 55 calls less than 70% sure were wrong, and 26 of the 83 had another signal near them
+  (the picker's crowd rule is off). Not changed: a stricter picker sends AGN? more often.
+- Most of the rest are the decoder's own, a letter wrong (`KG8DZ` for KG8DO).
 
 Runs are repeatable now: a tie between two copies was settled by a hash table's order, which
 changed from run to run (one seed of Single gave 96, 138 or 144 QSO/h; the mean is the same).

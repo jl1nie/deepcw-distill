@@ -257,8 +257,16 @@ pub fn ja_call(r: &mut Rng) -> (String, u8) {
 }
 
 /// A W/VE call (48 states and Canada): K, W, N, AA-AL, VE, VA, VO, VY; not KH6, KL7, KP4 and
-/// the like, nor portables.
+/// the like, nor portables. One digit, then one to three letters: `N99FC` or `KB1FVDG` is a
+/// miscopy.
 pub fn is_wve(call: &str) -> bool {
+    let suffix = call.find(|c: char| c.is_ascii_digit()).map_or("", |i| &call[i + 1..]);
+    wve_prefix(call) && (1..=3).contains(&suffix.len()) && suffix.chars().all(|c| c.is_ascii_uppercase())
+}
+
+/// It begins as a W/VE call does, whatever follows: such a call, or a miscopy of one, never a
+/// station that is no contact for us.
+pub fn wve_prefix(call: &str) -> bool {
     if call.contains('/') {
         return false;
     }
@@ -396,6 +404,9 @@ mod tests {
         }
         for c in ["KH6LC", "KL7RA", "KP4AA", "AH6A", "JA1ABC", "W1AW/KH6", "DL1ABC", "AM1A", "NP3D"] {
             assert!(!is_wve(c), "{c}");
+        }
+        for c in ["N99FC", "KB1FVDG", "N73EMN", "KT26BJ", "W1"] {
+            assert!(!is_wve(c) && wve_prefix(c), "{c}");
         }
         let mut r = Rng::new(1);
         for _ in 0..1000 {
