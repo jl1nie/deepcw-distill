@@ -104,6 +104,8 @@ const REACT: (f64, f64) = (0.1, 0.3);
 const SLOW_UNITS: f64 = 10.0;
 /// ... and where his overs are known to end in a TEST not heard yet: twice a word's gap
 const LONG_UNITS: f64 = 14.0;
+/// his answer is waited for this long after our call while he sends (else 12 s)
+const ANSWER_MAX_S: f64 = 20.0;
 /// his unit is taken as no shorter than this (22 wpm) until it is learnt from his copy
 /// (`Sp::unit_hint`): read from the carriers on his pitch it is too short when others call there,
 /// and the word gap after the TU of `TU W1XX TEST` then passed for the end of his over
@@ -1399,7 +1401,17 @@ impl Sp {
         let suffix = w.len() - w.rfind(|c: char| c.is_ascii_digit()).map_or(0, |i| i + 1);
         let other = suffix <= 3 && crate::demo::is_call(w, my) && !my.contains(w);
         (part && !other)
+            || (w.len() >= 4 && keyed_alike(w, my))
             || w == my || (w.ends_with(my) && w.len() <= my.len() + 2) || (w.len() >= 4 && crate::demo::edit_distance(w, my) <= 1) || (w.len() >= 3 && my.contains(w))
+    }
+
+    /// Where our call is in his answer: a word that is ours, or what is left of it right before
+    /// his 5NN: no call, ending in our last two letters (`IE 5NN UT`, `JNIE 5NN CA` for JL1NIE).
+    fn mine_at(ws: &[String], my: &str) -> Option<usize> {
+        let end = my.get(my.len().saturating_sub(2)..).unwrap_or(my);
+        ws.iter().position(|w| Self::is_mine(w, my)).or_else(|| {
+            ws.windows(2).position(|p| has_rst(&p[1]) && !has_rst(&p[0]) && p[0].ends_with(end) && !crate::demo::is_call(&p[0], my))
+        })
     }
 
     /// His call is known (the spot): what is heard now confirms it is he. A word that holds most
@@ -2134,7 +2146,7 @@ impl Sp {
                     // whole too: another's call and 5NN after it (he answered another; ours lost
                     // before 5NN is not that: no call there)
                     let whole = |ws: &[String]| {
-                        ws.iter().position(|w| Self::is_mine(w, &my)).is_some_and(|i| ws[i + 1..].iter().any(|w| contest::STATES.contains(&w.as_str())))
+                        Self::mine_at(ws, &my).is_some_and(|i| ws[i + 1..].iter().any(|w| contest::STATES.contains(&w.as_str())))
                             || ws.windows(2).any(|p| has_rst(&p[1]) && p[0].len() >= 4 && crate::demo::is_call(&p[0], &my) && !Self::is_mine(&p[0], &my))
                     };
                     Self::last_over(&copied, after).filter(|o| {
@@ -2173,19 +2185,24 @@ impl Sp {
                 if let Some(o) = &over {
                     trace(|| format!("{t:7.2} we read his answer: {:?}", o.0));
                 }
+                let my = self.my.clone();
                 let Some((words, _, t_last)) = over else {
                     // nothing of his heard 4 s after our call and 3 s after the band last had a
                     // signal on it (he answers once every caller has ended), or no end in 12
                     let quiet = e.channels.first().map_or(f64::NEG_INFINITY, last_signal);
-                    if (nothing && t > after + 4.0 && t > quiet + 3.0) || t > after + 12.0 {
+                    // (not while he sends what looks like our call: he answers late when callers run on)
+                    let ours = |ws: &[String]| Self::mine_at(ws, &my).is_some() || ws.last().is_some_and(|w| w.len() >= 2 && my.starts_with(w.as_str()));
+                    let sending = t < after + ANSWER_MAX_S
+                        && self.his_carrier(e).is_some_and(|(off, _)| off < 1.0)
+                        && Self::last_over(&copied, after).is_some_and(|o| ours(&o.0));
+                    if (nothing && t > after + 4.0 && t > quiet + 3.0) || (t > after + 12.0 && !sending) {
                         self.lost(t);
                     }
                     return Ok(());
                 };
                 // our call: as sent, run into what came before it, or one letter off (then we
                 // send it with the exchange, to set it right)
-                let my = self.my.clone();
-                let mine = words.iter().position(|w| Self::is_mine(w, &my));
+                let mine = Self::mine_at(&words, &my);
                 // after our AGN? he sends his exchange alone, without our call
                 let again = if agn && mine.is_none() { Self::repeated(&words, &my) } else { None };
                 if let Some(i) = mine.or(again) {
@@ -2368,6 +2385,16 @@ impl Sp {
     }
 }
 
+/// The same dots and dashes but for one in eight, wherever the letters were cut (`JL16E` is
+/// JL1NIE with a dot too many: N I E and 6 differ in their gaps only).
+fn keyed_alike(a: &str, b: &str) -> bool {
+    let code = |w: &str| w.chars().map(crate::demo::code).collect::<Option<String>>();
+    match (code(a), code(b)) {
+        (Some(x), Some(y)) => crate::demo::edit_distance(&x, &y) <= y.len() / 8,
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2375,7 +2402,7 @@ mod tests {
     #[test]
     fn our_call_misread_is_ours() {
         // heard in the demo (2026-12-23): I E read as H E E; taken for another station's call
-        for w in ["JL1NIE", "JL1NHEE", "JL1NHE", "JL1N", "NIE", "TUJL1NIE", "JL1NIS"] {
+        for w in ["JL1NIE", "JL1NHEE", "JL1NHE", "JL1N", "NIE", "TUJL1NIE", "JL1NIS", "JL16E", "JL1NH", "JP2NIE"] {
             assert!(Sp::is_mine(w, "JL1NIE"), "{w}");
         }
         for w in ["JL1ABC", "JA1NHE", "JH7XYZ", "5NN", "TEST", "K1NHEE"] {
@@ -2416,6 +2443,17 @@ mod tests {
         let him = sp.band.iter().find(|x| x.call == call).unwrap();
         assert!(!him.ja);
         assert!(near.iter().filter(|x| !x.ja && x.spotted && (sp.fa(x) - to).abs() < HEARD_HZ - NEAR_HZ.1 / 2.0).all(|x| x.snr <= him.snr));
+    }
+
+    #[test]
+    fn what_is_left_of_our_call_before_his_5nn_is_ours() {
+        let w = |s: &str| s.split(' ').map(String::from).collect::<Vec<_>>();
+        for (x, i) in [("IE 5NN UT", 0), ("JNIE 5NN CA", 0), ("JL1T IE 5NN ID", 1), ("JL16E 5NN BC", 0)] {
+            assert_eq!(Sp::mine_at(&w(x), "JL1NIE"), Some(i), "{x}");
+        }
+        for x in ["5NN RI", "JA1QIE 5NN CA", "KR 5NN OH", "IE TEST", "TU KI2U TEST"] {
+            assert_eq!(Sp::mine_at(&w(x), "JL1NIE"), None, "{x}");
+        }
     }
 
     #[test]

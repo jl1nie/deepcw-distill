@@ -1558,6 +1558,11 @@ enum Answer {
     None,
 }
 
+/// A character's dots and dashes.
+pub(crate) fn code(c: char) -> Option<&'static str> {
+    MORSE.iter().find(|(m, _)| *m == c).map(|x| x.1)
+}
+
 pub fn edit_distance(a: &str, b: &str) -> usize {
     let a: Vec<char> = a.chars().collect();
     let b: Vec<char> = b.chars().collect();

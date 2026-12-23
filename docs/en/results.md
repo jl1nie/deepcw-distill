@@ -1215,12 +1215,25 @@ with our decoder. It now reads the truth: 76.8 → 100.0 QSO/h.
 
 | 15 seeds (the last column 30), 10 minutes, QSO/h | Before the review | After it | On the band below, nobody nearby | ... 1-2 nearby (the window's default) |
 |---|---|---|---|---|
-| App, peek | 45.2 | 61.6 | 64.0 | **50.2** |
-| Human model | 58.8 | 66.0 | 73.6 | 61.8 |
+| App, peek | 45.2 | 61.6 | 64.4 | **54.4** |
+| Human model | 58.8 | 66.0 | 72.4 | 59.8 |
 | Perfect decoder | 73.2 (not perfect) | 100.0 | 102.8 | 90.8 |
 
-App − human: -9.6 ± 5.1 (standard error) and about -12 ± 3. With 1-2 nearby the app logs a wrong
-state 4 times in 300 minutes (the human never) and calls too early 7 times in 595, he 16 in 709.
+App − human: -8.0 ± 4.6 (standard error) and -5.4 ± 3.7. With 1-2 nearby the app logs a wrong
+state 4 times in 300 minutes (the human never) and calls too early 8 times in 605, he 18 in 691.
+The figures vary with the seeds: over seeds 0-59 the app makes 50.7.
+
+**Answers to us not read** (2026-12-23; the app, 60 seeds: 71 → 28 in 600 minutes, 46.2 → 50.7
+QSO/h, +4.5 ± 1.2; on the 30 seeds not looked at while making it, +4.8 ± 1.5; the human model
+-2.0 ± 1.8). What became of 34 of them:
+- 13: given up 12 s after our call while he was sending. He is now waited for up to 20 s while what
+  is copied looks like our call. Waiting for any carrier on his pitch gained nothing (-0.8 ± 2.0)
+  and doubled the early calls (7 → 14): it was often another station's.
+- About 12: our call copied with the gaps between letters wrong (`JL16E`: N I E and 6 differ in
+  their gaps and one dot) and taken for another station's. Calls are now compared in dots and
+  dashes too, one in eight wrong at most.
+- About 5: only the end of our call left before the 5NN (`IE 5NN UT`): two letters are enough there.
+- Left as they are: `5NN RI` with nothing of our call, which may be an answer to anyone.
 
 **Calls over his over, again** (2026-12-23; app 29 in 606 → 9 in 595 (7 with the skimmer's shorter start), -1.8 ± 1.7 QSO/h; human 22 in
 707 → 16 in 709). Nearly all came from a wrong idea of how his overs end:
@@ -1269,7 +1282,7 @@ state 4 times in 300 minutes (the human never) and calls too early 7 times in 59
 | Pileup (30 seeds) | 131.2 | 133.8 (1 bust) | 251.0 | 98% |
 | Single (60) | 112.6 | 109.7 (4) | 141.4 | 103% |
 | Contest run (30; valid QSOs: call and state right, no dupes) | 97.6 (4 busts) | 119.6 (4) | 170.4 (7) | 82% |
-| S&P on the band, the app with the peek, 1-2 runners nearby (30) | 50.2 | 61.8 | 90.8 | 81% |
+| S&P on the band, the app with the peek, 1-2 runners nearby (30) | 54.4 | 59.8 | 90.8 | 91% |
 
 The first three rows moved with the callsigns alone (before them the app made 138.6, 111.8 and
 97.2). The human model and the perfect decoder hear the other runners too and use the same rules (the

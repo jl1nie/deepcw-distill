@@ -40,11 +40,13 @@ rules are written by hand, and these are what changed.
   `1TT`, `KW`, `5TT`, `2TT`, `5T`, ...), one in ten with `599`; yours is set in ⚙ My power.
 - **S&P answers a misread call**: an answer to `JL1NHEE` was taken for another station's; four or
   more letters of your call in a row (all but two of them) now count as yours, and your call is
-  sent with the exchange to set it right.
+  sent with the exchange to set it right. So does a call whose letters were cut in the wrong places
+  (`JL16E`: the same dots and dashes but one) or whose end alone is left before the 5NN, and an
+  answer that comes late is waited for while it is being sent.
 - **S&P corrected**: the other callers are heard (most were cut off before they began), we no longer
   call while the runner is still sending, and a runner left without a QSO is not gone back to for 3
-  minutes. The runner's call, known from the spot, is confirmed by the letters heard of it. 50 QSOs
-  an hour, against 62 for the modelled human, who now hears the same noise, is told no more than
+  minutes. The runner's call, known from the spot, is confirmed by the letters heard of it. 54 QSOs
+  an hour, against 60 for the modelled human, who now hears the same noise, is told no more than
   the app and has an ear set from published measurements ([results.md](docs/en/results.md)).
 - **The S&P band is more real**: 15 JA stations run too (no contacts), the runners nearby have
   callers of their own and may answer you, the strongest of those heard together is called, a
