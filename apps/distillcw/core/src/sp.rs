@@ -19,15 +19,18 @@
 //! we judge his over has ended (`When`):
 //! - `Oracle`: his over's true end plus a reaction (0.1-0.3 s), every time (no human knows it), and
 //!   his answers as he sent them;
-//! - `Human`: a human's ear (`demo::Human`: `HUMAN_T_DB`, 40 Hz and 6 dB, MISS 0.3, flutter 6 dB; `DISTILLCW_HUMAN` another) copies his words, judged by the rules below with his
-//!   carrier's silence and speed known exactly, sending 0.1-0.3 s after a word that ends his over
-//!   (ready as it comes), else past a word gap; his answers by ear too, taken in in `HUMAN_THINK_S`;
+//! - `Human`: a human's ear (`demo::Human`: `HUMAN_T_DB`, 40 Hz and 6 dB, MISS 0.3, flutter 6 dB;
+//!   `DISTILLCW_HUMAN` another) in place of the decoder, all else as `Peek`: he is told his call by
+//!   the spot, hears every station on his pitch without being told whose it is, and judges the
+//!   over's end by the same rules from the carrier he hears; he sends 0.1-0.3 s after a word that
+//!   ends it (ready as it comes), else once past a word gap, and takes `HUMAN_THINK_S` over an
+//!   answer;
 //! - `Confirmed`: the decoder's copy says so: the over (characters with no gap of 1.2 s) holds
 //!   his call or CQ/TEST/TU and no exchange (5NN), and his carrier has been off 2 of his units
 //!   (`StreamingDecoder::keying`) when it ends in TEST after his call, else 8 (past a word gap:
 //!   more may follow);
 //! - `Peek`: the same, the copy completed by `StreamingDecoder::peek` while the carrier is off.
-//!   Answers are read from the decoder's copy (with the peek, but `Confirmed`) except by `Human` and `Oracle`.
+//!   Answers are read from the decoder's copy (with the peek, but `Confirmed`) except by `Oracle`.
 //!
 //! We send `5NN ATT` (100 W in cut numbers; `Sp::power`) when he sends our call and a state, `AGN?` once
 //! when the state is missing; a QSO counts when he had answered us and the state we logged is
@@ -52,7 +55,7 @@ use crate::contest::{self, Contest};
 use crate::decoder::Error;
 use crate::demo::{Fading, Keying, Pitch, Qso, Rng, Sent, World};
 use crate::engine::Engine;
-use crate::keying::carrier as his_keying;
+use crate::keying::{HIS_DB, HIS_DF, carrier as his_keying};
 
 /// When we call (see the module's doc).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -180,6 +183,20 @@ impl Neighbour {
         self.k = if self.k == 1 { 2 } else if r.random() < 0.67 { 1 } else { 0 };
         self.next = t1 + r.uniform(1.5, 3.5);
     }
+}
+
+/// The letters two words share in their order (the longest common subsequence).
+fn common(a: &str, b: &str) -> usize {
+    let mut row = vec![0usize; b.len() + 1];
+    for x in a.bytes() {
+        let mut diag = 0;
+        for (j, y) in b.bytes().enumerate() {
+            let up = row[j + 1];
+            row[j + 1] = if x == y { diag + 1 } else { up.max(row[j]) };
+            diag = up;
+        }
+    }
+    row[b.len()]
 }
 
 /// A signal report in a word as copied (JA stations send 599 now and then).
@@ -759,8 +776,13 @@ pub struct Sp {
     chance: Option<f64>,
     /// the human's ear (`When::Human`)
     ear: crate::demo::Human,
-    /// `When::Human`: when he will call on the over he has judged ended
-    human_at: Option<f64>,
+    /// `When::Human`: what he is taking in, and when he acts on it: an answer (`Calling`; the
+    /// over as he heard it), or the runner's TU (`Logged`)
+    think: Option<(f64, (Vec<String>, f64, f64))>,
+    /// `When::Human`: the over he calls on ended then, as he heard it
+    ended: f64,
+    /// when we came to this runner: nothing sent before is heard
+    came: f64,
     /// another was answered at this time: wait for his exchange before the runner's TU
     await_exch: Option<f64>,
     /// the decoder's copy is final up to this stream time
@@ -895,7 +917,9 @@ impl Sp {
             } else {
                 std::env::var("DISTILLCW_HUMAN").ok().and_then(|v| crate::demo::Human::parse(&v)).unwrap_or(crate::demo::Human { t: HUMAN_T_DB, sep: 40.0, cap: 6.0, miss: 0.3, flutter: 6.0 })
             },
-            human_at: None,
+            think: None,
+            came: 0.0,
+            ended: 0.0,
             confirmed_until: 0.0,
             done_before: 0.0,
             human: (f64::NEG_INFINITY, 0.3),
@@ -1023,6 +1047,7 @@ impl Sp {
 
     fn send(&mut self, text: &str, t0: f64) -> f64 {
         self.done_before = t0;
+        self.think = None;
         let t1 = self.world.send_own(text, t0, &self.kp);
         self.sends.push(Sent { t: t0, t1, text: text.into() });
         trace(|| format!("{t0:7.2}-{t1:7.2} we: {text}"));
@@ -1037,7 +1062,18 @@ impl Sp {
 
     /// The decoder's characters since the last look, and with `peek` what its peek adds while
     /// the carrier is off.
+    /// The human's come from his ear instead (`World::ear_chars`): every station on the runner's
+    /// pitch, as the decoder's channel holds them, never whose they are.
     fn read(&mut self, e: &mut Engine, peek: bool) -> Result<Vec<Ch>, Error> {
+        if self.when == When::Human {
+            let f = self.world.pitch.center;
+            let deaf = self.deaf();
+            let after = self.came.max(self.t - 20.0);
+            self.copied = self.world.ear_chars(&self.ear, f, HIS_DF as f64, self.t, after, &deaf).into_iter().map(|(t, c)| Ch { t, c }).collect();
+            self.confirmed_until = self.t;
+            self.learn_unit();
+            return Ok(self.copied.clone());
+        }
         let Some(ch) = e.channels.first_mut() else { return Ok(vec![]) };
         if ch.dec.events.is_none() {
             ch.dec.events = Some(vec![]);
@@ -1065,6 +1101,30 @@ impl Sp {
             }
         }
         Ok(all)
+    }
+
+    /// How long after we decide to send an answer it goes out (the human's `think` is over).
+    fn react(&self) -> f64 {
+        if self.when == When::Human { 0.0 } else { OUR_REACT_S }
+    }
+
+    /// When our receiver is muted: each of our transmissions and the break-in after it.
+    fn deaf(&self) -> Vec<(f64, f64)> {
+        let brk = crate::demo::break_in_s();
+        self.sends.iter().rev().take(6).map(|s| (s.t, s.t1 + brk)).collect()
+    }
+
+    /// His carrier off for how long, s, and his unit (`keying::carrier`): from the channel, or by
+    /// the human's ear with the same rule (a carrier within `HIS_DF` of the pitch and `HIS_DB` of
+    /// his strength is his), the unit learnt from the copy alike.
+    fn his_carrier(&self, e: &Engine) -> Option<(f64, f64)> {
+        let hint = self.unit_hint();
+        if self.when == When::Human {
+            let level = self.runner.as_ref()?.snr;
+            let last = self.world.ear_carrier(&self.ear, self.world.pitch.center, HIS_DF as f64, level, HIS_DB as f64, self.t, &self.deaf())?;
+            return Some((self.t - last, hint.unwrap_or(UNLEARNT_UNIT_S)));
+        }
+        e.channels.first().and_then(|c| his_keying(c, hint))
     }
 
     /// His unit from each over of his copied (final copy) so far (his CQ or TU: only his call,
@@ -1196,12 +1256,13 @@ impl Sp {
         // invites without it (TEST alone may be the start of `TEST W1XX`); TU alone does, after
         // a QSO
         let n = words.len();
-        let has_call = pos_call.is_some() || (last == "TEST" && n >= 2 && crate::demo::is_call(&words[n - 2], ""));
+        let misread = |w: &str| crate::demo::is_call(w, "") && 2 * common(w, call) >= call.len();
+        let has_call = pos_call.is_some() || (last == "TEST" && n >= 2 && misread(&words[n - 2]));
         if !(last == call || last == "TEST" || last == "TU") || (!has_call && !(n == 1 && last == "TU")) {
             return false;
         }
         // TEST after a call (his, misread) ends his over: nobody else sends TEST
-        if last == "TEST" && words.len() >= 2 && crate::demo::is_call(&words[words.len() - 2], "") {
+        if last == "TEST" && n >= 2 && misread(&words[n - 2]) {
             return off_units >= FAST_UNITS;
         }
         // TEST after his call ends it; so does his call after TEST (no style sends TEST twice)
@@ -1231,6 +1292,48 @@ impl Sp {
         let other = suffix <= 3 && crate::demo::is_call(w, my) && !my.contains(w);
         (part && !other)
             || w == my || (w.ends_with(my) && w.len() <= my.len() + 2) || (w.len() >= 4 && crate::demo::edit_distance(w, my) <= 1) || (w.len() >= 3 && my.contains(w))
+    }
+
+    /// His call is known (the spot): what is heard now confirms it is he. A word that holds most
+    /// of its letters in their order (3 in 5: `44CC` of NB4CC, `V2USW` of KV2USW), or two of them
+    /// right before TEST (only a runner sends it), is his call; so is one run into his TU or TEST
+    /// (`NU6UETEST`). The last word while he may still be sending it (`coming`) must reach his
+    /// call's last letter. Nothing heard of his call: not confirmed.
+    fn confirm(ws: &mut Vec<(String, f64)>, call: &str, coming: bool) {
+        let most = (3 * call.len()).div_ceil(5).max(3);
+        let is = |w: &str, least: usize| w.is_ascii() && w.len() <= call.len() + 2 && common(w, call) >= least && !["CQ", "TU", "TEST"].contains(&w);
+        let mut out: Vec<(String, f64)> = vec![];
+        for (w, t) in ws.drain(..) {
+            let (mut w, mut tail) = (w, None);
+            if w.is_ascii() && w.len() > 5 && w.ends_with("TEST") && is(&w[..w.len() - 4], most) {
+                w.truncate(w.len() - 4);
+                tail = Some("TEST".to_string());
+            }
+            if w.is_ascii() && w != call && w.len() > 4 && w.starts_with("TU") && !call.starts_with("TU") && is(&w[2..], most) {
+                w = w[2..].to_string();
+                out.push(("TU".into(), t));
+            }
+            out.push((w, t));
+            out.extend(tail.map(|x| (x, t)));
+        }
+        let n = out.len();
+        for i in 0..n {
+            let before_test = i + 1 < n && out[i + 1].0 == "TEST";
+            let w = &out[i].0;
+            let whole = i + 1 < n || !coming || w.chars().last() == call.chars().last();
+            // (another's whole call before a TEST is a caller, then the runner's next over)
+            if whole && is(w, if before_test && !crate::demo::is_call(w, "") { 2 } else { most }) {
+                out[i].0 = call.to_string();
+            }
+        }
+        *ws = out;
+    }
+
+    /// His words end as his overs do: TEST right after his call, his call right after TEST, or
+    /// his call where his overs of this kind have ended with it.
+    fn ended_whole(&self, ws: &[(String, f64)], call: &str) -> bool {
+        let [.., a, b] = ws else { return false };
+        (a.0 == call && b.0 == "TEST") || (b.0 == call && (a.0 == "TEST" || self.end_word[Self::kind(&ws.iter().map(|x| x.0.clone()).collect::<Vec<_>>())].as_deref() == Some(call)))
     }
 
     /// A word is the start of his call, a letter wrong at most: he is still sending it (W5B of
@@ -1418,6 +1521,8 @@ impl Sp {
                     self.runner = Some(run);
                     // the oracle too calls only on overs ending after we came
                     self.human.0 = t;
+                    self.came = t;
+                    self.think = None;
                     self.stats.runners += 1;
                     self.copied.clear();
                     self.end_word = [None, None];
@@ -1501,7 +1606,6 @@ impl Sp {
                     return self.move_on(t);
                 }
                 let go = match self.when {
-                    When::Human => self.human_hunt(t, &call),
                     When::Oracle => {
                         let run = self.runner.as_ref().unwrap();
                         match run.listening_since() {
@@ -1522,7 +1626,7 @@ impl Sp {
                     _ => {
                         let chars = self.read(e, self.when == When::Peek)?;
                         let hint = self.unit_hint();
-                        let kq = e.channels.first().and_then(|c| his_keying(c, hint));
+                        let kq = self.his_carrier(e);
                         let kq = kq.map(|(off, unit)| (off, if hint.is_some() { unit } else { unit.max(UNLEARNT_UNIT_S) }));
                         let off = kq.map_or(0.0, |(off, unit)| off / unit);
                         // past 1 s of his silence he is about to answer: too late, wait for the
@@ -1564,6 +1668,7 @@ impl Sp {
                             .iter()
                             .flat_map(|(w, tw)| Self::his_words(std::slice::from_ref(w), &call).into_iter().map(move |x| (x, *tw)))
                             .collect();
+                        Self::confirm(&mut ws, &call, off < SLOW_UNITS);
                         let my = self.my.clone();
                         let n = ws.len();
                         while ws.last().is_some_and(|(w, _)| w != &call && w != "TEST" && w != "TU" && crate::demo::is_call(w, &my) && !Self::begins(w, &call)) {
@@ -1579,6 +1684,9 @@ impl Sp {
                             _ => off,
                         };
                         let off = if ws.len() < n && !ws.is_empty() { f64::INFINITY } else { off };
+                        // nor can he be sending once his words have ended as his overs do: a
+                        // carrier on his pitch then is another's, calling him
+                        let off = if self.ended_whole(&ws, &call) { off.max(FAST_UNITS) } else { off };
                         self.why = format!("{:?} off {off:.1} units, his last word {:.1} s ago, late {late}, await {:?}, end word {:?}", ws.iter().map(|x| &x.0).collect::<Vec<_>>(), t - t_his, self.await_exch, self.end_word);
                         let words: Vec<String> = ws.into_iter().map(|x| x.0).collect();
                         match Self::last_over(&chars, self.done_before).map(|o| (words, o.1, o.2)) {
@@ -1591,6 +1699,9 @@ impl Sp {
                                     _ => {
                                         let go = Self::invites(&words, &call, off, self.end_word[Self::kind(&words)].as_deref());
                                         if go {
+                                            // expected: he was ready as the word came
+                                            let ready = Self::invites(&words, &call, FAST_UNITS, self.end_word[Self::kind(&words)].as_deref());
+                                            self.ended = if ready { t - kq.map_or(0.0, |k| k.0) } else { t };
                                             self.await_exch = None;
                                             self.learn(&words, &call);
                                         }
@@ -1637,21 +1748,22 @@ impl Sp {
                             eprintln!("  keying {:?}\n  fine {}", his_keying(ch, self.unit_hint()), v.join(" "));
                         }
                     }
-                    let t0 = t + if matches!(self.when, When::Human | When::Oracle) { 0.0 } else { OUR_REACT_S };
+                    let t0 = match self.when {
+                        When::Oracle => t,
+                        When::Human => t.max(self.ended + self.r.uniform(REACT.0, REACT.1)),
+                        _ => t + OUR_REACT_S,
+                    };
                     if self.when == When::Human {
-                        // the human calls away from the callers he has heard with this runner:
-                        // those heard 0.5 s or more outside our own transmissions (the receiver
-                        // is muted then, to 0.3 s after), each placed by ear within ±20 Hz
-                        let rf = self.runner.as_ref().unwrap().f;
-                        let since = self.since;
-                        let brk = crate::demo::break_in_s();
-                        let sends = self.sends.clone();
+                        // the human calls away from the callers he has heard with this runner (two
+                        // characters or more copied, our receiver not muted), each placed by ear
+                        // within ±20 Hz
+                        let run = self.runner.as_ref().unwrap();
+                        let (rf, who, came, deaf) = (run.f, run.who(), self.came, self.deaf());
                         let mut heard = vec![];
-                        for x in self.world.txs.iter().filter(|x| x.who.starts_with("#C") && x.t0 >= since && x.t0 < t) {
-                            let t1 = x.t1.min(t);
-                            let deaf: f64 = sends.iter().map(|s| (t1.min(s.t1 + brk) - x.t0.max(s.t)).max(0.0)).sum();
-                            if t1 - x.t0 - deaf >= 0.5 {
-                                heard.push(x.f - rf + self.r.uniform(-JITTER_HZ, JITTER_HZ));
+                        let at: Vec<f64> = self.world.txs.iter().filter(|x| !x.who.is_empty() && x.who != who && (x.f - rf).abs() <= PILE_HZ && x.t1 > came && x.t0 < t).map(|x| x.f).collect();
+                        for f in at {
+                            if self.world.ear_chars(&self.ear, f, 1e-6, t, came, &deaf).iter().filter(|c| c.1 != ' ' && c.1 != '~').count() >= 2 {
+                                heard.push(f - rf + self.r.uniform(-JITTER_HZ, JITTER_HZ));
                             }
                         }
                         let df = our_df(&heard);
@@ -1692,8 +1804,9 @@ impl Sp {
                 }
                 let call = self.runner.as_ref().unwrap().call.clone();
                 let copied: Vec<Ch> = chars.into_iter().filter(|x| x.t > after).collect();
-                let by_ear = matches!(self.when, When::Human | When::Oracle);
-                let think = if self.when == When::Human { HUMAN_THINK_S } else { ORACLE_THINK_S };
+                // the perfect decoder: from the truth
+                let by_ear = self.when == When::Oracle;
+                let think = ORACLE_THINK_S;
                 let over = if by_ear {
                     // by ear: his next transmission, once over, and the time to take it in
                     let who = self.runner.as_ref().unwrap().who();
@@ -1712,8 +1825,7 @@ impl Sp {
                     // state is its last word) and his carrier off past a character's gap: we
                     // send. Anything less waits for his over to have surely ended, on the
                     // decoder's final copy (no peek), before we act on it (AGN?, or it was not us).
-                    let hint = self.unit_hint();
-                    let off = e.channels.first().and_then(|c| his_keying(c, hint));
+                    let off = self.his_carrier(e);
                     let my = self.my.clone();
                     // whole too: another's call and 5NN after it (he answered another; ours lost
                     // before 5NN is not that: no call there)
@@ -1731,6 +1843,20 @@ impl Sp {
                             }
                         })
                     })
+                };
+                // the human takes it in, then acts on it
+                let over = if self.when == When::Human {
+                    if let (None, Some(o)) = (&self.think, over) {
+                        let end = t - self.his_carrier(e).map_or(0.0, |k| k.0);
+                        self.think = Some((end + HUMAN_THINK_S, o));
+                    }
+                    match &self.think {
+                        Some((at, _)) if t < *at => return Ok(()),
+                        Some(_) => self.think.take().map(|x| x.1),
+                        None => None,
+                    }
+                } else {
+                    over
                 };
                 // nothing of his heard yet
                 let nothing = if by_ear {
@@ -1791,13 +1917,13 @@ impl Sp {
                                 dupe: false,
                             };
                             let text = if exact { format!("5NN {}", self.power) } else { format!("{my} 5NN {}", self.power) };
-                            let end = self.send(&text, t + OUR_REACT_S);
+                            let end = self.send(&text, t + self.react());
                             self.log.push(q);
                             self.ours = Ours::Logged { end };
                         }
                         None if !agn => {
                             self.stats.agn += 1;
-                            let end = self.send("AGN?", t + OUR_REACT_S);
+                            let end = self.send("AGN?", t + self.react());
                             self.ours = Ours::Calling { end, agn: true };
                         }
                         None => {
@@ -1833,18 +1959,25 @@ impl Sp {
                 if t < after {
                     return Ok(());
                 }
-                let (heard, nothing) = if matches!(self.when, When::Human | When::Oracle) {
+                let (heard, nothing) = if self.when == When::Oracle {
                     let who = self.runner.as_ref().unwrap().who();
                     match self.world.heard_by(&self.ear, &who, t, after) {
-                        Some((_, t1, _)) => (t >= t1 + if self.when == When::Human { HUMAN_THINK_S } else { ORACLE_THINK_S }, false),
+                        Some((_, t1, _)) => (t >= t1 + ORACLE_THINK_S, false),
                         None => (false, true),
                     }
                 } else {
                     let copied: Vec<Ch> = chars.into_iter().filter(|x| x.t > after).collect();
-                    let hint = self.unit_hint();
-                    let off = e.channels.first().and_then(|c| his_keying(c, hint));
+                    let off = self.his_carrier(e);
                     let ended = off.is_some_and(|(off, unit)| off >= SLOW_UNITS * unit && (peek || self.confirmed_until >= t - off));
                     (ended && Self::last_over(&copied, after).is_some(), copied.iter().all(|x| x.c == ' '))
+                };
+                let heard = if self.when == When::Human {
+                    if heard && self.think.is_none() {
+                        self.think = Some((t + HUMAN_THINK_S - SLOW_UNITS * self.unit_hint().unwrap_or(UNLEARNT_UNIT_S), (vec![], t, t)));
+                    }
+                    self.think.as_ref().is_some_and(|x| t >= x.0)
+                } else {
+                    heard
                 };
                 if heard {
                     trace(|| format!("{t:7.2} heard his TU: moving on"));
@@ -1865,47 +1998,6 @@ impl Sp {
         Ok(())
     }
 
-    /// `When::Human`: his latest transmission as the ear copies it, judged by the decoder modes'
-    /// rules (his carrier's silence known exactly, his speed too); he calls a reaction after he
-    /// judges it ended, unless that is over a second after it.
-    fn human_hunt(&mut self, t: f64, call: &str) -> bool {
-        if let Some(at) = self.human_at {
-            if t >= at {
-                self.human_at = None;
-                return true;
-            }
-            return false;
-        }
-        let who = self.runner.as_ref().unwrap().who();
-        let Some((ws, t1, dit)) = self.world.heard_by(&self.ear, &who, t, self.done_before) else { return false };
-        let Some(&(_, last_end)) = ws.last() else { return false };
-        let words: Vec<String> = ws.into_iter().map(|x| x.0.unwrap_or_else(|| "?".into())).collect();
-        if words.iter().any(|w| has_rst(w)) && t - last_end > 1.0 && self.noted_before < t1 - 1e-9 {
-            self.noted_before = t1;
-            self.note_state(&words);
-        }
-        // by ear a word is heard once it is whole
-        let words = self.mend_call(&words, call, false);
-        let words = Self::his_words(&words, call);
-        // his carrier off since his last word: past a word gap inside the transmission he keys
-        // again
-        let off = if t >= t1 { (t - t1) / dit } else if (t - last_end) / dit < 7.0 { (t - last_end) / dit } else { 0.0 };
-        if t - last_end > LATE_S {
-            return false;
-        }
-        // a word that ends his over (`invites` with any silence after it): ready as it comes,
-        // he sends a reaction's time after its last element; else once past a word gap
-        let end = self.end_word[Self::kind(&words)].clone();
-        if t >= t1 && Self::invites(&words, call, FAST_UNITS, end.as_deref()) {
-            self.learn(&words, call);
-            self.human_at = Some((t1 + self.r.uniform(REACT.0, REACT.1)).max(t));
-        } else if Self::invites(&words, call, off, end.as_deref()) {
-            self.learn(&words, call);
-            self.human_at = Some(t + self.r.uniform(REACT.0, REACT.1));
-        }
-        false
-    }
-
     fn lost(&mut self, t: f64) {
         self.done_before = t;
         self.lost_keep(t);
@@ -1918,7 +2010,7 @@ impl Sp {
             self.stats.missed_answer += 1;
             trace(|| format!("{t:7.2} lost although he answered us"));
         }
-        self.human_at = None;
+        self.think = None;
         self.losses += 1;
         self.human.1 = self.r.uniform(REACT.0, REACT.1);
         self.ours = Ours::Hunt;
@@ -1935,7 +2027,7 @@ impl Sp {
         self.neighbours.clear();
         self.world.txs.retain(|x| !x.who.starts_with("#N"));
         self.human = (f64::NEG_INFINITY, self.r.uniform(REACT.0, REACT.1));
-        self.human_at = None;
+        self.think = None;
         self.units.clear();
         self.pile.iter_mut().for_each(|x| *x = 0.0);
         self.next_runner(t);
@@ -2106,5 +2198,28 @@ mod tests {
         let w = |s: &str| s.split(' ').map(String::from).collect::<Vec<_>>();
         assert!(!Sp::invites(&w("TEST JM1ZOC KN0CLO"), "KN0CLO", 3.0, None));
         assert!(Sp::invites(&w("CQ TEST KN0CLO"), "KN0CLO", 3.0, None));
+    }
+
+    #[test]
+    fn the_spotted_call_confirmed_by_what_is_heard() {
+        let f = |s: &str, call: &str, coming: bool| {
+            let mut ws: Vec<(String, f64)> = s.split(' ').map(|w| (w.to_string(), 0.0)).collect();
+            Sp::confirm(&mut ws, call, coming);
+            ws.into_iter().map(|x| x.0).collect::<Vec<_>>().join(" ")
+        };
+        assert_eq!(f("TU 44CC TEST", "NB4CC", true), "TU NB4CC TEST");
+        assert_eq!(f("TU NU6UETEST", "NU6U", true), "TU NU6U TEST");
+        assert_eq!(f("TUV2USW", "KV2USW", true), "TU KV2USW");
+        // still coming, another's call, or nothing of his
+        assert_eq!(f("TU NB4C", "NB4CC", false), "TU NB4CC");
+        assert_eq!(f("TU KV2U", "KV2USW", true), "TU KV2U");
+        assert_eq!(f("TU JA1XYZ", "KV2USW", false), "TU JA1XYZ");
+        assert_eq!(f("CQ TEST", "KV2USW", false), "CQ TEST");
+        assert_eq!(common("44CC", "NB4CC"), 3);
+        // another's call, then his next over begun
+        assert_eq!(f("JL4AH TEST", "ND2LAC", true), "JL4AH TEST");
+        let w = |s: &str| s.split(' ').map(String::from).collect::<Vec<_>>();
+        assert!(!Sp::invites(&w("JM3JG TEST"), "NI0P", 20.0, None));
+        assert!(Sp::invites(&w("NI0R TEST"), "NI0P", 2.0, None));
     }
 }

@@ -3,9 +3,9 @@
 //! (`sp.rs`) and the C API (`dcw_rx_keying`).
 
 /// A carrier within this of the channel's frequency is his, Hz.
-const HIS_DF: f32 = 25.0;
+pub(crate) const HIS_DF: f32 = 25.0;
 /// ... and within this of his level, dB.
-const HIS_DB: f32 = 6.0;
+pub(crate) const HIS_DB: f32 = 6.0;
 
 /// The runner's keying told from others' by what an operator hears: his pitch (the channel is
 /// tuned to him: a carrier within `HIS_DF` Hz of it), his strength (within `HIS_DB` of his

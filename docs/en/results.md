@@ -1176,7 +1176,15 @@ DISTILLCW_ORACLE_DELAY=0.6 DISTILLCW_ORACLE_LATENCY=0.6`):
   -14 not; VOACAP's required SNR for CW is 19 dB-Hz now, 24 before (-15 and -10 dB in 2500 Hz).
   Montnemery et al. (Scand. Audiol. 1991, 1995) measured recognition against SNR and speed: the
   papers could not be read, so nothing is taken from them.
-- **Still in his favour**: he knows whose transmission he hears and exactly when it ends.
+- **The same information and noise for both** (S&P): the runner's call and frequency come from the
+  spot, for the human as for the app. The human was also told whose each transmission was and when
+  it ended; now he gets only the characters his ear copies on the runner's pitch (every station
+  within 25 Hz, as the decoder's channel holds them) and the carrier he hears there, and the app's
+  own code judges them. What differs is the ear and the time to react.
+- **Static crashes** now reach every demo's human: a character is lost when a crash is louder than
+  it, in the ear's 100 Hz, for half a dit or more (an assumption). A character masked by another
+  station is judged on the two stations' levels alone (the noise step had crept in). A word cut by
+  our muted receiver or a lost character keeps the rest in S&P, as the decoder's copy does.
 
 **The perfect decoder** (`oracle`) in the S&P demo knew only when to call; it read the answers
 with our decoder. It now reads the truth: 76.8 → 100.0 QSO/h.
@@ -1187,33 +1195,38 @@ with our decoder. It now reads the truth: 76.8 → 100.0 QSO/h.
   pile. Earlier S&P figures were measured so.
 - **Calls over his own over**: part of his call still being sent read as the whole; the TU of `TU
   W1XX TEST` taken for its end (his speed read too fast before it is learnt); a caller's TU taken
-  for the runner's; the start of his call taken for another's. They were not counted either (4 of
-  304 calls now go out too early).
+  for the runner's; the start of his call taken for another's. They were not counted either.
 - A runner left without a QSO is not gone back to for 3 minutes; his exchange after our `AGN?`
   counts as ours; another call that shares four of our letters (JL1NAB for JL1NIE) does not.
 
+- **The call is confirmed, not waited for whole.** It is known from the spot, so a word with most of
+  its letters in order (`44CC` for NB4CC), or two of them right before TEST, is his; a TEST after
+  another's call is not. And once his over has ended as his overs do, a carrier on his pitch is a
+  caller's, not his. The rule is the same for the human. App +8.0 ± 4.5; most of the chances it had
+  let pass (80 of 105 looked at) had his call unread.
+
 | 15 seeds, 10 minutes, QSO/h | Before the review | Now |
 |---|---|---|
-| App, peek | 45.2 | **53.6** (+8.4 ± 4.8, standard error) |
-| Human model | 58.8 | 71.6 |
+| App, peek | 45.2 | **61.6** |
+| Human model | 58.8 | 66.0 |
 | Perfect decoder | 73.2 (not perfect) | 100.0 |
 
-The app is 18.0 ± 4.5 under the human. With 1-4 more runners nearby (the window's default) it
-makes 56.0. A less sensitive ear matters little here (72.8 at -15 dB and 0.3 s): the runners
-are strong.
+The app is 4.4 ± 5.4 (standard error) under the human: no difference shown. With 1-4 more runners
+nearby (the window's default) 58.4 against 64.8 (-6.4 ± 3.6). The app logs a wrong state 7 times in
+150 minutes, the human none; it calls too early 11 times in 322, he 5 in 330.
 
 ### Every demo now
 
 | 10-minute runs | App | Human model | Perfect decoder | App / human |
 |---|---|---|---|---|
-| Pileup (30 seeds) | 138.6 | 154.6 | 261.6 | 90% |
-| Single (60) | 111.8 | 113.9 | 145.0 | 98% |
-| Contest run (30; valid QSOs: call and state right, no dupes) | 97.2 (7 busts) | 122.6 (13) | 171.2 (8) | 79% |
-| S&P on the band, the app with the peek (15) | 53.6 | 71.6 | 100.0 | 75% |
+| Pileup (30 seeds) | 138.6 | 145.4 | 261.6 | 95% |
+| Single (60) | 111.8 | 112.8 | 145.0 | 99% |
+| Contest run (30; valid QSOs: call and state right, no dupes) | 97.2 (7 busts) | 122.2 (5) | 171.2 (8) | 80% |
+| S&P on the band, the app with the peek (15) | 61.6 | 66.0 | 100.0 | 93% |
 
 The human model and the perfect decoder hear the other runners too and use the same rules (the
 perfect decoder's busts in the run come from them). The figures before this section were
-measured on the earlier conditions, and with the human's ear at -15 dB: with it the human makes
+measured on the earlier conditions, and with the human's ear at -15 dB and no static: so he made
 160.0, 125.7 and 137.8 in the first three rows (133.4 when the contest was first measured).
 
 Not simulated: a caller who sends a wrong call, callers zero-beaten on top of each other more

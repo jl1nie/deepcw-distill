@@ -441,8 +441,72 @@ impl World {
         Some((words, tx.t1, 1.2 / tx.wpm))
     }
 
+    /// What an ear on the pitch `f` has copied since `after`: the characters of every station
+    /// within `df` Hz of it, whoever they are, each with its end, words ending in a space, in the
+    /// order they ended. The characters lost (`Human`, or overlapping one of `deaf`) are missing
+    /// from their word, the rest of it kept, as in the decoder's copy.
+    pub(crate) fn ear_chars(&self, h: &Human, f: f64, df: f64, t: f64, after: f64, deaf: &[(f64, f64)]) -> Vec<(f64, char)> {
+        let mut words: Vec<(f64, Vec<(f64, char)>)> = vec![];
+        for tx in self.txs.iter().filter(|x| !x.who.is_empty() && (x.f - f).abs() <= df && x.t0 <= t && x.t1 > after) {
+            for (w, &e) in tx.text.split_whitespace().zip(&tx.word_ends) {
+                if e > t || e < after {
+                    continue;
+                }
+                let k = Token { text: w.into(), t_first: tx.t0, t_end: e, conf: 1.0, f: tx.f, level: tx.snr, ch: None, open: false };
+                let Some(heard) = self.hear_chars(h, &k) else { continue };
+                let mut v: Vec<(f64, char)> = heard
+                    .into_iter()
+                    .filter(|&(_, a, b)| a >= after && !deaf.iter().any(|d| d.0 < b && d.1 > a))
+                    .filter_map(|(c, _, b)| c.map(|c| (b.min(e), c)))
+                    .collect();
+                let Some(&(end, _)) = v.last() else { continue };
+                v.push((end, ' '));
+                words.push((e, v));
+            }
+        }
+        words.sort_by(|a, b| a.0.total_cmp(&b.0));
+        words.into_iter().flat_map(|w| w.1).collect()
+    }
+
+    /// When an ear on the pitch `f` last heard a carrier there (within `df` Hz, and within `db`
+    /// of `level`, strong enough to be heard), up to `t` and not in `deaf`; none in 8 s: None.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn ear_carrier(&self, h: &Human, f: f64, df: f64, level: f64, db: f64, t: f64, deaf: &[(f64, f64)]) -> Option<f64> {
+        let mut last: Option<f64> = None;
+        for tx in self.txs.iter().filter(|x| !x.who.is_empty() && (x.f - f).abs() <= df && (x.snr - level).abs() <= db && x.t0 <= t && x.t1 > t - 8.0) {
+            let mut x = t.min(tx.t1);
+            while x > tx.t0.max(t - 8.0) && last.is_none_or(|l| x > l) {
+                let a = x - 0.005;
+                if tx.on_frac(a, x) >= 0.5 && !deaf.iter().any(|d| d.0 < x && d.1 > a) && tx.level(a - 0.05, x) - self.noise_db_at(x) >= h.t {
+                    last = Some(x);
+                    break;
+                }
+                x = a;
+            }
+        }
+        last
+    }
+
     /// What a human copies of the oracle's word `k` (see `Human`).
     fn hear(&self, h: &Human, k: Token) -> Option<Token> {
+        let mut out = String::new();
+        for (c, _, _) in self.hear_chars(h, &k)? {
+            match c {
+                Some(c) => out.push(c),
+                None if out.chars().count() < 2 => return None,
+                None => {
+                    out.push('~');
+                    break;
+                }
+            }
+        }
+        Some(Token { text: out, ..k })
+    }
+
+    /// The characters of the oracle's word `k` as a human copies them (None: lost), each with its
+    /// start and end. None: not a word on the air.
+    #[allow(clippy::type_complexity)]
+    fn hear_chars(&self, h: &Human, k: &Token) -> Option<Vec<(Option<char>, f64, f64)>> {
         let tx = self.txs.iter().find(|x| !x.who.is_empty() && x.t0 == k.t_first && (x.f - k.f).abs() < 1e-9 && x.word_ends.contains(&k.t_end))?;
         let wi = tx.word_ends.iter().position(|&e| e == k.t_end)?;
         let w0 = if wi == 0 { tx.t0 } else { tx.word_ends[wi - 1] };
@@ -454,38 +518,32 @@ impl World {
             if trace {
                 eprintln!("HUMAN span mismatch {:?}: {} spans", k.text, spans.len());
             }
-            return Some(k);
+            return Some(letters.into_iter().map(|c| (Some(c), w0, k.t_end)).collect());
         }
         let mut r = Rng::new(tx.t0.to_bits() ^ (tx.f.to_bits() << 1) ^ (wi as u64).wrapping_mul(0x2545_f491_4f6c_dd1d));
         let flutter = tx.fade.as_ref().is_some_and(|f| f.fd > 3.0);
         let thr = h.t + 10.0 * (tx.wpm / 20.0).log10() + if flutter { h.flutter } else { 0.0 };
-        let mut out = String::new();
+        let mut out = vec![];
         for (&c, &(a, b)) in letters.iter().zip(&spans) {
-            // against the band's noise as it is then (the contest's level steps)
+            // against the band's noise as it is then (its level steps)
             let l = tx.level(a, b) - self.noise_db_at(0.5 * (a + b));
             let p = 1.0 / (1.0 + (-(l - thr) / 1.5).exp());
             let u = r.random();
             let masked = self.txs.iter().any(|o| {
-                !o.who.is_empty() && !std::ptr::eq(o, tx) && o.t0 < b && o.t1 > a && (o.f - tx.f).abs() < h.sep && o.level(a, b) > l - h.cap && o.on_frac(a, b) >= 0.25
+                !o.who.is_empty() && !std::ptr::eq(o, tx) && o.t0 < b && o.t1 > a && (o.f - tx.f).abs() < h.sep && o.level(a, b) > tx.level(a, b) - h.cap && o.on_frac(a, b) >= 0.25
             });
             if trace {
                 eprintln!("HUMAN {:?} {c} {:.1} dB thr {:.1} p {:.2} masked {masked}", k.text, l, thr, p);
             }
-            if masked || u >= p {
-                if out.chars().count() < 2 {
-                    return None;
-                }
-                out.push('~');
-                return Some(Token { text: out, ..k });
+            if masked || u >= p || (h.t > -1e6 && self.crashed(a, b, tx.level(a, b), 1.2 / tx.wpm)) {
+                out.push((None, a, b));
+                continue;
             }
             let n = neighbours(c);
-            if !n.is_empty() && r.random() < h.miss * (1.0 - p) {
-                out.push(n[r.below(n.len())]);
-            } else {
-                out.push(c);
-            }
+            let c = if !n.is_empty() && r.random() < h.miss * (1.0 - p) { n[r.below(n.len())] } else { c };
+            out.push((Some(c), a, b));
         }
-        Some(Token { text: out, ..k })
+        Some(out)
     }
 }
 
@@ -658,6 +716,8 @@ struct NoiseState {
     qrm: Vec<QrmRun>,
     /// the noise level of each block: (end time, dB), the last two minutes
     hist: VecDeque<(f64, f64)>,
+    /// the crashes: (start, length in s, times the nominal noise), the last two minutes
+    crashes: VecDeque<(f64, f64, f64)>,
 }
 
 /// A FIR with its history (the receiver's filter).
@@ -722,6 +782,7 @@ impl World {
                 db: 0.0,
                 to_db: 0.0,
                 next_step: 0.0,
+                crashes: VecDeque::new(),
                 next_qrn: 0.0,
                 qrn_tail: vec![],
                 qrm: vec![],
@@ -842,6 +903,21 @@ impl World {
     /// The band noise's level at t against the nominal, dB (the contest's steps; else 0).
     fn noise_db_at(&self, t: f64) -> f64 {
         self.noise.hist.iter().find(|x| x.0 >= t).map_or(self.noise.hist.back().map_or(0.0, |x| x.1), |x| x.1)
+    }
+
+    /// Whether a static crash hides a character sent in [a, b] at `db` (2500 Hz) with dits `dit` s
+    /// long from an ear: louder than it for half a dit or more. The crash (decaying to 1/e in a
+    /// quarter of its length, as the decoder hears it) as the ear's 100 Hz passes it: 12 dB under
+    /// its level in our 1600 Hz, 10 ms longer (the filter's ringing).
+    fn crashed(&self, a: f64, b: f64, db: f64, dit: f64) -> bool {
+        let sig = (10f64.powf(db / 10.0) * 2500.0 / 1600.0).sqrt();
+        self.noise.crashes.iter().filter(|c| c.0 < b && c.0 + c.1 + 0.01 > a).any(|&(t0, len, amp)| {
+            let over = 0.25 * amp / sig;
+            over > 1.0 && {
+                let end = t0 + len / 4.0 * over.ln() + 0.01;
+                end.min(b) - t0.max(a) >= 0.5 * dit
+            }
+        })
     }
 
     /// The state a caller sends (contest), by its call.
@@ -1358,6 +1434,10 @@ impl World {
             let i = ((nz.next_qrn - t0).max(0.0) * FS as f64) as usize;
             let len = (nz.r.uniform(0.002, 0.03) * FS as f64).max(1.0) as usize;
             let amp = nz.r.uniform(3.0, 20.0);
+            nz.crashes.push_back((nz.next_qrn, len as f64 / FS as f64, amp));
+            while nz.crashes.front().is_some_and(|x| x.0 < t - 120.0) {
+                nz.crashes.pop_front();
+            }
             for k in 0..len {
                 let v = (amp * nz.r.normal() * (-(k as f64) / (len as f64 / 4.0)).exp()) as f32;
                 let j = i + k;

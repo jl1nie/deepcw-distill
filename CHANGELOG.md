@@ -43,8 +43,9 @@ rules are written by hand, and these are what changed.
   sent with the exchange to set it right.
 - **S&P corrected**: the other callers are heard (most were cut off before they began), we no longer
   call while the runner is still sending, and a runner left without a QSO is not gone back to for 3
-  minutes. 54 QSOs an hour, against 72 for the modelled human, whose ear now follows published
-  measurements ([results.md](docs/en/results.md)).
+  minutes. The runner's call, known from the spot, is confirmed by the letters heard of it. 62 QSOs
+  an hour, against 66 for the modelled human, who now hears the same noise, is told no more than
+  the app and has an ear set from published measurements ([results.md](docs/en/results.md)).
 
 ## DistillCW 0.4.2 (2026-12-22)
 
