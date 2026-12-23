@@ -106,6 +106,8 @@ const SLOW_UNITS: f64 = 10.0;
 const LONG_UNITS: f64 = 14.0;
 /// his answer is waited for this long after our call while he sends (else 12 s)
 const ANSWER_MAX_S: f64 = 20.0;
+/// a word is final once the decoder's final copy has gone this far past its last letter, s
+const FINAL_S: f64 = 0.4;
 /// his unit is taken as no shorter than this (22 wpm) until it is learnt from his copy
 /// (`Sp::unit_hint`): read from the carriers on his pitch it is too short when others call there,
 /// and the word gap after the TU of `TU W1XX TEST` then passed for the end of his over
@@ -1545,6 +1547,19 @@ impl Sp {
         out
     }
 
+    /// A state we may expect from him: of his call's area, or heard from him before.
+    fn expected(&self, state: &str) -> bool {
+        self.runner.as_ref().is_some_and(|r| contest::fits_call(&r.call, state)) || self.his_state.as_ref().is_some_and(|h| h.0 == state)
+    }
+
+    /// The word `w` stands in the decoder's final copy (not only in the peek) after `after`, and
+    /// no more letters of it can come.
+    fn is_final(&self, w: &str, after: f64) -> bool {
+        let v: Vec<&Ch> = self.copied.iter().filter(|x| x.t > after && x.c != ' ').collect();
+        let n = w.chars().count();
+        v.windows(n).any(|p| p.iter().map(|x| x.c).eq(w.chars()) && self.confirmed_until >= p[n - 1].t + FINAL_S)
+    }
+
     /// His exchange to another heard in an over: another's call, 5NN, his state (`his_state`).
     fn note_state(&mut self, words: &[String]) {
         let my = self.my.clone();
@@ -2145,8 +2160,10 @@ impl Sp {
                     let my = self.my.clone();
                     // whole too: another's call and 5NN after it (he answered another; ours lost
                     // before 5NN is not that: no call there)
+                    // (a state that fits neither his call nor what we heard him send may be cut
+                    // short, NC of NY: that waits for the final copy)
                     let whole = |ws: &[String]| {
-                        Self::mine_at(ws, &my).is_some_and(|i| ws[i + 1..].iter().any(|w| contest::STATES.contains(&w.as_str())))
+                        Self::mine_at(ws, &my).is_some_and(|i| ws[i + 1..].iter().find(|w| contest::STATES.contains(&w.as_str())).is_some_and(|w| self.expected(w) || self.is_final(w, after)))
                             || ws.windows(2).any(|p| has_rst(&p[1]) && p[0].len() >= 4 && crate::demo::is_call(&p[0], &my) && !Self::is_mine(&p[0], &my))
                     };
                     Self::last_over(&copied, after).filter(|o| {
@@ -2454,6 +2471,23 @@ mod tests {
         for x in ["5NN RI", "JA1QIE 5NN CA", "KR 5NN OH", "IE TEST", "TU KI2U TEST"] {
             assert_eq!(Sp::mine_at(&w(x), "JL1NIE"), None, "{x}");
         }
+    }
+
+    #[test]
+    fn a_state_cut_short_waits_for_the_final_copy() {
+        let mut sp = Sp::new(1, "JL1NIE", 28.0, When::Peek);
+        let ch = |x: &str| x.chars().enumerate().map(|(i, c)| Ch { t: 10.0 + 0.2 * i as f64, c }).collect::<Vec<_>>();
+        // NC in the peek only: the final copy has gone as far as the N
+        sp.copied = ch("5NN N");
+        sp.confirmed_until = 11.0;
+        assert!(!sp.is_final("NC", 9.0));
+        // the whole of it, but more of the letter may come yet; then it is final
+        sp.copied = ch("5NN NY");
+        assert!(!sp.is_final("NY", 9.0));
+        sp.confirmed_until = 11.5;
+        assert!(sp.is_final("NY", 9.0) && !sp.is_final("NC", 9.0));
+        // copied before our call: not his answer
+        assert!(!sp.is_final("NY", 12.0));
     }
 
     #[test]

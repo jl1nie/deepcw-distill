@@ -141,7 +141,7 @@
             title="{m.f.toFixed(1)} Hz — show this channel"
           ><span>{m.f.toFixed(0)}</span></button>
         {/each}
-        {#each truth as s (s.call + s.f)}
+        {#each truth as s, i (s.call + s.f + i)}
           <span class="truth" style:left="{pct(s.f)}%" title="on the air (simulation): {s.call} {s.snr.toFixed(0)} dB">{s.call}</span>
         {/each}
         {#if txing}<div class="txbar">TX</div>{/if}

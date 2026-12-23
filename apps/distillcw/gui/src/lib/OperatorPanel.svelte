@@ -89,7 +89,7 @@
     <div class="col">
       <h3>On the air <span class="muted">(truth: Hz, SNR dB, wpm)</span></h3>
       <div class="list mono">
-        {#each [...d.on_air].sort((a, b) => a.f - b.f) as s (s.call + s.text)}
+        {#each [...d.on_air].sort((a, b) => a.f - b.f) as s, i (s.call + s.text + i)}
           <div class="air" class:miss={!covered(s.f)} title={covered(s.f) ? 'a channel is on it' : 'no channel on this station'}>
             <span class="f">{s.f.toFixed(0)}</span>
             <span class="snr">{s.snr >= 0 ? '+' : ''}{s.snr.toFixed(0)}</span>

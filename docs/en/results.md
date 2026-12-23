@@ -1215,13 +1215,22 @@ with our decoder. It now reads the truth: 76.8 → 100.0 QSO/h.
 
 | 15 seeds (the last column 30), 10 minutes, QSO/h | Before the review | After it | On the band below, nobody nearby | ... 1-2 nearby (the window's default) |
 |---|---|---|---|---|
-| App, peek | 45.2 | 61.6 | 64.4 | **54.4** |
+| App, peek | 45.2 | 61.6 | 64.4 | **56.6** |
 | Human model | 58.8 | 66.0 | 72.4 | 59.8 |
 | Perfect decoder | 73.2 (not perfect) | 100.0 | 102.8 | 90.8 |
 
-App − human: -8.0 ± 4.6 (standard error) and -5.4 ± 3.7. With 1-2 nearby the app logs a wrong
-state 4 times in 300 minutes (the human never) and calls too early 8 times in 605, he 18 in 691.
-The figures vary with the seeds: over seeds 0-59 the app makes 50.7.
+App − human: -8.0 ± 4.6 (standard error) and -3.2 ± 3.6. With 1-2 nearby neither logs a wrong
+state in 300 minutes, and the app calls too early 11 times in 608, he 18 in 691.
+The figures vary with the seeds: over seeds 0-59 the app makes 51.7, with one wrong state.
+
+**Wrong states** (2026-12-23; the app, 60 seeds: 11 → 1 in 600 minutes, QSO/h +1.0 ± 1.2). All 11
+were read from the peek before his last letter had ended (NC of NY, TN of TX), and none fitted his
+call's area, while the true state did in all 11. So a state that fits neither his call
+(`contest::fits_call`) nor what was heard of him before is taken only once it stands in the
+decoder's final copy, 0.4 s past its last letter; 44 of the 507 states logged right are such (a
+station that has moved). Waiting for his carrier to end as well missed answers beside a busy
+neighbour (28 → 44); asking `AGN?` for such a state cost QSOs (-3.5 ± 1.3, or -0.9 ± 0.8 when only
+the unsure ones were asked for).
 
 **Answers to us not read** (2026-12-23; the app, 60 seeds: 71 → 28 in 600 minutes, 46.2 → 50.7
 QSO/h, +4.5 ± 1.2; on the 30 seeds not looked at while making it, +4.8 ± 1.5; the human model
@@ -1279,12 +1288,28 @@ QSO/h, +4.5 ± 1.2; on the 30 seeds not looked at while making it, +4.8 ± 1.5; 
 
 | 10-minute runs | App | Human model | Perfect decoder | App / human |
 |---|---|---|---|---|
-| Pileup (30 seeds) | 131.2 | 133.8 (1 bust) | 251.0 | 98% |
-| Single (60) | 112.6 | 109.7 (4) | 141.4 | 103% |
-| Contest run (30; valid QSOs: call and state right, no dupes) | 97.6 (4 busts) | 119.6 (4) | 170.4 (7) | 82% |
-| S&P on the band, the app with the peek, 1-2 runners nearby (30) | 54.4 | 59.8 | 90.8 | 91% |
+| Pileup (30 seeds) | 131.4 | 133.4 (1 bust) | 251.0 | 98% |
+| Single (60) | 113.2 | 109.5 (4) | 140.9 | 103% |
+| Contest run (30; valid QSOs: call and state right, no dupes) | 107.4 (3 busts) | 116.4 (7) | 172.4 (8) | 92% |
+| S&P on the band, the app with the peek, 1-2 runners nearby (30) | 56.6 | 59.8 | 90.8 | 95% |
 
-The first three rows moved with the callsigns alone (before them the app made 138.6, 111.8 and
+**The contest run answers whom its skimmer copied** (2026-12-23; 60 seeds: 99.5 → 108.1, about
++8.6 ± 3.7; +7.2 ± 5.3 on the 30 seeds not looked at before). The passband's skimmer ran beside
+the single decoder already, but only told where other stations run; the callers it copied were
+thrown away, while the human model hears everyone in the passband. In 100 of the 519 AGN? a strong
+caller in the clear had not been copied at all, most often with the single decoder on a louder
+runner (the human: 22). Now a contact's call the skimmer copied 70% sure or more, on no other
+station's run frequency, is answered, and the single decoder goes to him while we send. AGN? 519 →
+399. Left: about 60 calls misread by a letter or more (the human 32), each a correction.
+
+Then a mistake of the simulation was put right (it had been there all along): when nobody had the
+call we sent and a few callers went again, one could be drawn twice and sent over himself. With it
+gone the app makes 106.9 over the 60 seeds; the table above is measured so (S&P has no such draw).
+
+Runs are repeatable now: a tie between two copies was settled by a hash table's order, which
+changed from run to run (one seed of Single gave 96, 138 or 144 QSO/h; the mean is the same).
+
+The first three rows moved with the callsigns first (before them the app made 138.6, 111.8 and
 97.2). The human model and the perfect decoder hear the other runners too and use the same rules (the
 perfect decoder's busts in the run come from them). The figures before this section were
 measured on the earlier conditions, and with the human's ear at -15 dB and no static: so he made

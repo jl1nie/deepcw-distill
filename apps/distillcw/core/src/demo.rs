@@ -13,7 +13,7 @@
 //! callsigns the decoder copied with every character above `theta`, works an S9+ station
 //! first, else the earliest; sends a partial call when only a fragment came through.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::f64::consts::PI;
 
 use crate::contest::{self, Contest};
@@ -948,6 +948,11 @@ impl World {
         self.pool.retain(|c| !c.worked && c.leave > t);
     }
 
+    /// This station is on the air after `t`, or about to be (it does not send twice at once).
+    fn sending_after(&self, call: &str, t: f64) -> bool {
+        self.txs.iter().any(|x| x.who == call && x.t1 > t)
+    }
+
     fn transmit(&mut self, ci: usize, text: &str, t0: f64) {
         let c = &self.pool[ci];
         let (env, ends) = envelope(&mut self.r, text, &c.kp);
@@ -1224,7 +1229,9 @@ impl World {
                 };
                 let call = self.pool[i].call.clone();
                 let d = self.r.uniform(1.0, 3.0);
-                self.transmit(i, &call, t_end + d);
+                if !self.sending_after(&call, t_end) {
+                    self.transmit(i, &call, t_end + d);
+                }
             }
             return (Answer::Ok, Some(sent.into()));
         }
@@ -1264,7 +1271,9 @@ impl World {
             let i = self.r.below(self.pool.len());
             let call = self.pool[i].call.clone();
             let d = self.r.uniform(CALL_MIN_S, 1.5);
-            self.transmit(i, &call, t_end + d);
+            if !self.sending_after(&call, t_end) {
+                self.transmit(i, &call, t_end + d);
+            }
         }
         (Answer::None, None)
     }
@@ -1807,7 +1816,7 @@ fn channel_quiet(ch: &crate::engine::Channel, a: &Assembler, dits: f64) -> bool 
     horizon - a.last_t >= need && ch.quiet_since(a.last_t, need, env_f("DISTILLCW_QUIET_SNR", 8.0), env_f("DISTILLCW_QUIET_FRAC", 0.5))
 }
 
-fn collect_tokens(e: &mut Engine, asm: &mut HashMap<u64, Assembler>, chars: &mut Vec<f64>, quiet_ok: bool, deaf: &[(f64, f64)]) -> Vec<Token> {
+fn collect_tokens(e: &mut Engine, asm: &mut BTreeMap<u64, Assembler>, chars: &mut Vec<f64>, quiet_ok: bool, deaf: &[(f64, f64)]) -> Vec<Token> {
     let mut out = vec![];
     for ch in e.channels.iter_mut() {
         let ev = ch.dec.events.as_mut().map(std::mem::take).unwrap_or_default();
@@ -1882,7 +1891,7 @@ pub struct Heard {
 /// Turns the engine's character events into words, channel by channel.
 #[derive(Default)]
 pub struct Listener {
-    asm: HashMap<u64, Assembler>,
+    asm: BTreeMap<u64, Assembler>,
     /// end a word once its channel has gone quiet (`quiet_end`), not only after WORD_GAP of
     /// decoded audio; None: as DISTILLCW_QUIET says
     pub quiet: Option<bool>,
@@ -1913,7 +1922,7 @@ impl Listener {
 }
 
 /// Words still being assembled (what the screen shows of a word not yet ended).
-fn pending_tokens(e: &Engine, asm: &HashMap<u64, Assembler>) -> Vec<Token> {
+fn pending_tokens(e: &Engine, asm: &BTreeMap<u64, Assembler>) -> Vec<Token> {
     e.channels
         .iter()
         .filter_map(|ch| {
@@ -2210,7 +2219,7 @@ impl Picker {
 
     /// Calls copied well enough to answer.
     pub fn calls(&self, all: bool) -> Vec<Token> {
-        let mut best: HashMap<&str, (&Token, usize)> = HashMap::new();
+        let mut best: BTreeMap<&str, (&Token, usize)> = BTreeMap::new();
         for k in self.heard(all).into_iter().filter(|k| is_call(&k.text, &self.my) && self.valid.is_none_or(|v| v(&k.text)) && !self.near_run(k.f)) {
             let b = best.entry(&k.text).or_insert((k, 0));
             b.1 += 1;
@@ -3070,7 +3079,7 @@ const ST_ASKS: usize = 3;
 
 /// The state copied most often, then the surest.
 fn vote<'a>(v: impl Iterator<Item = &'a (String, f32)>) -> Option<String> {
-    let mut m: HashMap<&str, (usize, f32)> = HashMap::new();
+    let mut m: BTreeMap<&str, (usize, f32)> = BTreeMap::new();
     for (s, c) in v {
         let e = m.entry(s.as_str()).or_insert((0, 0.0));
         e.0 += 1;
@@ -3095,6 +3104,9 @@ pub struct Demo {
     last_rx: Vec<f32>,
     runs: RunFinder,
 }
+
+/// A caller the band skimmer copied is answered when his call is this sure.
+const SCAN_CONF: f32 = 0.7;
 
 /// The band skimmer beside the single decoder (`Demo::scan`).
 struct Scan {
@@ -3180,12 +3192,15 @@ impl Demo {
 
     /// Contest, single mode: decode the whole passband too and mark where stations that are no
     /// contact for us run (`RunFinder`).
-    fn scan_band(&mut self, e: &Engine) -> Result<(), crate::decoder::Error> {
-        let Some(valid) = self.op.picker.valid else { return Ok(()) };
+    /// What it copied of stations that may be calling us, away from the single decoder's own:
+    /// contacts' calls, copied well, on no other station's run frequency.
+    fn scan_band(&mut self, e: &Engine) -> Result<Vec<Token>, crate::decoder::Error> {
+        let Some(valid) = self.op.picker.valid else { return Ok(vec![]) };
         if std::env::var("DISTILLCW_SCAN").is_ok_and(|v| v == "0") || e.mode != crate::engine::Mode::Single {
-            return Ok(());
+            return Ok(vec![]);
         }
         let my = self.op.my.clone();
+        let calls = self.op.state == State::Calls;
         let sc = self.scan.get_or_insert_with(|| {
             let mut ears = Listener::default();
             ears.extra = self.op.extra_words();
@@ -3194,9 +3209,23 @@ impl Demo {
         sc.e.push(&self.last_rx)?;
         sc.e.wf_rows.clear();
         sc.ears.deaf.clone_from(&self.ears.deaf);
+        // (words end early as the single decoder's do, while we wait for calls)
+        if self.ears.quiet.is_some() {
+            sc.ears.quiet = Some(calls);
+        }
         let h = sc.ears.take(&mut sc.e, &my);
         self.runs.feed(&h.words, &my, valid, &mut self.op.picker);
-        Ok(())
+        if !calls {
+            return Ok(vec![]);
+        }
+        let own = e.channels.first().map(|c| c.f);
+        let extra = self.op.extra_words();
+        Ok(h.words
+            .iter()
+            .flat_map(|k| split_runon(k, &my, extra))
+            .filter(|k| k.conf >= SCAN_CONF && k.text.len() >= 4 && is_call(&k.text, &my) && valid(&k.text) && !self.op.picker.near_run(k.f) && own.is_none_or(|f| (f - k.f).abs() > 30.0))
+            .map(|k| Token { ch: None, ..k })
+            .collect())
     }
 
     /// The operator reads what the engine decoded and acts.
@@ -3282,7 +3311,7 @@ impl Demo {
         // "W3F?" and logged W3F): the operator drops every character of it
         self.ears.deaf = self.op.sends.iter().rev().take(4).map(|s| (s.t, s.t1 + break_in_s())).collect();
         let h = self.ears.take(e, &my);
-        self.scan_band(e)?;
+        let scanned = self.scan_band(e)?;
         // contest, single mode, waiting for callers: the station the decoder locked onto sends
         // a call that is no contact for us (a JA station: not W/VE) or CQ/TEST, so it is another
         // run station, not a caller, or it sits on such a station's run frequency (`scan_band`):
@@ -3306,7 +3335,18 @@ impl Demo {
         self.op.pending = h.pending.clone();
         self.op.quiet_pending = h.quiet_pending.clone();
         self.op.picker.pending = h.pending;
-        self.op.step(&mut self.world, self.t, h.words, &h.chars);
+        let (mut words, mut chars) = (h.words, h.chars);
+        chars.extend(scanned.iter().map(|k| k.t_end));
+        words.extend(scanned);
+        let waiting = self.op.state == State::Calls;
+        self.op.step(&mut self.world, self.t, words, &chars);
+        // we answer a caller the skimmer copied: the single decoder goes to him while we send
+        if let (true, State::Exchange, Some(f)) = (waiting && self.scan.is_some(), self.op.state, self.op.lock_f) {
+            if e.channels.first().is_none_or(|c| (c.f - f).abs() > 30.0) {
+                e.single_next(0.0, 0.0);
+                e.open(f, false)?;
+            }
+        }
         Ok(())
     }
 
@@ -3322,6 +3362,19 @@ impl Demo {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_station_does_not_send_twice_at_once() {
+        // nobody answers a call no one has: a few of three callers go again
+        for seed in 0..40 {
+            let mut w = World::new(seed, "JL1NIE", 0.0, 3, 5, vec![], Pitch::pileup());
+            w.update_pool(0.0);
+            w.answer("ZZ9ZZZ", 1.0);
+            let who: Vec<&String> = w.txs.iter().filter(|x| !x.who.is_empty()).map(|x| &x.who).collect();
+            let one: HashSet<&&String> = who.iter().collect();
+            assert_eq!(one.len(), who.len(), "seed {seed}: {who:?}");
+        }
+    }
+
     #[test]
     fn runon_copy_is_read_into_words() {
         let tok = |t: &str| super::Token { text: t.into(), t_first: 0.0, t_end: 1.0, conf: 1.0, f: 700.0, level: 0.0, ch: None, open: false };

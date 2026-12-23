@@ -6,6 +6,17 @@ Releases of DistillCW (the app, the contest skimmer, the C API and the model fil
 CoreS3 firmware. Measurements and their history are in [results.md](docs/en/results.md); how
 the models were made is in [training.md](docs/en/training.md), section 4.
 
+## Unreleased
+
+- **Contest Run answers more callers**: a caller copied by the skimmer that runs beside the single
+  decoder is answered too, not only the one the single decoder is on. 107 QSOs an hour, was 98
+  (the modelled human 116).
+- **S&P logs far fewer wrong states**: a state that does not fit the call's area waits for the
+  decoder's final copy (11 → 1 in 10 hours). 57 QSOs an hour, against 60 for the modelled human.
+- A caller in the demo no longer sends over himself now and then, which also stopped parts of the
+  window from updating.
+- The demo's results are the same every time for the same seed.
+
 ## DistillCW 0.4.3 (2026-12-23)
 
 Same model (H0b). The demo is closer to a real contest, after a user's report from the band.

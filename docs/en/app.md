@@ -183,7 +183,8 @@ same stations call again at about the same moment, so a pileup does not spread o
   The single decoder leaves a station that sends CQ/TEST or a call that is no contact for you
   (a JA), and a skimmer over the whole passband runs beside it, as a runner listens to the band
   around him: where it hears another station's CQ and its JA call, it remembers that run
-  frequency, and a W/VE call heard there is calling that station, not you. 1% of the stations
+  frequency, and a W/VE call heard there is calling that station, not you. A caller only the
+  skimmer copied is answered too, and the single decoder goes to him. 1% of the stations
   you work call again 1-10 minutes later (a dupe): worked as any QSO, as most runners do, and
   not counted.
 - **Contest, S&P**: search and pounce instead of running, on 40 m. The band from 7.000 to
